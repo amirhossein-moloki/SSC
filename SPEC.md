@@ -272,16 +272,16 @@ is not claimed anywhere.
 
 | # | Criterion | Target | Status |
 |---|---|---|---|
-| HW-1 | Windows host with NVENC/AMF/QSV uses it; `bench` reports encoder name | works | Target |
-| HW-2 | Hardware unplugged/blocked → software fallback with one notice, session continues | works | Target |
-| HW-3 | Hybrid GPU: encode on capture adapter; no silent cross-adapter copy | works | Target |
-| HW-4 | 1080p30 H.264 bitrate | ≤ 10 Mbit/s p95 | Target |
-| HW-5 | Encode latency (hardware) | p95 ≤ 8 ms | Target |
-| HW-6 | End-to-end p95 latency, two-machine wired LAN | ≤ 150 ms | Target |
-| HW-7 | Capture readback eliminated on Windows/macOS | Tier T1+ measured | Target |
-| HW-8 | Decode→present copy eliminated where supported | Tier T2 measured | Target |
-| HW-9 | A/V presentation offset | ≤ 40 ms | Target |
-| HW-10 | Fallback matrix: every failure row in ARCHITECTURE §13 produces a readable notice | works | Target |
+| HW-1 | Windows host with NVENC/AMF/QSV uses it; `bench` reports encoder name | works | 🟨 NVENC verified (probe + real desktop + T1 texture path, RTX 3050 2026-12-06); encoder name not in `bench` yet; AMF/QSV env-blocked |
+| HW-2 | Hardware unplugged/blocked → software fallback with one notice, session continues | works | 🟨 encode-init failure demotes cleanly (CLI); app-level session fallback awaits M8-T10 |
+| HW-3 | Hybrid GPU: encode on capture adapter; no silent cross-adapter copy | works | 🟨 enforced by design (`with_device`; cross-device registration fails loudly); no hybrid-GPU machine to measure |
+| HW-4 | 1080p30 H.264 bitrate | ≤ 10 Mbit/s p95 | 🟨 CBR held at target (6.05 Mbit/s @ 6000 kbps, 65 s); p95 over mixed content not yet measured |
+| HW-5 | Encode latency (hardware) | p95 ≤ 8 ms | ✅ p95 5.87 ms (T1) / 6.71 ms (T0), 1080p30, RTX 3050, release, 2026-12-06 |
+| HW-6 | End-to-end p95 latency, two-machine wired LAN | ≤ 150 ms | Target (no second machine in this environment) |
+| HW-7 | Capture readback eliminated on Windows/macOS | Tier T1+ measured | ✅ Windows T1 measured (8301 frames, readback=0); macOS Target |
+| HW-8 | Decode→present copy eliminated where supported | Tier T2 measured | Target (decoder/renderer not implemented) |
+| HW-9 | A/V presentation offset | ≤ 40 ms | Target (v1 stream skew measured; presentation clock not implemented) |
+| HW-10 | Fallback matrix: every failure row in ARCHITECTURE §13 produces a readable notice | works | 🟨 encode-init + capability-mismatch rows verified; driver-reset/hybrid rows manual, pending |
 
 ### 12.8 Licensing gate
 

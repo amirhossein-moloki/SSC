@@ -293,7 +293,13 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ## ADR-019 — Capture adapters and GPU surface ownership
 
-- **Status:** Proposed (2026-12-06) — extends ADR-015; v1.0 WGC path retained as fallback
+- **Status:** Accepted (2026-12-06) — Windows portion implemented and measured; macOS/Linux
+  adapters remain Target (environment-blocked). Evidence: `ssc-media-hw::DesktopDuplicator`
+  yields `ID3D11Texture2D` frames with the adapter LUID; `NvencEncoder::with_device` keeps the
+  session on the capture device; 65 s run on RTX 3050 measured `readback=0 upload=0` per frame
+  (Tier T1), WGC→CPU fallback verified on a cross-device registration failure. The OS-neutral
+  `CaptureSurface` trait is not extracted yet; the concrete Windows surface feeds the encoder
+  directly, and macOS ScreenCaptureKit / Linux PipeWire remain unimplemented.
 - **Context:** v1.0 Windows capture uses `windows-capture` 1.5 (WGC) and copies every frame to
   a CPU `Vec<u8>`. That copy makes GPU-resident encoding impossible. macOS/Linux backends are
   compile-gated and unverified.

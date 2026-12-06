@@ -285,9 +285,10 @@
 
 - [ ] M8-T1 Accept/reject ADR-017…ADR-023 (decision + legal input for ADR-022)
   - Acceptance: every ADR has a final status; rejected ones have a recorded alternative chosen.
-  - **Status: PARTIAL (2026-12-06)** — ADR-021 Accepted with implementation evidence; ADR-017
-    annotated (encode leg proven, decode/render not); 018/019/020/022/023 remain Proposed with
-    recorded blockers.
+  - **Status: PARTIAL (2026-12-06)** — ADR-021 Accepted with implementation evidence; ADR-019
+    Accepted for the Windows decision (DD surface + same-adapter encode measured, T1); ADR-017
+    annotated (encode leg proven, decode/render not); 018/020/022/023 remain Proposed with
+    recorded blockers (transport design, renderer, licensing, presentation clock).
 - [ ] M8-T2 `ssc-media-hw` crate skeleton: safe `VideoEncoder`/`VideoDecoder`/caps traits
   - Deps: M8-T1. Acceptance: crate builds on all 3 OSes; `forbid(unsafe_code)` stays in every
     other crate; empty backends return `Unsupported`; unit test covers trait dispatch.
@@ -347,6 +348,9 @@
 - [ ] M8-T12 M8 gate evidence: tiers, numbers, hardware list in `PROGRESS.md`
   - Deps: all above. Acceptance: SPEC §12.7 HW-1…HW-10 each marked Verified or Target with
     date/hardware; no unverified box ticked.
+  - **Status: PARTIAL (2026-12-06)** — SPEC §12.7 updated: HW-5 ✅, HW-7 ✅ (Windows T1),
+    HW-1/2/3/4/10 🟨 with evidence text, HW-6/8/9 Target with reasons. Gate stays open until
+    decode/render (T7), app fallback (T10), AMF/oneVPL (T6) and ADR-022 licensing resolve.
 
 ## M9 — Media v2: cross-platform, LAN, release gate (planned)
 
