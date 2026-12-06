@@ -319,3 +319,75 @@ Design rules behind the rows:
   units; until then every live session selects JPEG with the reason recorded.
 - **Asymmetric adaptation.** Each endpoint adapts its own load; neither side lowers the other's
   negotiated limits on its behalf, and stale frames are dropped rather than queued.
+
+## 13. Settings (desktop app, v1.0+)
+
+Every control shown in the Settings dialog is backed by a validated, persisted field in
+`config.json` and is read by the host or viewer runtime; there are no display-only controls.
+Security policy rows (TLS 1.3, pairing code, lockout, input gate, no outbound traffic) are
+**read-only** because ADR-003/005 are locked.
+
+### 13.1 Setting inventory (normative)
+
+IDs are stable and used by `TESTING.md` §11 traceability. "Next session" means the next host
+start or viewer connect, not the currently running session.
+
+| ID | Field (config.json) | Default | Validation | Apply | Runtime effect |
+|---|---|---|---|---|---|
+| GEN-01 | `general.theme` | dark | `dark` \| `light` | immediate | document theme attribute |
+| GEN-02 | `general.remember_last_role` | true | bool | immediate | role persisted/cleared on role selection |
+| GEN-03 | `general.minimize_to_tray` | true | bool | immediate | window close hides to tray instead of exiting |
+| DISP-01 | `display.scaling` | fit | `fit` \| `actual` | immediate | remote canvas CSS mode (fit vs native+scroll) |
+| DISP-02 | `display.smoothing` | true | bool | immediate | canvas `imageSmoothingEnabled` |
+| DISP-03 | `display.fullscreen_on_connect` | false | bool | immediate | fullscreen requested on first authenticated frame |
+| DISP-04 | `display.show_stats` | true | bool | immediate | stats rows hidden when off |
+| NET-01 | `network.host_bind` | auto | `auto` or local IP | next session | TLS listener bind address |
+| NET-02 | `network.viewer_bind` | auto | `auto` or local IP | next session | viewer source-address bind |
+| NET-03 | `network.host_port` | 47600 | 1–65535 | next session | host listener port / tray default |
+| PERF-01 | `performance.stream_fps` | 30 | 15–60 | next session | capture target and adaptive ceiling |
+| PERF-02 | `performance.jpeg_quality` | 70 | 50–85 | next session | initial JPEG quality |
+| PERF-03 | `performance.adaptive` | true | bool | next session | PerfReport adaptation vs fixed quality/fps |
+| PERF-04 | `performance.preview_fps` | 30 | 1–60 | immediate | local diagnostics preview capture rate |
+| AUD-01 | `audio.host_capture` | true | bool | next session | host loopback capture start/refusal notice |
+| AUD-02 | `audio.viewer_playback` | true | bool | next session | viewer requests and plays audio |
+| AUD-03 | `audio.output_device` | default | `default` or device name | next session | playback device (missing device = visible error, no silent fallback) |
+| AUD-04 | `audio.volume` | 100 | 0–100 | next session | linear gain in the playback callback |
+| AUD-05 | `audio.buffer_ms` | 500 | 250–1000 | next session | playback queue cap (older frames dropped) |
+| CONN-01 | `connection.auto_reconnect` | true | bool | immediate | retry policy after a drop |
+| CONN-02 | `connection.reconnect_window_s` | 60 | 10–300 | immediate | retry deadline |
+| CONN-03 | `connection.connect_timeout_s` | 10 | 3–60 | immediate | TLS connect deadline per attempt |
+| CTRL-01 | `control.host_allow_input` | true | bool | next session | injector created only when on |
+| CTRL-02 | `control.host_allow_mouse` | true | bool | next session | pointer/button/wheel events filtered |
+| CTRL-03 | `control.host_allow_keyboard` | true | bool | next session | key/text events filtered |
+| CTRL-04 | `control.viewer_send_input` | true | bool | immediate | viewer backend refuses submissions |
+| CTRL-05 | `control.session_limit_min` | 0 | 0–1440 | next session | host ends the session at the limit (0 = unlimited) |
+| DIAG-01 | `diagnostics.log_level` | info | off/error/warn/info/debug | restart | tracing subscriber filter |
+| DIAG-02 | `diagnostics.status_writer` | false | bool | immediate | writes `status.txt` snapshots (never the pairing code) |
+| ADV-01 | `advanced.worker_threads` | 2 | 1–8 | next session | tokio worker threads for the next session runtime |
+
+### 13.2 Behavior requirements
+
+- **Persistence:** `config.json` in the app config dir, schema `version: 1`, atomic write
+  (temp + rename). A legacy `settings.txt` is migrated once and removed. Invalid JSON falls
+  back to defaults with a warning; out-of-range persisted values are clamped on load.
+- **Apply/Cancel:** the dialog edits a draft. Apply validates every field, rejects the whole
+  draft on any error (field-keyed message), then persists and updates the runtime snapshot.
+  Cancel discards the draft. Apply timing is shown per field.
+- **Reset:** "Reset all" loads defaults into the draft; Apply persists them.
+- **Unsupported capabilities are not shown as working:** the Security & capabilities panel
+  states JPEG-only video, no H.264-on-wire, and no hardware codec use in this build.
+- **Security invariants unchanged:** no setting can disable TLS, the pairing code, the input
+  gate, or the no-telemetry rule.
+
+### 13.3 Acceptance criteria
+
+| # | Criterion |
+|---|---|
+| SET-AC-1 | Every row in §13.1 appears in the dialog with its ID, apply timing, and help text. |
+| SET-AC-2 | Apply rejects out-of-range/invalid values and persists nothing. |
+| SET-AC-3 | Settings survive app restart; legacy `settings.txt` migrates without data loss. |
+| SET-AC-4 | Host bind/port settings change the real listener; viewer bind changes the real client socket. |
+| SET-AC-5 | FPS/quality/adaptive settings change the stream (measured in status). |
+| SET-AC-6 | Input enable/mouse/keyboard settings gate real injection; ReleaseAll always passes. |
+| SET-AC-7 | Audio enable/device/volume/buffer settings affect the real playback path. |
+| SET-AC-8 | No hidden control claims a capability the build cannot provide. |

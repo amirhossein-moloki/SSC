@@ -230,6 +230,31 @@ real LAN, and only then ship.
 
 ---
 
+## M10 — Settings system (v1.0.1 scope)
+
+**Goal:** every user-visible setting is typed, validated, persisted, runtime-applied, tested,
+and documented; security policy stays read-only.
+
+| Stage | Content | Depends on |
+|---|---|---|
+| M10-S1 | Model in `ssc-core::settings` (10 categories, 30 fields, ranges, validate/sanitize, ApplyTiming, FIELDS) | M1 |
+| M10-S2 | Persistence: `config.json` atomic write, corrupt-fallback, `settings.txt` migration | M10-S1 |
+| M10-S3 | Runtime projection: `HostConfig`/`ViewerConfig`; bind/port, fps/quality/adaptive, audio, input gates, session limit, workers, log level, status writer | M10-S2, M5, M6, M7 |
+| M10-S4 | UI: 10-category dialog, 30 typed controls, Apply/Cancel/Reset, timing badges, live subset, read-only capabilities | M10-S3 |
+| M10-S5 | Tests: per-setting traceability (TESTING §11), real-socket binds, two-process integration pairs, regression | M10-S4 |
+
+**Exit criteria**
+
+- SPEC §13 acceptance criteria SET-AC-1…8 pass or have dated, honest exceptions in PROGRESS.
+- `cargo fmt/clippy/test` green; `tsc` green; app builds.
+- Two-process integration on Windows proves bind/port, fps/quality/adaptive, host-audio on/off,
+  viewer playback with configured buffer, host input gate, viewer input gate, TLS TOFU.
+- MacOS/Linux and physical NIC/VPN/IPv6/DHCP scenarios are recorded as UNVERIFIED unless
+  actually run on that OS/hardware (AGENTS §13).
+- All eight docs updated; ADR-025 Accepted.
+
+---
+
 ## Unscheduled backlog (needs its own milestone + ADR)
 
 - Multi-monitor selection (SPEC Q3).

@@ -269,3 +269,82 @@ Rules:
 | Sustained CPU-only soak | 60–120 min run with RSS sampling; compare first/last 5 min (no unbounded growth) |
 
 Record every physical run as in §9.7. Until a row is run, SPEC §12.9 keeps its 🟨 status.
+
+## 11. Settings test plan (M10, SPEC §13)
+
+### 11.1 Layers
+
+- **Unit (L2):** `ssc-core::settings` defaults/ranges/sanitize/legacy/roundtrip; app persistence
+  and projection tests; encoder fixed/adaptive; playback options; input filter.
+- **Integration (L4):** real `TcpListener` bind on a listed interface; two-process host/viewer
+  runs driven by `config.json` + `SSC_AUTOSTART_HOST`/`SSC_AUTOCONNECT`/`SSC_STATUS_FILE`/
+  `SSC_MOCK_INPUT`/`SSC_AUDIO`/`SSC_AUTOCONTROL`.
+- **UI:** `tsc` type-check plus manual click-through. Because the runtime serves the WebView,
+  DOM behavior is only proven by the manual L5 rows; build success alone is not evidence.
+- **Rules:** a runtime column is only "verified" if a run log shows the behavior; simulated
+  audio is labelled as such; no setting may be reported working from configuration alone.
+
+### 11.2 Per-setting traceability
+
+Legend: **V** verified by a run/automated test cited in PROGRESS; **P** partial (backend path
+exists and is unit-tested, but the end-user/runtime scenario was not exercised); **U**
+unverified in this environment.
+
+| Setting ID | UI | Backend | Persistence | Runtime verification | Unit test | Integration test | Status |
+|---|---|---|---|---|---|---|---|
+| GEN-01 theme | wired | theme attribute + CSS vars | JSON | U (no click-through) | JSON roundtrip | — | P |
+| GEN-02 remember_last_role | wired | `settings_save` honors flag | JSON | P (boot reads it) | legacy + roundtrip | — | P |
+| GEN-03 minimize_to_tray | wired | CloseRequested hide | JSON | U | roundtrip | — | P |
+| DISP-01 scaling | wired | canvas CSS mode | JSON | U | roundtrip | — | P |
+| DISP-02 smoothing | wired | `imageSmoothingEnabled` | JSON | U | roundtrip | — | P |
+| DISP-03 fullscreen_on_connect | wired | fullscreen on first frame | JSON | U | roundtrip | — | P |
+| DISP-04 show_stats | wired | `body.hide-stats` | JSON | U | roundtrip | — | P |
+| NET-01 host_bind | wired | listener bind | JSON | **V** (127.0.0.1 pairs) | bind parsing, real socket | two-process pairs 1–2 | V |
+| NET-02 viewer_bind | wired | `connect_via` source bind | JSON | **V** (loopback source) | tls local-bind family test | pairs 1–2 | V |
+| NET-03 host_port | wired | listener port + tray | JSON | **V** (47651/47652) | override/zero test | pairs 1–2 | V |
+| PERF-01 stream_fps | wired | adaptive target/ceiling | JSON | **V** (`target_fps=20/15`) | range test | pairs 1–2 | V |
+| PERF-02 jpeg_quality | wired | initial quality | JSON | **V** (`quality=65/50`) | range test | pairs 1–2 | V |
+| PERF-03 adaptive | wired | `new_with` vs `fixed` | JSON | **V** (fixed held 65/20; adaptive fell to 50/15) | fixed-mode tests | pairs 1–2 | V |
+| PERF-04 preview_fps | wired | preview capture rate | JSON | U | range test | — | P |
+| AUD-01 host_capture | wired | capture start/refusal | JSON | **V** (`audio_frames=0` off / `470` on) | — | pairs 1–2 | V |
+| AUD-02 viewer_playback | wired | requests + plays | JSON | **V** (`audio_frames=463`) | — | pair 2 | V |
+| AUD-03 output_device | wired | exact cpal match | JSON | P (default device only) | device/options tests | — | P |
+| AUD-04 volume | wired | linear gain | JSON | P (applied in callback; audibility not measured) | volume mapping | — | P |
+| AUD-05 buffer_ms | wired | queue cap | JSON | P (`audio_buf_ms=20` observed; cap not stressed) | default options | — | P |
+| CONN-01 auto_reconnect | wired | retry policy | JSON | U | projection | — | P |
+| CONN-02 reconnect_window_s | wired | backoff deadline | JSON | U | projection | — | P |
+| CONN-03 connect_timeout_s | wired | TLS timeout | JSON | P (path used, no timeout hit) | projection | — | P |
+| CTRL-01 host_allow_input | wired | injector gating | JSON | **V** (`control_active=false` with attempts) | filter test | pair 2 | V |
+| CTRL-02 host_allow_mouse | wired | mouse filter | JSON | P (unit only) | filter test | — | P |
+| CTRL-03 host_allow_keyboard | wired | key/text filter | JSON | P (unit only) | filter test | — | P |
+| CTRL-04 viewer_send_input | wired | backend refusal | JSON | U | projection | — | P |
+| CTRL-05 session_limit_min | wired | watchdog end | JSON | U (0 = unlimited only) | range/projection | — | P |
+| DIAG-01 log_level | wired | tracing filter | JSON | P (installed at boot) | range test | — | P |
+| DIAG-02 status_writer | wired | `status.txt` | JSON | **V** (status files in both pairs) | — | pairs 1–2 | V |
+| ADV-01 worker_threads | wired | session runtime size | JSON | P (plumbed, not measured) | projection | — | P |
+
+### 11.3 Combined scenarios
+
+| Scenario | Method | Result |
+|---|---|---|
+| Low latency + HW claim | not applicable: no HW codec in this build | honest N/A; JPEG path only |
+| Max quality + software | quality 65 fixed run | verified |
+| CPU-only host + HW viewer (and reverse) | simulated caps only; real HW transport gated by ADR-018 | unverified |
+| Manual NIC + reconnect | needs a second physical adapter | unverified |
+| IPv6 + adapter switch | IPv6 path exists; switching untested | unverified |
+| Audio + adaptive video | pair 2 (adaptive + audio) | verified |
+| Resolution + FPS | 1920x1080 at 15/20 target | verified |
+| Codec + reconnect | JPEG only; reconnect not exercised | partial |
+| Security + remote control | input gate verified; pairing lockout unchanged (M4/M7 tests) | partial |
+| Persistence + restart | save→load unit test + boot read | verified |
+
+### 11.4 Regression
+
+`cargo test --workspace` covers protocol/framing (v1 + media ids 14–17), TLS TOFU/pinning,
+auth, input coordinates, audio resampling/playback, adaptive encoder. Before release also run
+the §5 manual matrix; settings changes must not alter TLS, pairing, or ReleaseAll behavior.
+
+### 11.5 Recording
+
+Every run records: OS/build, commit, config used, host/viewer status values, and pass/fail.
+Rows not run stay **U** here and in PROGRESS — never copied forward as passing.

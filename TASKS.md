@@ -424,6 +424,39 @@
 - [ ] M9-T12 Packaged smoke per OS (accelerated and `SSC_FORCE_SOFTWARE=1`)
   - Deps: all above. Acceptance: install → session → uninstall, both modes, per OS.
 
+
+## M10 — Settings system (implemented 2026-12-06)
+
+- [x] M10-T1 Model: `ssc_core::settings` — 10 categories, 30 fields, ranges, defaults,
+  `validate`/`sanitize`, `SETTINGS_VERSION`, legacy text import, `FIELDS`, `ApplyTiming`.
+  Evidence: 9 unit tests in the module (defaults, 30-field count, range rejection, bounds,
+  sanitize, legacy, JSON roundtrip, partial JSON).
+- [x] M10-T2 Persistence: `config.json` atomic write, corrupt→defaults, `settings.txt` migration
+  (persist + remove). Evidence: app tests `settings_survive_save_and_reload`,
+  `legacy_file_is_migrated_and_removed`, `corrupt_json_falls_back_to_defaults`.
+- [x] M10-T3 Interfaces and bind validation: `if-addrs` enumeration, literal IP must be local,
+  `auto` → `0.0.0.0`. Evidence: `interfaces_include_loopback_on_this_machine`,
+  `user_can_bind_a_real_socket_to_a_listed_interface`, `bind_parsing_*`, `host_bind_auto_*`.
+- [x] M10-T4 Runtime projection: `HostConfig`/`ViewerConfig` consumed by hosting/viewing;
+  workers, fps/quality/adaptive, audio, input gates, session limit, connect timeout, local bind.
+  Evidence: `configs_project_settings_without_silent_changes`,
+  `port_override_wins_and_zero_is_rejected`, hosting filter test, two-process runs.
+- [x] M10-T5 Encoder modes: `AdaptiveEncoder::new_with` / `fixed`. Evidence: net tests
+  `fixed_mode_never_adapts`, `configured_start_quality_is_honored_and_clamped`, adaptive run.
+- [x] M10-T6 Audio path: `PlaybackOptions` (device, volume, buffer), `output_devices`, exact
+  device match, queue cap, linear volume. Evidence: audio unit tests + integration playback run.
+- [x] M10-T7 UI: 10-category dialog, 30 typed controls, Apply/Cancel/Reset, timing badges, live
+  subset, read-only Security & capabilities. Evidence: `tsc` build; manual click-through NOT run
+  (recorded in PROGRESS).
+- [x] M10-T8 Two-process integration on Windows: bind/port, fps/quality/adaptive, host audio
+  on/off, viewer playback+buffer, host input gate, viewer input gate, TLS TOFU. Evidence:
+  `out/settings-int/` run logs summarized in PROGRESS (build-only artifacts, not committed).
+- [x] M10-T9 Docs: SPEC §13, ARCHITECTURE §15 + §10 budget, ADR-025, ROADMAP M10, TESTING §11,
+  PROGRESS session 5, AGENTS §13.
+- [ ] M10-T10 Manual platform matrix: theme/scaling/smoothing/fullscreen click-through, physical
+  NIC switch, VPN/virtual adapter, IPv6-only link, DHCP/route change mid-session, session-limit
+  expiry, named-device switching, macOS and Linux builds. **Unverified** (see PROGRESS).
+
 ## Post-M9 backlog (do not start without a milestone + ADR)
 
 - [ ] P1 Multi-monitor selection

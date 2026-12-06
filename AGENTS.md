@@ -173,3 +173,28 @@ future media work and must be preserved in code, tests, and docs:
    capabilities in README or installer text.
 9. **History is traceable.** Superseding an Accepted ADR requires a new Proposed ADR; do not
    rewrite old decisions. JPEG and the software path stay in the tree as long as v1 peers exist.
+
+## 13. Settings rules (permanent, M10+)
+
+These rules bind every future change to the Settings UI and config:
+
+1. **No fake controls.** Every visible control writes a real, typed field (SPEC §13.1), is
+   validated server-side, is persisted in `config.json`, and is read by actual runtime code.
+   A control with no runtime effect is a bug, not a placeholder.
+2. **No fake metrics.** Do not claim acceleration, device support, or a runtime effect from
+   detection or configuration alone. Runtime columns in TESTING §11.2 are "verified" only when
+   a run log or automated test shows the behavior; otherwise they are partial/unverified.
+3. **Honest capabilities.** The Security & capabilities panel is generated from one source
+   (`settings::capabilities()`). Never list H.264-on-wire, hardware codecs, QUIC, or other
+   unimplemented features as available. Security rows stay read-only; no setting may disable
+   TLS, pairing, the input gate, or the no-telemetry rule (AGENTS §6).
+4. **Atomic apply.** Validate the whole draft; reject all on any `FieldError`; persist before
+   updating the runtime snapshot. New fields need an ID, default, range, apply timing, unit
+   test, and a row in SPEC §13.1 + TESTING §11.2 in the same change.
+5. **Migration is mandatory.** Schema changes bump `SETTINGS_VERSION`, keep old files loadable
+   (serde defaults + sanitize), and add a migration test. Never silently drop user values.
+6. **New dependencies** for settings follow ADR-010: budget row in ARCHITECTURE §10 + ADR.
+   Current budget additions: `serde_json`, `if-addrs` (ADR-025).
+7. **Completion claims.** A settings task is done only when its traceability row is V (or its
+   unverified platform rows are explicitly recorded). Never report the Settings system as 100%
+   complete while any row is U/P without a dated note.

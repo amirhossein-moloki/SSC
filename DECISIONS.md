@@ -503,14 +503,50 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 - **ADR-023** — presentation clock is per viewer; no assumption that both endpoints share
   timing, codecs, or hardware.
 
+## ADR-025 — Typed settings, schema-versioned persistence, and per-field apply timing
+
+- **Status:** Accepted (2026-12-06) — model, persistence, UI, runtime wiring and tests shipped
+  (SPEC §13, ARCHITECTURE §15, TESTING §11). Platform-wide manual matrix remains as listed in
+  PROGRESS; nothing in this ADR weakens ADR-003/005.
+- **Context:** The shipped app had a two-key `settings.txt` (last role, recent viewer) and
+  constants for port and preview fps; there was no typed model, no validation, no migration
+  path, and no way for a user to change capture/encode/audio/input behavior. The settings
+  system must expose every option with a real effect, survive restarts, and stay honest about
+  capabilities the build lacks.
+- **Decision:**
+  - `ssc_core::settings` owns the model (pure, serde only): one struct per category, explicit
+    ranges, `validate() -> Vec<FieldError>`, `sanitize()` clamping, `SETTINGS_VERSION`, the
+    stable `FIELDS` list, and `apply_timing(field) -> Immediate | NextSession | Restart`.
+  - Persistence is `config.json` (schema `version: 1`) written atomically (tmp + rename);
+    corrupt JSON falls back to defaults with a warning; the legacy `settings.txt` is imported
+    once, persisted, and removed. Newer schemas read forward with serde defaults.
+  - Apply is atomic at the UI boundary: any invalid field rejects the whole draft; valid drafts
+    persist before the runtime snapshot updates. Immediate fields are read from live state;
+    next-session fields are snapshotted into `HostConfig`/`ViewerConfig` at start/connect;
+    the log level is installed once at process start.
+  - Security is read-only in the UI. No setting can disable TLS 1.3, the per-session pairing
+    code, the authenticated-input gate, or the no-telemetry rule. Capabilities are rendered
+    from a single honest `capabilities()` source (JPEG-only video, no H.264 wire, no HW codec
+    use in this build).
+  - Dependencies added to the ARCHITECTURE §10 budget: `serde_json` (persistence and fixtures)
+    and `if-addrs` (interface enumeration); `tracing-subscriber` (already budgeted) now also
+    backs `diagnostics.log_level`. All keep `#![forbid(unsafe_code)]`.
+- **Alternatives considered:** a flat key-value store (no types/validation, no migration);
+  Tauri store plugin (extra plugin surface for a 30-field file); applying all fields live
+  (cannot resize a TLS listener or tokio runtime safely in place); per-field write files
+  (partial-write corruption); exposing TLS/pairing toggles (violates ADR-003/005).
+- **Compatibility:** `settings.txt` is migrated; absent `config.json` yields defaults; the
+  v1 protocol is unchanged. Settings only affect local behavior, never wire format.
+
 ---
 
 ## Open decisions (summary)
 
 - ADR-017, ADR-018, ADR-020, ADR-022, ADR-023 are **Proposed**; the Accepted parts of ADR-017
-  (JPEG default), ADR-019 (Windows capture adapters), ADR-021 (FFI boundary) and ADR-024
-  (capability schema) govern current code. None of the Proposed ADRs blocks a CPU-only or
-  mixed-vendor session: every such session runs on the JPEG path.
+  (JPEG default), ADR-019 (Windows capture adapters), ADR-021 (FFI boundary),
+  ADR-024 (capability schema) and ADR-025 (settings model/persistence/apply timing) govern
+  current code. None of the Proposed ADRs blocks a CPU-only or mixed-vendor session: every
+  such session runs on the JPEG path.
 
 - Cross-cutting gates before accelerated end-to-end streaming: H.264 licensing (ADR-022),
   QUIC transport choice (ADR-018), renderer strategy (ADR-020), and the M8 decode/render gate

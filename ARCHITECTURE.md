@@ -183,7 +183,8 @@ This instrumentation is part of MVP scope because acceptance criteria in `SPEC.m
 | Item | Location |
 |---|---|
 | Cert + key | app-data dir `/ssc/certs/` |
-| User settings (IP history, last role) | app-data dir `/ssc/config.json` |
+| User settings (`AppSettings`, schema `version: 1`) | app-data dir `/ssc/config.json` |
+| Legacy settings | `settings.txt`, migrated once then removed |
 | Logs | app-data dir `/ssc/logs/` (rotating, max 10 MB) |
 | Session state | memory only (no persistence) |
 
@@ -201,7 +202,9 @@ Exact per-OS paths via Tauri's path API; never hardcode.
 | `jpeg-encoder` | video encode | none |
 | `tokio`, `tokio-rustls`, `rustls`, `rcgen` | transport | pin versions |
 | `serde` + `bincode` | serialization | lock bincode v2 config explicitly |
-| `tracing`, `tracing-subscriber` | logging | none |
+| `tracing`, `tracing-subscriber` | logging, `diagnostics.log_level` | none |
+| `serde_json` | settings persistence + fixtures | schema drift — covered by version field |
+| `if-addrs` | settings interface list | link-local/tentative addresses skipped by validation |
 | `tauri` 2 | shell/UI | keep frontend dependency-free (plain HTML/TS) |
 
 Any substitution must be recorded as a new ADR before merging.
@@ -441,3 +444,67 @@ build-time feature to exclude a vendor path. JPEG is never removed.
 4. NFR-3 (2–8 Mbit/s) is **not met** by v1.0 JPEG (26–69 Mbit/s measured) — SPEC NFR-3 now
    records this and makes it a v1.1 acceptance criterion.
 5. ADR-016 remained `Proposed` after the M3 gate — now `Accepted` with its original date.
+
+## 15. Settings architecture (v1.0+)
+
+### 15.1 Layers
+
+| Layer | Where | Responsibility |
+|---|---|---|
+| Model | `ssc-core::settings` | pure types, defaults, ranges, `validate`, `sanitize`, legacy text import, `ApplyTiming`, `FIELDS` (no I/O) |
+| Persistence | `apps/ssc-app/src/settings.rs` | load/save `config.json` (schema `version`), atomic tmp+rename, corrupt→defaults, `settings.txt` migration |
+| Projection | same module | `HostConfig` / `ViewerConfig` built once per start/connect; field errors flattened for the UI |
+| Platform reads | same module | `if_addrs` interface enumeration; literal bind IP must be a local address |
+| Commands | `main.rs` | `settings_get`, `settings_apply`, `settings_reset`, `list_interfaces`, `list_audio_devices`, `settings_save` (role/history) |
+| UI | `ui/main.ts` | 10 categories, 30 typed definitions, draft edit → Apply/Cancel/Reset, timing badges, live-effect subset |
+| Runtime | `hosting.rs`, `viewing.rs`, `ssc-net::adapt`, `ssc-audio::playback` | consumes the config snapshot; live fields are re-applied from the current settings state |
+
+### 15.2 Persistence and migration
+
+`config.json` is written through `config.json.tmp` + rename so a crash cannot truncate it.
+`SETTINGS_VERSION` is stored as `version`; a file with a newer schema is loaded with serde
+defaults for unknown fields (forward-compatible read), while unknown persisted values are
+clamped by `sanitize()`. The pre-settings `settings.txt` (two `key=value` lines) is imported
+once: parsed, persisted as JSON, and removed. JSON parse failure never blocks startup — the
+app runs on defaults and surfaces the warning in the Settings status area.
+
+### 15.3 Apply timing
+
+| Timing | Fields | Mechanism |
+|---|---|---|
+| immediate | theme, stats, smoothing, scaling, fullscreen, preview fps, reconnect policy, viewer input gate, status writer, remember-role, tray | UI/command reads the current settings state on each event |
+| next session | bind/port, fps, quality, adaptive, audio enable/device/volume/buffer, host input permissions, session limit, worker threads | snapshotted into the existing `HostConfig`/`ViewerConfig` when the session starts; an active session is not mutated |
+| restart | log level | tracing subscriber is installed once at process start |
+
+`worker_threads` sizes the tokio runtime owned by each session; changing it therefore
+requires reconnecting rather than resizing a live runtime.
+
+### 15.4 Runtime application points
+
+- **Network:** host listener = `host_bind_addr(host_bind, host_port)` (`auto` → `0.0.0.0`);
+  viewer source address = `tls::connect_via` with a `tokio::net::TcpSocket` bound to
+  `viewer_bind` (family checked against the destination), wrapped in `connect_timeout`.
+- **Video:** `AdaptiveEncoder::new_with(fps, quality)` when adaptive, `::fixed(fps, quality)`
+  otherwise; the fixed mode never steps and reports `adapt: false`.
+- **Input:** `allow_input=false` → no injector and a "host disabled input" notice;
+  `allow_mouse`/`allow_keyboard` filter event categories before injection; `ReleaseAll`
+  bypasses the filter; `viewer_send_input=false` refuses submissions in the viewer backend.
+- **Audio:** host capture disabled → `AudioUnavailable` notice, no stream; viewer playback
+  uses `Playback::start_with(PlaybackOptions{device, volume_percent, max_buffered_ms})`;
+  a named device that does not exist is a visible error (no silent fallback), the queue cap
+  drops the oldest frames, and the callback applies linear volume.
+- **Diagnostics:** `init_tracing(level)` maps off/error/warn/info/debug; the status writer
+  emits `status.txt` from a snapshot that never contains the pairing code or pixels.
+
+### 15.5 Capability honesty
+
+The Security & capabilities panel is read-only and is built from `settings::capabilities()`,
+which reports the shipped JPEG path, states H.264-on-wire and hardware codecs are not used,
+and lists the locked security policies. No setting toggles a capability the build lacks.
+
+### 15.6 Dependency budget additions (ADR-025)
+
+`serde_json` (persistence/dev tests), `if-addrs` (interface enumeration) and
+`tracing-subscriber` (log-level setting) are now part of the budget; `tracing-subscriber`
+was already listed. All are safe, pure-Rust or small platform shims; `forbid(unsafe_code)`
+remains in every crate.

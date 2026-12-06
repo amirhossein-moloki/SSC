@@ -6,6 +6,16 @@
 
 ---
 
+## Snapshot — 2026-12-06 (session 5, settings system)
+
+| Item | State |
+|---|---|
+| Phase | v1.0 shipped on Windows. Settings system (M10) implemented: 10 categories / 30 typed fields, `config.json` v1 with atomic write + legacy migration, Apply/Cancel/Reset, immediate vs next-session vs restart timing, runtime wiring into host/viewer, read-only security panel. No protocol change. |
+| Current milestone | M10 — code, unit/integration tests and docs done on Windows; manual UI click-through and physical-platform matrix remain UNVERIFIED (M10-T10) |
+| Verification | fmt/clippy/workspace tests/tsc/app build green; two headless two-process pairs proved bind/port, fps/quality/adaptive, host-audio on/off, viewer playback+buffer, host input gate, TLS TOFU |
+| Git | local `main`; commit for this session pending at snapshot time |
+| Active blockers | same environment blockers as session 4 (no macOS/Linux, no second NIC, no GitHub remote); plus settings manual matrix not runnable non-interactively |
+
 ## Snapshot — 2026-12-06 (session 4)
 
 | Item | State |
@@ -30,6 +40,7 @@
 | M7 | Packaging | 🟨 Windows ✅ (MSI+NSIS built, NSIS install smoke passed); mac/linux CI-only | Version 1.0.0, bundle config + icons, `bundle` CI job (msi/dmg/appimage), README (install/firewall/limitations), permission guidance strings; local `cargo tauri build` produced MSI 4.34 MiB + NSIS 2.99 MiB; installed-NSIS host → CLI viewer smoke 102 frames/4 s, clean uninstall |
 | M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC encode verified (T0 WGC→CPU p95 6.71 ms; **T1 DD texture p95 5.87 ms, 0 readbacks/0 uploads over 65 s**, ffmpeg-clean); adapter+decode probes; media schema 3 negotiation + reselection + 4-combo loopback matrix (T13–T15); ADR-021/019/024 Accepted. **Missing:** H.264 wire transport (T16), hardware decode+present, QUIC, app fallback chain, AMF/oneVPL (env) |
 | M9 | Media v2: cross-platform + LAN | ⬜ Planned (env-blocked) | Task list written (M9-T1…T12); no macOS/Linux hardware, no AMD/Intel GPU |
+| M10 | Settings system | 🟨 Windows core verified | 30 settings / 10 categories, model+persistence+projection+UI+runtime, 12 app + 9 core + encoder/audio/net tests green, 2 two-process runs; manual matrix + macOS/Linux unverified |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
 
@@ -37,14 +48,14 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 | File | State | Notes |
 |---|---|---|
-| SPEC.md | ✅ v1.0 + v1.1 addendum | v1.0 scope shipped; §12 hardware-first/zero-copy targets marked Target/Research |
-| ARCHITECTURE.md | ✅ v1.0 + target §13/14 | §1–§12 as-built; §13 target media architecture; §14 migration + doc corrections |
-| ROADMAP.md | ✅ v1.0 + M8/M9 | M0–M7 shipped; M8/M9 media track planned; backlog unscheduled |
-| TASKS.md | ✅ living | M0–M7 history; M8/M9 media tasks added unchecked; D11–D15 doc tasks |
-| DECISIONS.md | ✅ living | ADR-001…016 Accepted (016 status corrected at M3 gate); ADR-017…023 Proposed |
-| TESTING.md | ✅ v1.0 + §9 | L1–L7; media benchmark contract §9 (planned, no tests exist yet) |
+| SPEC.md | ✅ v1.0 + v1.1 addendum + §13 settings | v1.0 scope shipped; §12 targets marked Target/Research; §13 setting inventory + acceptance criteria |
+| ARCHITECTURE.md | ✅ v1.0 + target §13/14 + §15 settings | §1–§12 as-built; §13 target media; §14 corrections; §15 settings layers/apply timing/runtime points |
+| ROADMAP.md | ✅ v1.0 + M8/M9/M10 | M0–M7 shipped; M8/M9 media track planned; M10 settings stages + exit criteria |
+| TASKS.md | ✅ living | M0–M7 history; M8/M9 media tasks; M10-T1…T9 done, M10-T10 unverified |
+| DECISIONS.md | ✅ living | ADR-001…016/019/021/024/025 Accepted; ADR-017/018/020/022/023 Proposed |
+| TESTING.md | ✅ v1.0 + §9/§10/§11 | L1–L7; media benchmark contract §9; §11 settings per-setting traceability |
 | PROGRESS.md | ✅ | This file |
-| AGENTS.md | ✅ v1.0 + §12 | Media architecture principles added to the operating contract |
+| AGENTS.md | ✅ v1.0 + §12/§13 | Media principles + settings honesty/testing rules |
 
 ## Media v2 (v1.1) — implementation status
 
@@ -91,6 +102,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
    (HW->HW, HW->SW, SW->HW, SW->SW) cannot exist without OpenH264-class code, which needs an
    ADR-022 licensing decision and a new dependency (ADR-010). CPU-only peers use the JPEG
    fallback instead (M8-T17); this is a product gap for bandwidth, not for connectivity.
+8. **Settings manual matrix unrun (M10-T10)** — theme/scaling/smoothing/fullscreen click-through, physical NIC removal/switch, VPN/virtual adapters, IPv6-only links, DHCP/route changes, session-limit expiry, named-device switching, and macOS/Linux builds were not exercised. Non-interactive runs cannot prove DOM behavior or device switching; rows stay UNVERIFIED (TESTING §11.2). Windows loopback settings behavior is verified.
 
 ## Verification log
 
@@ -154,6 +166,12 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M8-T13 (schema 3) | Media capabilities v3 (ADR-024): role-specific `MediaCaps` now carries H.264 profiles, pixel formats, max fps, audio caps and a feature mask; `negotiate` intersects each leg independently and demotes to JPEG/lower fps/no audio without failing. `FEATURE_H264_WIRE` is clear in this build, so live sessions now honestly select **JPEG** with reason "H.264 wire transport unavailable"; H.264 selection is covered by simulated caps. Fixtures regenerated for ids 14/15; new fixtures and duplex tests for ids 16/17. Core: 10-pair vendor matrix (disjoint profiles demote), degradation and reselection-guard tests. Fixture test asserts byte stability; 19 core tests green | `cargo test -p ssc-core`; `cargo test -p ssc-net` | ✅ (logic + fixtures; transport not claimed) |
 | 2026-12-06 | M8-T14 (reselection) | `MediaSwitch`/`MediaSwitchAck` (ids 16/17) + `selection_is_allowed`: a switch may lower fps/dimensions/tier but never raise or invent a leg, and must match `MEDIA_PROTOCOL_VERSION`. Duplex tests: encoder-loss switch accepted and applied only after ack; stale schema and over-claiming switch rejected with reasons. Mechanism is authenticated by the post-auth TLS session | `cargo test -p ssc-net media_switch` | ✅ (mechanism; no real accelerated stream yet to trigger it) |
 | 2026-12-06 | M8-T15 (CPU-only matrix) | `ssc-cli media-matrix`: HW→HW, HW→CPU-only, CPU-only→HW, CPU-only→CPU-only over loopback TLS (mock capture) — **4/4 sessions established, streamed frames, and matched the independently computed `negotiate` result**; every combo selected JPEG with a reason distinguishing "not offered by both peers" (CPU-only leg) from "wire transport unavailable" (HW/HW). Capability overrides: `--no-hw`/`SSC_FORCE_NO_HW`, `--no-decode`/`SSC_FORCE_NO_DECODE`. Release CPU-only bench (JPEG path): 20 s → 527/440 frames (26.3/22.0 fps), 38.4/32.8 Mbit/s, p95 104/105 ms, **38.06 s process CPU per 20 s wall** (~1.9 cores of i5-11400, loaded machine); PerfAdjust dropped quality/fps under congestion. **Simulated capability tests, not physical vendor validation**; RSS soak pending | `cargo run -p ssc-cli -- media-matrix --seconds 3`; `ssc-cli bench --seconds 20 --mock`; PowerShell `TotalProcessorTime` | 🟨 (matrix + CPU cost; physical pairs and soak remain) |
+
+| 2026-12-06 | M10-T1/T2 | Settings model + persistence: 9 core tests (defaults, 30-field count, ranges, sanitize, legacy text, JSON roundtrip, partial JSON) and 12 app tests (save/reload restart, legacy migration removes `settings.txt`, corrupt JSON → defaults, interface list, real socket bind+accept, bind parsing, projection, port override) green | `cargo test --workspace` | ✅ |
+| 2026-12-06 | M10-T3 | Interface/bind: `interfaces()` includes 127.0.0.1 and sorts loopback first; a real `TcpListener` bound to a listed interface accepted a real client; `auto` → `0.0.0.0:port`; non-local literal rejected | app settings tests | ✅ (Windows) |
+| 2026-12-06 | M10-T4/T5/T6 | Runtime wiring: `HostConfig`/`ViewerConfig` projection test; encoder `fixed` never adapts and honors clamped start quality; playback options (device/volume/buffer) unit tests; host input filter keeps ReleaseAll while dropping disabled categories | `cargo test --workspace` | ✅ |
+| 2026-12-06 | M10-T8 (integration pair 1) | Two app instances + `config.json` on 127.0.0.1:47651, stream_fps 20, jpeg_quality 65, adaptive off: host `state=streaming frames=32 quality=Some(65) target_fps=Some(20) control_active=true`, viewer `state=connected 1920x1080 frames=32 quality=Some(65) target_fps=Some(20) host_fp=1BAF…` → bind, port, fixed quality/fps, host input gate, TOFU all observed | `out/settings-int/host1.status.txt`, `viewer1.status.txt` | ✅ (Windows) |
+| 2026-12-06 | M10-T8 (integration pair 2) | 127.0.0.1:47652, stream_fps 15, quality 70, adaptive on, host input off, audio on both sides: host `frames=33 fps=4.0 quality=Some(50) target_fps=Some(15) control_active=false audio_frames=470 audio_active=true notice="system audio: synthetic tone (mock)"`, viewer `frames=33 quality=Some(50) target_fps=Some(15) audio_frames=463 audio_buf_ms=20 audio_active=true` → adaptive demotion, input gate off, audio capture+playback with configured buffer | `out/settings-int/` | ✅ (mock audio; fps depressed by two GUI instances; audibility not measured) |
 
 ## Environment notes (for future sessions)
 
@@ -226,3 +244,11 @@ holding `%LOCALAPPDATA%\com.ssc.app\EBWebView`, which makes the next launch pani
 command line mentions `com.ssc.app`/`ssc-app.exe`, or delete that regenerable cache folder.
 Use `taskkill //F //IM ssc-app.exe` (not `kill $!`) to stop test instances — Git Bash `kill`
 does not reach the native Windows process.
+
+**Settings system (2026-12-06, session 5):** M10 code, tests and docs are in the tree. Verified
+on Windows: model/persistence/migration unit+app tests, real socket bind, two-process loopback
+pairs for bind/port/fps/quality/adaptive/audio/input-gate/TLS. Not verified: manual UI
+click-through (theme/scaling/smoothing/fullscreen), physical adapter removal/VPN/IPv6/DHCP/reconnect
+timing, session-limit expiry, named audio-device switching, audio audibility, macOS/Linux builds.
+Test artifacts `out/settings-int/` and the temporary `%APPDATA%/com.ssc.desktop/config.json`
+were used for the runs; the config file predates none and should be removed if unwanted.
