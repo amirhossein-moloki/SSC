@@ -378,6 +378,12 @@
   - Deps: ADR-018 (or interim ADR) Accepted, M8-T5/T7. Acceptance: selected codec actually
     streams with the negotiated profile/format; set `FEATURE_H264_WIRE` only when true;
     reselection exercised on a real encoder loss. **Blocked:** no transport decision yet.
+- [ ] M8-T17 Software H.264 encode/decode leg (OpenH264-class) for CPU-only peers
+  - Deps: ADR-022 licensing decision + dependency ADR (ADR-010 budget). Acceptance: a real
+    software encoder/decoder passes the same probe + bitstream validation as NVENC and can be
+    selected as the SW-encode legs of the preferred-path order. **Blocked:** adds a new
+    dependency and patent-licensing exposure; until resolved the CPU-only leg is JPEG, which
+    is a supported configuration (ADR-024).
 
 ## M9 — Media v2: cross-platform, LAN, release gate (planned)
 

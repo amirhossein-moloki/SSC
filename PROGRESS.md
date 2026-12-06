@@ -87,6 +87,10 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 6. **Physical heterogeneous matrix + CPU-only soak** - vendor pairs and HW↔CPU-only on real
    machines (SPEC §12.9 HX-2/HX-3), driver reset, and a 60-120 min RSS soak remain unrun
    (TESTING §10.2). The loopback matrix proves the logic only and is labelled simulated.
+7. **No software H.264 codec** - the SW-encode/SW-decode legs of the preferred-path order
+   (HW->HW, HW->SW, SW->HW, SW->SW) cannot exist without OpenH264-class code, which needs an
+   ADR-022 licensing decision and a new dependency (ADR-010). CPU-only peers use the JPEG
+   fallback instead (M8-T17); this is a product gap for bandwidth, not for connectivity.
 
 ## Verification log
 
