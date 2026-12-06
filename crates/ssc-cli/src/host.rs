@@ -14,8 +14,8 @@ use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
 use ssc_net::session::{
-    generate_pairing_code, host_handshake, read_message, write_message, HostInfo, Lockout, Session,
-    WatchdogAction,
+    generate_pairing_code, host_handshake, host_media_handshake, read_message, write_message,
+    HostInfo, Lockout, Session, WatchdogAction,
 };
 use ssc_net::tls;
 use tokio::net::TcpListener;
@@ -37,6 +37,8 @@ pub struct ServeConfig {
     pub mock_audio: bool,
     pub data_dir: std::path::PathBuf,
     pub once: bool,
+    /// Exchange v2 media capabilities (`--media-h264`; both peers must opt in)
+    pub media_h264: bool,
 }
 
 /// System-audio behaviour chosen by the host CLI/app.
@@ -53,6 +55,7 @@ pub(crate) struct StreamSettings {
     pub mock: bool,
     pub mock_input: bool,
     pub audio: AudioMode,
+    pub media_h264: bool,
 }
 
 pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -87,6 +90,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     AudioMode::Real
                 },
+                media_h264: cfg.media_h264,
             },
             &mut lockout,
         )
@@ -141,6 +145,21 @@ pub(crate) async fn accept_one_session(
         wants_audio = viewer.wants_audio,
         "viewer authenticated"
     );
+
+    if settings.media_h264 {
+        let caps = crate::media::host_caps(first.width, first.height, settings.fps);
+        let (viewer_caps, selected) = host_media_handshake(&mut stream, &caps).await?;
+        println!(
+            "[host] media: viewer offered {:?}, selected {:?} {}x{} tier {:?} ({})",
+            viewer_caps.codecs,
+            selected.codec,
+            selected.width,
+            selected.height,
+            selected.copy_tier,
+            selected.reason
+        );
+        println!("[host] note: video still streams JPEG in this build (H.264 transport pending)");
+    }
 
     let audio_mode = if viewer.wants_audio {
         settings.audio

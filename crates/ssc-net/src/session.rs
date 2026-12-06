@@ -9,8 +9,8 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use ssc_core::protocol::{
-    decode, encode, AuthRequest, AuthResult, ErrorMsg, Hello, HelloAck, Message, Platform,
-    ProtocolError, MAX_MESSAGE_LEN, PROTOCOL_VERSION,
+    decode, encode, negotiate, AuthRequest, AuthResult, ErrorMsg, Hello, HelloAck, MediaCaps,
+    MediaSelect, Message, Platform, ProtocolError, MAX_MESSAGE_LEN, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -321,6 +321,51 @@ where
         }),
     )
     .await
+}
+
+/// Host half of the optional v2 media negotiation, run right after a
+/// successful handshake when both peers opt in. Reads the viewer's
+/// `MediaCaps` and answers with the intersection as `MediaSelect`.
+///
+/// The exchange is opt-in on both sides: v1 peers never send these messages
+/// and are unaffected.
+pub async fn host_media_handshake<S>(
+    stream: &mut S,
+    host_caps: &MediaCaps,
+) -> Result<(MediaCaps, MediaSelect), SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let viewer = match read_message(stream).await? {
+        Message::MediaCaps(caps) => caps,
+        _ => {
+            let _ = write_error(stream, "expected MediaCaps").await;
+            return Err(SessionError::Unexpected {
+                expected: "MediaCaps",
+            });
+        }
+    };
+    let selected = negotiate(host_caps, &viewer);
+    write_message(stream, &Message::MediaSelect(selected.clone())).await?;
+    Ok((viewer, selected))
+}
+
+/// Viewer half of the optional v2 media negotiation: announces capabilities
+/// and returns the host's selection.
+pub async fn viewer_media_handshake<S>(
+    stream: &mut S,
+    viewer_caps: &MediaCaps,
+) -> Result<MediaSelect, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_message(stream, &Message::MediaCaps(viewer_caps.clone())).await?;
+    match read_message(stream).await? {
+        Message::MediaSelect(selected) => Ok(selected),
+        _ => Err(SessionError::Unexpected {
+            expected: "MediaSelect",
+        }),
+    }
 }
 
 /// Outcome of one failed pairing attempt.
@@ -691,6 +736,66 @@ mod tests {
             host_task.await.unwrap(),
             Err(SessionError::Version { peer: 9, .. })
         ));
+    }
+
+    fn caps(codecs: &[ssc_core::protocol::VideoCodec]) -> MediaCaps {
+        MediaCaps {
+            protocol_version: PROTOCOL_VERSION,
+            codecs: codecs.to_vec(),
+            hw_encode: false,
+            hw_decode: false,
+            max_width: 1920,
+            max_height: 1080,
+            copy_tier: ssc_core::protocol::CopyTier::T0,
+        }
+    }
+
+    #[tokio::test]
+    async fn media_handshake_selects_h264_when_both_offer_it() {
+        use ssc_core::protocol::VideoCodec;
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(8192);
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(6)).await?;
+            host_media_handshake(&mut host_side, &caps(&[VideoCodec::H264, VideoCodec::Jpeg])).await
+        });
+        viewer_handshake(&mut viewer_side, Platform::Windows, false, "123456", None)
+            .await
+            .unwrap();
+        let selected = viewer_media_handshake(
+            &mut viewer_side,
+            &caps(&[VideoCodec::H264, VideoCodec::Jpeg]),
+        )
+        .await
+        .unwrap();
+        let (viewer_caps, host_selected) = host_task.await.unwrap().unwrap();
+        assert_eq!(viewer_caps.codecs.len(), 2);
+        assert_eq!(selected, host_selected);
+        assert_eq!(selected.codec, VideoCodec::H264);
+        assert_eq!((selected.width, selected.height), (1920, 1080));
+    }
+
+    #[tokio::test]
+    async fn media_handshake_demotes_to_jpeg_on_mismatch() {
+        use ssc_core::protocol::VideoCodec;
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(8192);
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(7)).await?;
+            host_media_handshake(&mut host_side, &caps(&[VideoCodec::Jpeg])).await
+        });
+        viewer_handshake(&mut viewer_side, Platform::Windows, false, "123456", None)
+            .await
+            .unwrap();
+        let selected = viewer_media_handshake(
+            &mut viewer_side,
+            &caps(&[VideoCodec::H264, VideoCodec::Jpeg]),
+        )
+        .await
+        .unwrap();
+        host_task.await.unwrap().unwrap();
+        assert_eq!(selected.codec, VideoCodec::Jpeg);
+        assert!(selected.reason.contains("JPEG"));
     }
 
     #[test]

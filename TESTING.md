@@ -209,6 +209,7 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 | Decoder init failure | same on viewer | codec renegotiation or host JPEG fallback |
 | Driver reset | disable/re-enable device mid-session (manual) | re-init or software fallback, session survives |
 | No HW at all | force software | SW H.264/JPEG path meets its own latency class |
+| Capability mismatch (v2) | `serve --media-h264` with/without `SSC_FORCE_NO_HW=1` + `connect --media-h264` | intersection selected; no shared codec → JPEG with reason, session alive |
 | Hybrid GPU | laptop with iGPU+dGPU (manual) | encode on capture adapter; cross-adapter copy counted |
 
 ### 9.5 Hybrid-GPU matrix (manual, per M8/M9)

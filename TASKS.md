@@ -320,11 +320,15 @@
 - [ ] M8-T8 Copy instrumentation: capture readbacks, uploads, decode→present copies
   - Deps: M8-T4/T5/T7. Acceptance: `bench` prints per-frame counts; a measured zero-readback
     claim is possible only when the counter is 0 for a full run (tier evidence).
-- [ ] M8-T9 Protocol v2 `MediaCaps` handshake (feature-gated, loopback only)
+- [x] M8-T9 Protocol v2 `MediaCaps` handshake (feature-gated, loopback only)
   - Deps: M8-T1. Acceptance: golden fixtures + round-trip tests; v1 peers unaffected; mismatch
     demotion tested (host without HW ↔ viewer with HW, and vice versa).
-  - **Status: PARTIAL (2026-12-06)** — message types, `negotiate()` and fixtures/tests done;
-    `serve`/`connect` do not exchange them yet.
+  - **Done (2026-12-06)** — `ssc-net::session::{host_media_handshake, viewer_media_handshake}`
+    exchange `MediaCaps`→`MediaSelect` right after auth; `ssc-cli serve/connect --media-h264`
+    opt in (both sides required). Loopback over TLS: H.264 1920x1080 T0 selected when the NVENC
+    probe succeeds; `SSC_FORCE_NO_HW=1` host demotes the same session to JPEG with reason.
+    2 new ssc-net duplex tests (select + mismatch demotion); v1 path unchanged (bench 300
+    frames/30 fps/p95 25 ms). The selected codec is not yet used for transport (stream still JPEG).
 - [ ] M8-T10 App integration: HW → SW → JPEG fallback chain with user-readable notices
   - Deps: M8-T5/T7/T9. Acceptance: env kill-switches force each tier; status file exposes
     codec/tier; session never fails due to acceleration.

@@ -10,6 +10,56 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use ssc_core::protocol::{CopyTier, MediaCaps, VideoCodec};
+
+/// Media protocol generation carried in `MediaCaps` (the control protocol
+/// stays v1; these messages are the opt-in v2 extension).
+pub const MEDIA_VERSION: u16 = 2;
+
+/// Host capabilities for the optional negotiation: H.264 is offered only
+/// when a real NVENC session initializes at the session size; JPEG always is.
+pub fn host_caps(width: u32, height: u32, fps: u32) -> MediaCaps {
+    let h264 = ssc_media_hw::probe_h264_encoder(width & !1, height & !1, fps, 6000).is_ok();
+    let mut codecs = vec![VideoCodec::Jpeg];
+    if h264 {
+        codecs.insert(0, VideoCodec::H264);
+    }
+    MediaCaps {
+        protocol_version: MEDIA_VERSION,
+        codecs,
+        hw_encode: h264,
+        hw_decode: false,
+        max_width: width,
+        max_height: height,
+        copy_tier: CopyTier::T0,
+    }
+}
+
+/// Viewer capabilities: H.264 only when the driver reports D3D11VA H.264
+/// with NV12 output. This advertises decode capability; the viewer does not
+/// yet render H.264 (the stream stays JPEG until M8-T7/T10).
+pub fn viewer_caps() -> MediaCaps {
+    #[cfg(windows)]
+    let h264 = ssc_media_hw::probe_h264_decoder()
+        .map(|caps| caps.h264_d3d11va && caps.h264_nv12_output)
+        .unwrap_or(false);
+    #[cfg(not(windows))]
+    let h264 = false;
+    let mut codecs = vec![VideoCodec::Jpeg];
+    if h264 {
+        codecs.insert(0, VideoCodec::H264);
+    }
+    MediaCaps {
+        protocol_version: MEDIA_VERSION,
+        codecs,
+        hw_encode: false,
+        hw_decode: h264,
+        max_width: 3840,
+        max_height: 2160,
+        copy_tier: CopyTier::T0,
+    }
+}
+
 pub fn run(
     width: u32,
     height: u32,

@@ -78,6 +78,9 @@ enum Cmd {
         /// Exit after the first session (scripted tests)
         #[arg(long)]
         once: bool,
+        /// Offer H.264 in the optional v2 media negotiation (both peers must enable it)
+        #[arg(long)]
+        media_h264: bool,
     },
     /// Connect to a host, authenticate, and report received-frame statistics
     Connect {
@@ -100,6 +103,9 @@ enum Cmd {
         /// Request and play host system audio
         #[arg(long)]
         audio: bool,
+        /// Offer H.264 in the optional v2 media negotiation (both peers must enable it)
+        #[arg(long)]
+        media_h264: bool,
     },
     /// Loopback host+viewer benchmark over TLS (p50/p95 latency, fps, bitrate)
     Bench {
@@ -175,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mock_audio,
             data_dir,
             once,
+            media_h264,
         } => {
             host::serve(host::ServeConfig {
                 bind,
@@ -187,6 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mock_audio,
                 data_dir,
                 once,
+                media_h264,
             })
             .await
         }
@@ -198,6 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fingerprint,
             send_input,
             audio,
+            media_h264,
         } => {
             viewer::connect(viewer::ConnectConfig {
                 addr,
@@ -207,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fingerprint,
                 send_input,
                 audio,
+                media_h264,
             })
             .await
         }

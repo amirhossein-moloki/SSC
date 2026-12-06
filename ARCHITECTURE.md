@@ -258,8 +258,10 @@ in `ssc-core`/`ssc-media-hw`; raw handles never cross crate boundaries (ADR-021)
 behind a vendored `nvEncodeAPI.h` C shim (`native/ssc_nvenc.c`); the safe API is
 `NvencEncoder::{new, encode_nv12}` plus `probe_h264_encoder`. `ssc-view`/`ssc-render` do not
 exist yet, so decode/present and the generic traits remain target state. Protocol ids 14/15
-(`MediaCaps`, `MediaSelect`) are implemented in `ssc-core` with fixtures; `ssc-net` does not
-use them yet.
+(`MediaCaps`, `MediaSelect`) are implemented in `ssc-core` with fixtures; `ssc-net` exposes
+`host_media_handshake`/`viewer_media_handshake` (exchange runs **after auth**, opt-in on both
+sides) and `ssc-cli serve/connect --media-h264` exercises H.264 selection and JPEG demotion.
+The stream itself is still JPEG: the selected codec is not yet carried on the wire.
 
 ### 13.2 Capture adapters (host)
 

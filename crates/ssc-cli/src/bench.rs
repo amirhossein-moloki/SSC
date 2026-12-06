@@ -47,6 +47,7 @@ pub async fn bench(seconds: u64, fps: u32, mock: bool) -> Result<(), Box<dyn std
                 } else {
                     AudioMode::Real
                 },
+                media_h264: false,
             },
             &mut lockout,
         )
@@ -64,6 +65,7 @@ pub async fn bench(seconds: u64, fps: u32, mock: bool) -> Result<(), Box<dyn std
         None,
         // Request audio and decode it, but do not open a playback device.
         Some(false),
+        false,
     )
     .await?;
     let host_result = host.await?;

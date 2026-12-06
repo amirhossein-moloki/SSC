@@ -278,11 +278,11 @@ pub enum CopyTier {
     T2,
 }
 
-/// v2 capability announcement exchanged after `HelloAck`, before auth.
+/// v2 capability announcement exchanged after authentication, before media
+/// starts (opt-in on both peers; v1 peers never send it).
 ///
-/// Capabilities are not secrets; media still starts only after
-/// `AuthResult::Ok`, and the selected configuration is an intersection of
-/// both peers (SPEC §12.1) computed by [`negotiate`].
+/// Capabilities are not secrets, and the selected configuration is an
+/// intersection of both peers (SPEC §12.1) computed by [`negotiate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCaps {
     pub protocol_version: u16,

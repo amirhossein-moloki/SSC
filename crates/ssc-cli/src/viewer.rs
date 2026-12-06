@@ -14,7 +14,9 @@ use ssc_audio::{AudioDecoder, JitterBuffer, Playback};
 use ssc_core::protocol::{
     Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport, Ping, Pong,
 };
-use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
+use ssc_net::session::{
+    read_message, viewer_handshake, viewer_media_handshake, write_message, SessionError,
+};
 use ssc_net::tls::{self, PinPolicy};
 use tokio::io::{ReadHalf, WriteHalf};
 
@@ -40,6 +42,8 @@ pub struct ConnectConfig {
     pub fingerprint: Option<String>,
     pub send_input: Option<SendInput>,
     pub audio: bool,
+    /// Exchange v2 media capabilities (`--media-h264`; both peers must opt in)
+    pub media_h264: bool,
 }
 
 #[derive(Debug, Default)]
@@ -156,6 +160,7 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
         cfg.fingerprint.as_deref(),
         cfg.send_input,
         cfg.audio.then_some(true),
+        cfg.media_h264,
     )
     .await?;
     let (p50, p95) = stats.percentiles();
@@ -185,6 +190,7 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     addr: &str,
     code: &str,
@@ -194,6 +200,7 @@ pub async fn run(
     send_input: Option<SendInput>,
     // Some(play) requests audio; `play` also opens a local output device.
     audio: Option<bool>,
+    media_h264: bool,
 ) -> Result<ViewerStats, Box<dyn std::error::Error>> {
     if seconds == 0 {
         return Err(io::Error::other("--seconds must be at least 1").into());
@@ -232,6 +239,7 @@ pub async fn run(
             save_frames,
             send_input,
             audio,
+            media_h264,
             &mut stats,
             reconnected,
             &mut backoff,
@@ -309,6 +317,7 @@ async fn session_attempt(
     save_frames: Option<&Path>,
     send_input: Option<SendInput>,
     audio: Option<bool>,
+    media_h264: bool,
     stats: &mut ViewerStats,
     reconnected: bool,
     backoff: &mut Backoff,
@@ -348,6 +357,23 @@ async fn session_attempt(
     );
     if reconnected {
         stats.reconnects += 1;
+    }
+
+    if media_h264 {
+        let caps = crate::media::viewer_caps();
+        match viewer_media_handshake(&mut stream, &caps).await {
+            Ok(selected) => {
+                println!(
+                    "media negotiated: {:?} {}x{} tier {:?} ({}) — video still JPEG in this build",
+                    selected.codec,
+                    selected.width,
+                    selected.height,
+                    selected.copy_tier,
+                    selected.reason
+                );
+            }
+            Err(e) => return AttemptEnd::Dropped(format!("media negotiation failed: {e}")),
+        }
     }
 
     if let Some(mode) = send_input {
