@@ -6,3 +6,10 @@ license.workspace = true
 description = "SSC screen capture abstraction"
 
 [dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "1.5.0"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+scap = "0.1.0-beta.1"

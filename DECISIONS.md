@@ -131,6 +131,53 @@
 
 ---
 
+## ADR-013 — CLI and test-helper crates: clap + png
+
+- **Status:** Accepted (2026-12-06)
+- **Context:** `ssc-cli` needs robust argument parsing (`capture-test`, later `serve`/`connect`/
+  `bench`), and the M2 acceptance criterion requires writing captured frames to PNG files for
+  visual verification. Hand-rolled parsing and PNG encoding would be error-prone.
+- **Decision:** Add `clap` 4 (derive) and `png` 0.18 as direct dependencies of `ssc-cli` only.
+  No other crate may depend on them. `scap` 0.0.8 (stable; beta 0.1 line not used in v1.0) is
+  added to `ssc-capture` as planned in ARCHITECTURE §10.
+- **Consequences:** Small, well-maintained dependency surface confined to tooling. If scap 0.0.8
+  fails to build on the pinned toolchain, substituting the 0.1.0-beta line requires a follow-up
+  ADR before merge (per ADR-010).
+
+## ADR-014 — Substitute scap 0.0.8 with the maintained 0.1.0-beta line
+
+- **Status:** Partially superseded by ADR-015 (2026-12-06) — Windows uses `windows-capture`
+  directly; scap is kept only for the Linux/macOS compile path
+- **Context:** M2 build failed: `scap` 0.0.8 depends on `windows-capture ^1.3.6`, whose current
+  resolution (1.5.x) changed `WCSettings::new`; pinning 1.3.6 still fails with unresolved
+  imports/methods. The 0.0.8 line is effectively unbuildable on the current crates ecosystem.
+- **Decision:** Use `scap` **0.1.0-beta.1** (actively maintained rewrite) in `ssc-capture`.
+  The beta boundary is isolated behind our `CaptureSource` trait; if it proves unstable, the
+  alternative is using `windows-capture` directly per-OS, which is a larger change requiring
+  its own ADR. Version is pinned in `Cargo.lock` (committed).
+- **Consequences:** We depend on a beta for capture only. `capture-test` (M2) is the gate that
+  proves it works on each OS; failures are surfaced early. Revisit at M7 if a stable release
+  appears.
+
+## ADR-015 — Capture backends: direct `windows-capture` on Windows; `scap` only for Linux/macOS
+
+- **Status:** Accepted (2026-12-06) — supersedes the Windows portion of ADR-014
+- **Context:** Both scap releases are unbuildable against published `windows-capture`
+  (0.0.8 vs ^1.3.6 and 0.1.0-beta.1 vs 1.5.0 both fail: removed `timespan`, changed
+  `WCSettings::new`). Blocking M2 on a broken upstream is not acceptable; the underlying
+  Windows backend (`windows-capture` 1.5.0) works and is maintained.
+- **Decision:** Implement the Windows backend directly with `windows-capture` 1.5.0
+  (Graphics Capture API, BGRA, callback → channel bridge to our blocking `CaptureSource`).
+  Keep `scap` 0.1.0-beta.1 **only** for Linux/macOS compile paths (`cfg`-gated), since it
+  cannot be verified on this Windows-only environment anyway; CI/machine smoke tests decide
+  their fate at M7. Public API is the OS-neutral `CaptureSource` + `primary(fps)` factory.
+- **Consequences:** Windows capture is real and testable locally now. Linux/macOS backends
+  compile behind cfg but are unverified until a machine/CI runner runs `capture-test`
+  (recorded as an environment blocker in `PROGRESS.md`). Swapping a backend later does not
+  touch encoding/transport.
+
+---
+
 ## Version pins (recorded at M0, 2026-12-06)
 
 - Rust toolchain: **1.100.1** (pinned in `rust-toolchain.toml`; rustfmt + clippy components)

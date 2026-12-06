@@ -6,4 +6,6 @@ license.workspace = true
 description = "SSC headless test and benchmark tools"
 
 [dependencies]
-ssc-core = { path = "../ssc-core" }
+ssc-capture = { path = "../ssc-capture" }
+clap = { version = "4", features = ["derive"] }
+png = "0.18"

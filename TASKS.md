@@ -45,8 +45,12 @@
 
 ## M2 — Capture + preview
 
-- [ ] M2-T1 `ssc-capture`: `Frame` type + backend trait; `scap` backend behind cfg features
-- [ ] M2-T2 `ssc-cli capture-test --out <dir> --count <n>` writes PNGs + prints fps
+- [x] M2-T1 `ssc-capture`: `Frame` type + backend trait; `scap` backend behind cfg features
+  - Windows: `windows-capture` 1.5 latest-frame slot (drop-oldest), verified real desktop (ADR-015);
+    Linux/macOS scap path compile-gated, unverified on this machine (see `PROGRESS.md`)
+- [x] M2-T2 `ssc-cli capture-test --out <dir> --count <n>` writes PNGs + prints fps
+  - `--seconds N` measures true arrival pacing (no PNG in the loop); PNG mode reports wall rate incl. encoding.
+    2026-12-06 Windows: 10 valid 1920x1080 PNGs; pacing 27.5 fps, p50 36.4 ms (30 fps target)
 - [ ] M2-T3 Tauri role screen + "Preview capture" live view (canvas)
 - [ ] M2-T4 macOS Screen Recording permission detection + user message
 - [ ] M2-T5 Wayland detection + explicit limitation message; X11 path verified
