@@ -4,6 +4,64 @@ if (!tauri) {
     throw new Error("Tauri runtime is not available (run inside the SSC app)");
 }
 const invoke = tauri.core.invoke;
+const toastEl = document.querySelector("#toast");
+let toastTimer;
+function toast(message, tone = "info") {
+    toastEl.textContent = message;
+    toastEl.dataset.show = "true";
+    toastEl.dataset.tone = tone;
+    if (toastTimer !== undefined) {
+        window.clearTimeout(toastTimer);
+    }
+    toastTimer = window.setTimeout(() => {
+        toastEl.dataset.show = "false";
+    }, tone === "error" ? 6000 : 2600);
+}
+function setBusy(button, busy, label) {
+    if (!button.dataset.idleLabel) {
+        button.dataset.idleLabel = button.textContent ?? "";
+    }
+    button.disabled = busy;
+    button.setAttribute("aria-busy", String(busy));
+    button.textContent = busy ? label : button.dataset.idleLabel;
+}
+const confirmDialog = document.querySelector("#confirm");
+const confirmTitle = document.querySelector("#confirm-title");
+const confirmMessage = document.querySelector("#confirm-message");
+const confirmOk = document.querySelector("#confirm-ok");
+const confirmCancel = document.querySelector("#confirm-cancel");
+function confirmAction(options) {
+    confirmTitle.textContent = options.title;
+    confirmMessage.textContent = options.message;
+    confirmOk.textContent = options.confirmLabel;
+    confirmOk.classList.toggle("danger", options.danger === true);
+    confirmOk.classList.toggle("primary", options.danger !== true);
+    return new Promise((resolve) => {
+        const cleanup = () => {
+            confirmOk.removeEventListener("click", onOk);
+            confirmCancel.removeEventListener("click", onCancel);
+            confirmDialog.removeEventListener("close", onClose);
+        };
+        const finish = (result) => {
+            cleanup();
+            if (confirmDialog.open) {
+                confirmDialog.close();
+            }
+            resolve(result);
+        };
+        const onOk = () => finish(true);
+        const onCancel = () => finish(false);
+        const onClose = () => {
+            cleanup();
+            resolve(false);
+        };
+        confirmOk.addEventListener("click", onOk);
+        confirmCancel.addEventListener("click", onCancel);
+        confirmDialog.addEventListener("close", onClose);
+        confirmDialog.showModal();
+        confirmCancel.focus();
+    });
+}
 const startBtn = document.querySelector("#start");
 const stopBtn = document.querySelector("#stop");
 const canvas = document.querySelector("#preview");
@@ -158,8 +216,12 @@ const tabViewer = document.querySelector("#tab-viewer");
 const panelHost = document.querySelector("#panel-host");
 const panelViewer = document.querySelector("#panel-viewer");
 function selectRole(role) {
-    tabHost.setAttribute("aria-selected", String(role === "host"));
-    tabViewer.setAttribute("aria-selected", String(role === "viewer"));
+    const tabs = [tabHost, tabViewer];
+    for (const tab of tabs) {
+        const selected = tab === (role === "host" ? tabHost : tabViewer);
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+    }
     panelHost.classList.toggle("active", role === "host");
     panelViewer.classList.toggle("active", role === "viewer");
 }
@@ -171,6 +233,32 @@ tabViewer.addEventListener("click", () => {
     selectRole("viewer");
     saveSettings("viewer");
 });
+for (const tab of [tabHost, tabViewer]) {
+    tab.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+            event.preventDefault();
+            selectRole("viewer");
+            saveSettings("viewer");
+            tabViewer.focus();
+        }
+        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+            event.preventDefault();
+            selectRole("host");
+            saveSettings("host");
+            tabHost.focus();
+        }
+        else if (event.key === "Home") {
+            event.preventDefault();
+            selectRole("host");
+            tabHost.focus();
+        }
+        else if (event.key === "End") {
+            event.preventDefault();
+            selectRole("viewer");
+            tabViewer.focus();
+        }
+    });
+}
 function clone(value) {
     return JSON.parse(JSON.stringify(value));
 }
@@ -194,6 +282,21 @@ const startScreen = document.querySelector("#start-screen");
 const startHostBtn = document.querySelector("#start-host");
 const startViewerBtn = document.querySelector("#start-viewer");
 const startLastEl = document.querySelector("#start-last");
+const startSettingsBtn = document.querySelector("#start-settings");
+const startInertTargets = [
+    document.querySelector(".skip-link"),
+    document.querySelector("header"),
+    ...Array.from(document.querySelectorAll("#main > :not(#start-screen)")),
+];
+function setStartScreenVisible(visible) {
+    startScreen.classList.toggle("hidden", !visible);
+    for (const el of startInertTargets) {
+        el.inert = visible;
+    }
+    if (visible) {
+        startHostBtn.focus();
+    }
+}
 function saveSettings(role) {
     const addr = viewerAddr.value.trim();
     void invoke("settings_save", {
@@ -202,11 +305,14 @@ function saveSettings(role) {
     }).catch(() => undefined);
 }
 function enterRole(role) {
-    startScreen.classList.add("hidden");
+    setStartScreenVisible(false);
     selectRole(role);
     saveSettings(role);
     if (role === "viewer") {
         viewerAddr.focus();
+    }
+    else {
+        tabHost.focus();
     }
 }
 startHostBtn.addEventListener("click", () => enterRole("host"));
@@ -222,7 +328,7 @@ function setText(el, text) {
 }
 function setNotice(el, text) {
     el.textContent = text ?? "";
-    el.style.display = text ? "block" : "none";
+    el.dataset.visible = text ? "true" : "false";
 }
 // --- Host
 const hostPort = document.querySelector("#host-port");
@@ -245,11 +351,14 @@ const hostAudioEl = document.querySelector("#host-audio");
 const hostNoticeEl = document.querySelector("#host-notice");
 const hostErrorEl = document.querySelector("#host-error");
 let hostTimer;
+let lastHost = null;
+let hostStarting = false;
 function renderHost(snapshot) {
+    lastHost = snapshot;
     if (snapshot.running) {
-        startScreen.classList.add("hidden");
+        setStartScreenVisible(false);
     }
-    setState(hostStateEl, snapshot.running ? snapshot.state : "idle");
+    setState(hostStateEl, snapshot.running ? snapshot.state : hostStarting ? "starting" : "idle");
     setText(hostPeerEl, snapshot.peer ? `peer ${snapshot.peer}` : "");
     setText(hostCodeEl, snapshot.running ? snapshot.code : "–");
     const addresses = snapshot.running
@@ -258,7 +367,8 @@ function renderHost(snapshot) {
             : `port ${snapshot.port}`
         : "–";
     setText(hostAddrEl, addresses);
-    setText(hostFpEl, snapshot.running ? `${snapshot.fingerprint_short} · ${snapshot.fingerprint}` : "–");
+    setText(hostFpEl, snapshot.running ? snapshot.fingerprint_short : "–");
+    hostFpEl.title = snapshot.running ? snapshot.fingerprint : "";
     setText(hostFramesEl, String(snapshot.frames));
     setText(hostFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
     setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
@@ -268,7 +378,7 @@ function renderHost(snapshot) {
     setText(hostAudioEl, snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
-    hostStartBtn.disabled = snapshot.running;
+    hostStartBtn.disabled = snapshot.running || hostStarting;
     hostStopBtn.disabled = !snapshot.running;
     hostDisconnectBtn.disabled = snapshot.peer === null;
     hostBlockBtn.disabled = snapshot.peer === null;
@@ -290,40 +400,90 @@ async function pollHost() {
     }
 }
 hostStartBtn.addEventListener("click", async () => {
+    hostStarting = true;
     hostStartBtn.disabled = true;
+    setBusy(hostStartBtn, true, "Starting…");
     setNotice(hostErrorEl, null);
     const port = Number.parseInt(hostPort.value, 10);
+    if (Number.isNaN(port) || port < 1 || port > 65535) {
+        toast("Port must be between 1 and 65535.", "error");
+        hostPort.setAttribute("aria-invalid", "true");
+        hostStarting = false;
+        setBusy(hostStartBtn, false, "");
+        return;
+    }
+    hostPort.removeAttribute("aria-invalid");
     try {
         renderHost(await invoke("host_start", { port }));
     }
     catch (e) {
         setNotice(hostErrorEl, String(e));
-        hostStartBtn.disabled = false;
+    }
+    finally {
+        hostStarting = false;
+        setBusy(hostStartBtn, false, "");
+        if (lastHost) {
+            renderHost(lastHost);
+        }
     }
 });
 hostStopBtn.addEventListener("click", async () => {
+    if (lastHost?.peer) {
+        const ok = await confirmAction({
+            title: "Stop hosting?",
+            message: `The viewer at ${lastHost.peer} will be disconnected. The pairing code will be invalidated.`,
+            confirmLabel: "Stop hosting",
+            danger: true,
+        });
+        if (!ok) {
+            return;
+        }
+    }
     hostStopBtn.disabled = true;
     try {
         await invoke("host_stop");
+        await pollHost();
     }
     catch (e) {
         setNotice(hostErrorEl, String(e));
     }
 });
 hostDisconnectBtn.addEventListener("click", async () => {
+    const ok = await confirmAction({
+        title: "Disconnect viewer?",
+        message: "The current viewer will lose the session. Hosting stays available and a new code is issued.",
+        confirmLabel: "Disconnect",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
     hostDisconnectBtn.disabled = true;
     try {
         await invoke("host_disconnect");
+        await pollHost();
     }
     catch (e) {
         setNotice(hostErrorEl, String(e));
     }
 });
 hostBlockBtn.addEventListener("click", async () => {
+    const ok = await confirmAction({
+        title: "Block this peer?",
+        message: "The peer is disconnected and refused for the rest of this hosting session.",
+        confirmLabel: "Block peer",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
     try {
         const blocked = await invoke("host_block");
         if (blocked === null) {
             setNotice(hostErrorEl, "No connected viewer to block");
+        }
+        else {
+            toast(`Blocked ${blocked}`);
         }
     }
     catch (e) {
@@ -483,17 +643,24 @@ function startRemotePump() {
     void pullRemote(remoteGeneration);
 }
 let lastViewerState = "";
+let lastViewer = null;
+let viewerConnecting = false;
 function renderViewer(snapshot) {
+    lastViewer = snapshot;
     if (snapshot.running) {
-        startScreen.classList.add("hidden");
+        setStartScreenVisible(false);
     }
     const becameConnected = snapshot.state === "connected" && lastViewerState !== "connected";
     lastViewerState = snapshot.running ? snapshot.state : "";
     if (becameConnected && currentSettings?.display.fullscreen_on_connect) {
         void remoteCanvas.requestFullscreen().catch(() => undefined);
     }
-    setState(viewerStateEl, snapshot.running ? snapshot.state : "idle");
-    setText(viewerPeerEl, snapshot.host_fingerprint ? `host ${snapshot.host_fingerprint.slice(0, 16)}…` : snapshot.addr);
+    setState(viewerStateEl, snapshot.running ? snapshot.state : viewerConnecting ? "connecting" : "idle");
+    const hostPin = snapshot.host_fingerprint
+        ? `${snapshot.host_fingerprint.slice(0, 4)} ${snapshot.host_fingerprint.slice(4, 8)}`
+        : null;
+    setText(viewerPeerEl, hostPin ? `host pin ${hostPin}` : snapshot.addr);
+    viewerPeerEl.title = snapshot.host_fingerprint ?? "";
     setText(viewerSizeEl, snapshot.width > 0 ? `${snapshot.width}×${snapshot.height}` : "–");
     setText(viewerFramesEl, String(snapshot.frames));
     setText(viewerFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
@@ -514,8 +681,9 @@ function renderViewer(snapshot) {
     }
     setNotice(viewerNoticeEl, snapshot.notice);
     setNotice(viewerErrorEl, snapshot.last_error);
-    viewerConnectBtn.disabled = snapshot.running;
+    viewerConnectBtn.disabled = snapshot.running || viewerConnecting;
     viewerDisconnectBtn.disabled = !snapshot.running;
+    viewerFullscreenBtn.disabled = snapshot.state !== "connected";
     if (!snapshot.running) {
         if (viewerTimer !== undefined) {
             window.clearInterval(viewerTimer);
@@ -523,13 +691,26 @@ function renderViewer(snapshot) {
         }
         stopRemotePump();
         viewerCode.value = "";
+        if (!remoteRunning) {
+            remotePlaceholder.style.display = "inline";
+            remotePlaceholder.textContent = "Not connected";
+        }
     }
     else {
         if (viewerTimer === undefined) {
             viewerTimer = window.setInterval(() => void pollViewer(), 500);
         }
         if (snapshot.state === "connected" && !remoteRunning) {
+            remotePlaceholder.style.display = "inline";
+            remotePlaceholder.textContent = "Waiting for frames…";
             startRemotePump();
+        }
+        else if (snapshot.state !== "connected" && !remoteRunning) {
+            remotePlaceholder.style.display = "inline";
+            remotePlaceholder.textContent =
+                snapshot.state === "connecting"
+                    ? "Connecting — verifying TLS and pairing code…"
+                    : "Waiting for the host to accept the session…";
         }
     }
 }
@@ -542,27 +723,73 @@ async function pollViewer() {
     }
 }
 viewerConnectBtn.addEventListener("click", async () => {
+    const addr = viewerAddr.value.trim();
+    const code = viewerCode.value.trim();
+    if (addr.length === 0) {
+        setNotice(viewerErrorEl, "Enter the host address, for example 192.168.1.20:47600.");
+        viewerAddr.setAttribute("aria-invalid", "true");
+        viewerAddr.focus();
+        return;
+    }
+    viewerAddr.removeAttribute("aria-invalid");
+    if (!/^\d{6}$/.test(code)) {
+        setNotice(viewerErrorEl, "The pairing code is exactly 6 digits.");
+        viewerCode.setAttribute("aria-invalid", "true");
+        viewerCode.focus();
+        return;
+    }
+    viewerCode.removeAttribute("aria-invalid");
+    viewerConnecting = true;
     viewerConnectBtn.disabled = true;
+    setBusy(viewerConnectBtn, true, "Connecting…");
     setNotice(viewerErrorEl, null);
     saveSettings("viewer");
     try {
         const snapshot = await invoke("viewer_connect", {
-            addr: viewerAddr.value.trim(),
-            code: viewerCode.value.trim(),
+            addr,
+            code,
             fingerprint: viewerPin.value.trim() || null,
         });
         renderViewer(snapshot);
     }
     catch (e) {
         setNotice(viewerErrorEl, String(e));
-        viewerConnectBtn.disabled = false;
+    }
+    finally {
+        viewerConnecting = false;
+        setBusy(viewerConnectBtn, false, "");
+        if (lastViewer) {
+            renderViewer(lastViewer);
+        }
+    }
+});
+viewerAddr.addEventListener("input", () => {
+    viewerAddr.removeAttribute("aria-invalid");
+    if (!viewerConnecting) {
+        setNotice(viewerErrorEl, null);
+    }
+});
+viewerCode.addEventListener("input", () => {
+    viewerCode.removeAttribute("aria-invalid");
+    if (!viewerConnecting) {
+        setNotice(viewerErrorEl, null);
     }
 });
 viewerDisconnectBtn.addEventListener("click", async () => {
+    const ok = await confirmAction({
+        title: "Disconnect?",
+        message: "The remote session will end. Input is released before the connection closes.",
+        confirmLabel: "Disconnect",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
     viewerDisconnectBtn.disabled = true;
     releaseInput();
     try {
         await invoke("viewer_disconnect");
+        await pollViewer();
     }
     catch (e) {
         setNotice(viewerErrorEl, String(e));
@@ -690,6 +917,7 @@ function renderSetting(def) {
     const id = document.createElement("span");
     id.className = "id";
     id.textContent = def.key;
+    id.setAttribute("aria-hidden", "true");
     const timing = document.createElement("span");
     timing.className = "timing";
     timing.textContent = timingLabel(def.key);
@@ -706,6 +934,8 @@ function renderSetting(def) {
     else if (def.kind === "number") {
         input = document.createElement("input");
         input.type = "number";
+        input.inputMode = "numeric";
+        input.step = "1";
         input.min = String(def.min ?? 0);
         input.max = String(def.max ?? 99999);
         input.value = String(value ?? 0);
@@ -726,11 +956,24 @@ function renderSetting(def) {
         input.addEventListener("change", () => setPath(settingsDraft, def.key, input.value));
     }
     input.id = `setting-${def.key}`;
-    label.htmlFor = input.id;
+    input.setAttribute("aria-describedby", `help-${def.key}`);
     const help = document.createElement("span");
     help.className = "help";
+    help.id = `help-${def.key}`;
     help.textContent = def.help;
-    wrap.append(top, input, help);
+    const fieldError = document.createElement("span");
+    fieldError.className = "field-error";
+    fieldError.dataset.errorFor = def.key;
+    fieldError.id = `error-${def.key}`;
+    const clearInvalid = () => {
+        wrap.dataset.invalid = "false";
+        input.removeAttribute("aria-invalid");
+        fieldError.textContent = "";
+    };
+    input.addEventListener("input", clearInvalid);
+    input.addEventListener("change", clearInvalid);
+    label.htmlFor = input.id;
+    wrap.append(top, input, help, fieldError);
     return wrap;
 }
 function renderSecurity() {
@@ -740,6 +983,9 @@ function renderSecurity() {
     intro.className = "hint";
     intro.textContent = "These security properties are fixed in this build and cannot be relaxed from settings. Attempting to disable them has no effect.";
     const table = document.createElement("table");
+    const tableCaption = table.createCaption();
+    tableCaption.className = "sr-only";
+    tableCaption.textContent = "Fixed security policies";
     const rows = [
         ["Transport", "TLS 1.3 only (rustls). No plaintext mode exists, not even for debugging."],
         ["Pairing code", "6 digits, regenerated for every authorized session, held in memory, constant-time compare, never logged."],
@@ -749,7 +995,8 @@ function renderSecurity() {
     ];
     for (const [name, value] of rows) {
         const tr = document.createElement("tr");
-        const a = document.createElement("td");
+        const a = document.createElement("th");
+        a.scope = "row";
         a.textContent = name;
         const b = document.createElement("td");
         b.textContent = value;
@@ -761,23 +1008,48 @@ function renderSecurity() {
     capTitle.textContent = "Detected capabilities";
     capTitle.style.marginTop = "18px";
     const caps = document.createElement("table");
-    for (const cap of settingsPayload?.capabilities ?? []) {
+    const capsCaption = caps.createCaption();
+    capsCaption.className = "sr-only";
+    capsCaption.textContent = "Detected capabilities in this build";
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const name of ["Capability", "Status"]) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = name;
+        headRow.append(th);
+    }
+    head.append(headRow);
+    const body = document.createElement("tbody");
+    const list = settingsPayload?.capabilities ?? [];
+    if (list.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 2;
+        td.className = "hint";
+        td.textContent = "No capability data reported by the backend.";
+        tr.append(td);
+        body.append(tr);
+    }
+    for (const cap of list) {
         const tr = document.createElement("tr");
         const a = document.createElement("td");
         a.textContent = cap.name;
         const b = document.createElement("td");
         const status = document.createElement("span");
-        status.className = cap.available ? "badge-ok" : "badge-no";
+        status.className = cap.available ? "badge badge-ok" : "badge badge-no";
         status.textContent = cap.available ? "available" : "unavailable";
         b.append(status, document.createTextNode(` — ${cap.value}. ${cap.note}`));
         tr.append(a, b);
-        caps.append(tr);
+        body.append(tr);
     }
+    caps.append(head, body);
     wrap.append(capTitle, caps);
     return wrap;
 }
 function renderSettingsBody() {
     settingsBody.replaceChildren();
+    settingsBody.setAttribute("aria-labelledby", `settings-tab-${activeCategory}`);
     if (activeCategory === "security") {
         settingsBody.append(renderSecurity());
         return;
@@ -796,12 +1068,42 @@ function renderSettingsNav() {
     settingsNav.replaceChildren();
     for (const category of SETTINGS_CATEGORIES) {
         const button = document.createElement("button");
+        button.id = `settings-tab-${category.id}`;
         button.textContent = category.label;
+        button.type = "button";
+        button.setAttribute("role", "tab");
+        button.setAttribute("aria-controls", "settings-body");
         button.setAttribute("aria-selected", String(category.id === activeCategory));
+        button.tabIndex = category.id === activeCategory ? 0 : -1;
         button.addEventListener("click", () => {
             activeCategory = category.id;
             renderSettingsNav();
             renderSettingsBody();
+            document.getElementById(`settings-tab-${category.id}`)?.focus();
+        });
+        button.addEventListener("keydown", (event) => {
+            const tabs = Array.from(settingsNav.querySelectorAll('[role="tab"]'));
+            const index = tabs.indexOf(button);
+            const focusAt = (next) => {
+                const target = tabs[(next + tabs.length) % tabs.length];
+                target.click();
+            };
+            if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+                event.preventDefault();
+                focusAt(index + 1);
+            }
+            else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+                event.preventDefault();
+                focusAt(index - 1);
+            }
+            else if (event.key === "Home") {
+                event.preventDefault();
+                focusAt(0);
+            }
+            else if (event.key === "End") {
+                event.preventDefault();
+                focusAt(tabs.length - 1);
+            }
         });
         settingsNav.append(button);
     }
@@ -814,21 +1116,90 @@ function applyLiveSettings(settings) {
         hostPort.value = String(settings.network.host_port);
     }
 }
-function setSettingsStatus(message, error = false) {
+function setSettingsStatus(message, tone = "info") {
     settingsStatus.textContent = message;
-    settingsStatus.className = error ? "error" : "";
+    settingsStatus.className = tone === "error" ? "error" : "";
+    settingsStatus.dataset.tone = tone;
+}
+function markSettingsDirty() {
+    if (settingsOverlay.open && settingsDirty()) {
+        setSettingsStatus("Unsaved changes", "info");
+    }
+}
+settingsBody.addEventListener("input", markSettingsDirty);
+settingsBody.addEventListener("change", markSettingsDirty);
+const settingsNarrow = window.matchMedia("(max-width: 860px)");
+function syncSettingsOrientation() {
+    settingsNav.setAttribute("aria-orientation", settingsNarrow.matches ? "horizontal" : "vertical");
+}
+settingsNarrow.addEventListener("change", syncSettingsOrientation);
+syncSettingsOrientation();
+function settingsDirty() {
+    return (settingsDraft !== null &&
+        currentSettings !== null &&
+        JSON.stringify(settingsDraft) !== JSON.stringify(currentSettings));
+}
+function clearFieldErrors() {
+    for (const wrap of Array.from(settingsBody.querySelectorAll(".setting"))) {
+        wrap.dataset.invalid = "false";
+        wrap.querySelector(".field-error")?.replaceChildren();
+        wrap.querySelector("input, select")?.removeAttribute("aria-invalid");
+    }
+}
+/** Maps "field: message; field: message" from the backend onto the field rows. */
+function showFieldErrors(message) {
+    clearFieldErrors();
+    let matched = false;
+    for (const part of message.split("; ")) {
+        const separator = part.indexOf(": ");
+        if (separator < 0) {
+            continue;
+        }
+        const field = part.slice(0, separator).trim();
+        const text = part.slice(separator + 2).trim();
+        const wrap = settingsBody.querySelector(`.setting[data-field="${CSS.escape(field)}"]`);
+        if (!wrap) {
+            continue;
+        }
+        matched = true;
+        wrap.dataset.invalid = "true";
+        const input = wrap.querySelector("input, select");
+        input?.setAttribute("aria-invalid", "true");
+        const slot = wrap.querySelector(".field-error");
+        if (slot) {
+            slot.textContent = text;
+        }
+    }
+    return matched;
 }
 function openSettings() {
-    settingsOverlay.classList.remove("hidden");
-    settingsApplyBtn.disabled = false;
+    if (settingsOverlay.open) {
+        return;
+    }
     setSettingsStatus(settingsPayload?.warnings.join(" · ") ?? "");
     settingsDraft = currentSettings ? clone(currentSettings) : null;
+    activeCategory = "general";
     renderSettingsNav();
     renderSettingsBody();
+    settingsOverlay.showModal();
+    settingsApplyBtn.focus();
 }
-function closeSettings() {
-    settingsOverlay.classList.add("hidden");
-    settingsDraft = currentSettings ? clone(currentSettings) : null;
+async function requestCloseSettings() {
+    if (!settingsOverlay.open) {
+        return;
+    }
+    if (settingsDirty()) {
+        const discard = await confirmAction({
+            title: "Discard changes?",
+            message: "Your edits have not been applied. Closing now keeps the saved settings.",
+            confirmLabel: "Discard changes",
+            danger: true,
+        });
+        if (!discard) {
+            return;
+        }
+    }
+    settingsOverlay.close();
 }
 async function refreshSettings() {
     const payload = await invoke("settings_get");
@@ -837,36 +1208,75 @@ async function refreshSettings() {
     applyLiveSettings(payload.settings);
     return payload;
 }
-openSettingsBtn.addEventListener("click", () => {
-    void (async () => {
-        try {
-            await refreshSettings();
-            openSettings();
-        }
-        catch (e) {
-            setSettingsStatus(String(e), true);
-        }
-    })();
+async function openSettingsFromButton() {
+    if (settingsOverlay.open) {
+        return;
+    }
+    openSettingsBtn.disabled = true;
+    openSettingsBtn.setAttribute("aria-busy", "true");
+    try {
+        await refreshSettings();
+        openSettings();
+    }
+    catch (e) {
+        toast(`Could not load settings: ${String(e)}`, "error");
+    }
+    finally {
+        openSettingsBtn.disabled = false;
+        openSettingsBtn.removeAttribute("aria-busy");
+    }
+}
+openSettingsBtn.addEventListener("click", () => void openSettingsFromButton());
+startSettingsBtn.addEventListener("click", () => void openSettingsFromButton());
+settingsOverlay.addEventListener("close", () => {
+    settingsDraft = currentSettings ? clone(currentSettings) : null;
+    clearFieldErrors();
 });
-settingsCloseBtn.addEventListener("click", closeSettings);
+settingsOverlay.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    void requestCloseSettings();
+});
+// Escape fires a non-cancelable `cancel` event in current Chromium, so the
+// dialog would close before the unsaved-changes prompt can run. Intercept the
+// key first and drive the close path ourselves.
+settingsOverlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+        event.preventDefault();
+        void requestCloseSettings();
+    }
+});
+settingsCloseBtn.addEventListener("click", () => void requestCloseSettings());
 settingsCancelBtn.addEventListener("click", () => {
     setSettingsStatus("changes discarded");
-    closeSettings();
+    void requestCloseSettings();
 });
 settingsResetBtn.addEventListener("click", () => {
     if (!settingsPayload || !settingsDraft) {
         return;
     }
-    settingsDraft = clone(settingsPayload.defaults);
-    renderSettingsBody();
-    setSettingsStatus("defaults loaded — Apply to save them");
+    void (async () => {
+        const ok = await confirmAction({
+            title: "Reset all settings?",
+            message: "Every category is set back to its default in the draft. Apply is still required to save.",
+            confirmLabel: "Load defaults",
+            danger: true,
+        });
+        if (!ok) {
+            return;
+        }
+        settingsDraft = clone(settingsPayload.defaults);
+        clearFieldErrors();
+        renderSettingsBody();
+        setSettingsStatus("defaults loaded — Apply to save them");
+    })();
 });
 settingsApplyBtn.addEventListener("click", () => {
     if (!settingsDraft) {
         return;
     }
     settingsApplyBtn.disabled = true;
-    setSettingsStatus("applying…");
+    setBusy(settingsApplyBtn, true, "Applying…");
+    setSettingsStatus("validating and saving…");
     void (async () => {
         try {
             const payload = await invoke("settings_apply", { settings: settingsDraft });
@@ -874,16 +1284,29 @@ settingsApplyBtn.addEventListener("click", () => {
             currentSettings = payload.settings;
             settingsDraft = clone(payload.settings);
             applyLiveSettings(payload.settings);
+            clearFieldErrors();
             renderSettingsBody();
-            setSettingsStatus("saved");
+            setSettingsStatus("saved", "ok");
+            toast("Settings saved");
         }
         catch (e) {
-            setSettingsStatus(String(e), true);
+            const message = String(e);
+            setSettingsStatus(message, "error");
+            if (!showFieldErrors(message)) {
+                settingsStatus.scrollIntoView({ block: "nearest" });
+            }
         }
         finally {
+            setBusy(settingsApplyBtn, false, "");
             settingsApplyBtn.disabled = false;
         }
     })();
+});
+document.addEventListener("keydown", (event) => {
+    if (event.key === "," && (event.ctrlKey || event.metaKey) && !event.altKey) {
+        event.preventDefault();
+        void openSettingsFromButton();
+    }
 });
 void (async () => {
     try {
@@ -917,7 +1340,7 @@ stopBtn.addEventListener("click", async () => {
     }
     canvas.style.display = "none";
     placeholder.style.display = "inline";
-    placeholder.textContent = "Preview stopped";
+    placeholder.textContent = "Preview stopped — start it to verify capture and encoding.";
     displayFpsEl.textContent = "–";
     sourceFpsEl.textContent = "–";
     sizeEl.textContent = "–";
@@ -926,3 +1349,4 @@ stopBtn.addEventListener("click", async () => {
     stopBtn.disabled = true;
     startBtn.disabled = false;
 });
+setStartScreenVisible(true);

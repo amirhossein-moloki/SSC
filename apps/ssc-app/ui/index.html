@@ -1,290 +1,593 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SSC</title>
+    <title>SSC — LAN screen share &amp; control</title>
     <style>
+      /* ---------------------------------------------------------- tokens */
       :root {
         color-scheme: dark;
-        --bg: #101318;
-        --panel: #171b22;
-        --border: #2a3038;
-        --text: #e6e9ee;
-        --muted: #8b93a1;
-        --accent: #4f8cff;
-        --ok: #3ddc97;
-        --warn: #ffb454;
-        --danger: #ff6b6b;
-        font-family: "Segoe UI", system-ui, sans-serif;
+        --bg: #0f1319;
+        --surface: #161b22;
+        --surface-raised: #1c222b;
+        --surface-sunken: #0a0d12;
+        --border: #2b323c;
+        --border-strong: #3c4552;
+        --text: #e8ecf2;
+        --muted: #9aa3b2;
+        --accent: #2f6fe4;
+        --accent-hover: #245bc0;
+        --accent-text: #8db4ff;
+        --on-accent: #ffffff;
+        --ok: #4ade9f;
+        --warn: #ffbe5c;
+        --danger: #ff7b72;
+        --ok-soft: rgba(74, 222, 159, 0.14);
+        --warn-soft: rgba(255, 190, 92, 0.14);
+        --danger-soft: rgba(255, 123, 114, 0.14);
+        --focus: #8db4ff;
+        --shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+        --radius-sm: 6px;
+        --radius-md: 10px;
+        --radius-lg: 14px;
+        --radius-pill: 999px;
+        --space-1: 4px;
+        --space-2: 8px;
+        --space-3: 12px;
+        --space-4: 16px;
+        --space-5: 20px;
+        --space-6: 24px;
+        --space-7: 32px;
+        --space-8: 40px;
+        --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+        --font-mono: "Cascadia Mono", ui-monospace, Consolas, monospace;
+        --text-xs: 12px;
+        --text-sm: 13px;
+        --text-md: 14px;
+        --text-lg: 16px;
+        --text-xl: 20px;
+        --text-hero: 30px;
+        font-family: var(--font-sans);
+        font-size: var(--text-md);
+        line-height: 1.5;
       }
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #f3f5f9;
+        --surface: #ffffff;
+        --surface-raised: #f7f9fc;
+        --surface-sunken: #e8edf4;
+        --border: #d3dae4;
+        --border-strong: #b6c0cd;
+        --text: #1a2230;
+        --muted: #5a6574;
+        --accent: #2f6fe4;
+        --accent-hover: #245bc0;
+        --accent-text: #1f5fd6;
+        --on-accent: #ffffff;
+        --ok: #0f7a4c;
+        --warn: #8a5a00;
+        --danger: #b3261e;
+        --ok-soft: rgba(15, 122, 76, 0.1);
+        --warn-soft: rgba(138, 90, 0, 0.1);
+        --danger-soft: rgba(179, 38, 30, 0.08);
+        --focus: #1f5fd6;
+        --shadow: 0 18px 48px rgba(23, 32, 46, 0.18);
+      }
+
+      /* ------------------------------------------------------ base + a11y */
       * { box-sizing: border-box; }
+      html, body { height: 100%; }
       body { margin: 0; background: var(--bg); color: var(--text); }
+      h1, h2, h3, p { margin: 0; }
+      h1 { font-size: var(--text-xl); font-weight: 650; letter-spacing: 0.2px; }
+      h2 { font-size: var(--text-lg); font-weight: 620; }
+      h3 { font-size: var(--text-md); font-weight: 620; }
+      a { color: var(--accent-text); }
+      .sr-only {
+        position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+        overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+      }
+      .skip-link {
+        position: fixed; top: -60px; left: var(--space-4); z-index: 100;
+        background: var(--accent); color: var(--on-accent); padding: var(--space-2) var(--space-4);
+        border-radius: var(--radius-sm); text-decoration: none;
+      }
+      .skip-link:focus { top: var(--space-4); }
+      :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+      :where(button, input, select):focus:not(:focus-visible) { outline: none; }
+      @media (prefers-reduced-motion: reduce) {
+        * { transition: none !important; animation: none !important; }
+      }
+
+      /* --------------------------------------------------------- header */
       header {
-        display: flex; align-items: baseline; gap: 12px;
-        padding: 18px 24px; border-bottom: 1px solid var(--border);
+        display: flex; align-items: center; gap: var(--space-3);
+        padding: var(--space-4) var(--space-6);
+        border-bottom: 1px solid var(--border);
+        background: color-mix(in srgb, var(--surface) 82%, transparent);
       }
-      header h1 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
-      header .sub { color: var(--muted); font-size: 13px; }
-      main { padding: 24px; display: grid; gap: 20px; max-width: 1200px; }
-      section {
-        background: var(--panel); border: 1px solid var(--border);
-        border-radius: 10px; padding: 18px;
+      .brand { display: flex; align-items: center; gap: var(--space-3); flex: none; }
+      .brand-mark {
+        width: 34px; height: 34px; border-radius: 9px;
+        display: grid; place-items: center;
+        background: var(--accent); color: var(--on-accent);
       }
-      section h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
-      .roles { display: flex; gap: 12px; }
-      .tab { min-width: 120px; }
-      .tab[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .brand-text { display: grid; gap: 1px; }
+      .brand-text .sub { color: var(--muted); font-size: var(--text-xs); white-space: nowrap; }
+      header .spacer { flex: 1; }
+
+      /* --------------------------------------------------------- layout */
+      main {
+        padding: var(--space-6);
+        display: grid; gap: var(--space-5);
+        max-width: 1180px; margin: 0 auto;
+        width: 100%;
+      }
+      .card {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: var(--radius-lg); padding: var(--space-5);
+        box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02);
+      }
+      .card-head { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
+      .card-head .hint { margin: 0; }
+      .card-head .spacer { flex: 1; }
+      .section-title { display: grid; gap: 2px; }
+      .section-title .hint { margin: 0; }
+
+      /* -------------------------------------------------------- controls */
       button {
-        background: #222833; color: var(--text); border: 1px solid var(--border);
-        border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+        font: inherit; color: var(--text);
+        background: var(--surface-raised);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        padding: 9px 16px;
+        cursor: pointer;
+        transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+        display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2);
       }
+      button:hover:not(:disabled) { background: color-mix(in srgb, var(--surface-raised) 70%, var(--text) 8%); }
+      button:active:not(:disabled) { transform: translateY(1px); }
       button:disabled { opacity: 0.45; cursor: not-allowed; }
-      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-      button.primary:disabled { background: #2a3648; border-color: #2a3648; }
-      .hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+      button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+      button.primary:disabled { background: var(--surface-raised); border-color: var(--border); color: var(--muted); }
+      button.danger { background: var(--danger-soft); border-color: color-mix(in srgb, var(--danger) 55%, transparent); color: var(--danger); }
+      button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 22%, transparent); }
+      button.ghost { background: transparent; border-color: transparent; color: var(--muted); }
+      button.ghost:hover:not(:disabled) { color: var(--text); background: var(--surface-raised); }
+      button.lg { padding: 14px 20px; font-size: var(--text-lg); border-radius: var(--radius-lg); }
+      button.icon { padding: 8px; width: 38px; height: 38px; }
+      .btn-label { display: inline-flex; align-items: center; gap: var(--space-2); }
+
+      .tabs { display: inline-flex; gap: var(--space-1); padding: var(--space-1); background: var(--surface-sunken); border-radius: var(--radius-md); border: 1px solid var(--border); }
+      .tab { border: 1px solid transparent; background: transparent; color: var(--muted); border-radius: var(--radius-sm); padding: 7px 16px; }
+      .tab[aria-selected="true"] { background: var(--surface); color: var(--text); border-color: var(--border-strong); font-weight: 600; }
+
+      input, select {
+        font: inherit; color: var(--text);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-md);
+        padding: 9px 12px; width: 100%;
+      }
+      input:hover, select:hover { border-color: var(--muted); }
+      input[aria-invalid="true"], select[aria-invalid="true"] { border-color: var(--danger); }
+      input[type="checkbox"] {
+        width: 18px; height: 18px; accent-color: var(--accent); padding: 0;
+      }
+
+      .hint { color: var(--muted); font-size: var(--text-sm); }
+      .mono { font-family: var(--font-mono); font-size: var(--text-sm); word-break: break-all; }
+      .code {
+        font-family: var(--font-mono); font-size: 32px; letter-spacing: 0.32em;
+        font-weight: 700; color: var(--text);
+      }
+
+      /* ----------------------------------------------------------- roles */
+      .roles { display: flex; gap: var(--space-3); flex-wrap: wrap; }
+      .panel { display: none; }
+      .panel.active { display: block; }
+      .row { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; margin-top: var(--space-3); }
+      .row .field { min-width: 160px; flex: 1; }
+      .field { display: grid; gap: var(--space-1); }
+      .field > label { font-size: var(--text-xs); color: var(--muted); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; }
+      .field .value { font-size: var(--text-lg); }
+
+      /* ----------------------------------------------------------- status */
+      .status-line { display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; }
+      .state {
+        display: inline-flex; align-items: center; gap: 6px;
+        padding: 3px 10px; border-radius: var(--radius-pill);
+        font-size: var(--text-xs); font-weight: 600;
+        border: 1px solid var(--border-strong); color: var(--muted);
+        background: var(--surface-sunken);
+      }
+      .state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+      .state[data-state="listening"], .state[data-state="connected"] { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 55%, transparent); background: var(--ok-soft); }
+      .state[data-state="streaming"] { color: var(--ok); border-color: var(--ok); background: var(--ok-soft); }
+      .state[data-state="error"] { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, transparent); background: var(--danger-soft); }
+      .state[data-state="connecting"], .state[data-state="waiting"], .state[data-state="starting"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: var(--warn-soft); }
+
+      .stats { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin-top: var(--space-4); }
+      .stat { display: grid; gap: 1px; }
+      .stat dt { font-size: var(--text-xs); color: var(--muted); }
+      .stat dd { margin: 0; font-size: var(--text-sm); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+      .notice, .error {
+        font-size: var(--text-sm); margin-top: var(--space-3);
+        padding: var(--space-2) var(--space-3); border-radius: var(--radius-sm);
+        display: none;
+      }
+      .notice { color: var(--warn); background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent); }
+      .error { color: var(--danger); background: var(--danger-soft); border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent); }
+      .notice:not(:empty), .error:not(:empty) { display: block; }
+      .error:empty { display: none; }
+      .notice[data-visible="false"], .error[data-visible="false"] { display: none; }
+
+      /* --------------------------------------------------------- preview */
       .preview-frame {
-        margin-top: 14px; border: 1px solid var(--border); border-radius: 8px;
-        background: #0a0c10; min-height: 280px; display: flex;
-        align-items: center; justify-content: center; overflow: hidden;
+        position: relative; margin-top: var(--space-4);
+        border: 1px solid var(--border); border-radius: var(--radius-md);
+        background: var(--surface-sunken); min-height: 240px;
+        display: flex; align-items: center; justify-content: center; overflow: hidden;
       }
       #preview { max-width: 100%; max-height: 42vh; display: none; }
       #remote { max-width: 100%; max-height: 52vh; display: none; }
-      #placeholder, #remote-placeholder { color: var(--muted); font-size: 13px; }
-      .stats { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; font-size: 13px; color: var(--muted); }
-      .stats b { color: var(--text); font-weight: 600; }
-      #error, #host-error, #viewer-error { color: var(--danger); font-size: 13px; margin-top: 10px; display: none; }
-      .notice { color: var(--warn); font-size: 13px; margin-top: 10px; display: none; }
-      .state { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12.5px; border: 1px solid var(--border); color: var(--muted); }
-      .state[data-state="listening"], .state[data-state="connected"] { color: var(--ok); border-color: var(--ok); }
-      .state[data-state="streaming"] { color: #fff; background: #1f6f4a; border-color: #1f6f4a; }
-      .state[data-state="error"] { color: var(--danger); border-color: var(--danger); }
-      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-top: 10px; }
-      .field { display: grid; gap: 6px; }
-      .field label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
-      .field .value { font-size: 15px; }
-      .code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 34px; letter-spacing: 0.35em; font-weight: 700; }
-      .mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px; word-break: break-all; }
-      input {
-        background: #0d1015; color: var(--text); border: 1px solid var(--border);
-        border-radius: 8px; padding: 9px 12px; font-size: 14px; width: 100%;
-      }
-      .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-top: 12px; }
-      .row .field { min-width: 160px; flex: 1; }
-      .panel { display: none; }
-      .panel.active { display: block; }
-      .status-line { display: flex; gap: 14px; align-items: center; margin-top: 4px; }
-      .start {
-        position: fixed; inset: 0; z-index: 10; background: var(--bg);
-        display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px;
-        padding: 24px; text-align: center;
-      }
-      .start.hidden { display: none; }
-      .start h1 { margin: 0; font-size: 30px; }
-      .start .roles { gap: 18px; }
-      .start button { min-width: 220px; padding: 18px 24px; font-size: 16px; }
-      #viewer-badge {
-        position: absolute; top: 10px; left: 10px; display: none;
-        background: rgba(16, 19, 24, 0.82); border: 1px solid var(--border);
-        border-radius: 999px; padding: 3px 12px; font-size: 12.5px; color: var(--text);
-      }
-      .preview-frame { position: relative; }
-      #remote:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; }
-      :root[data-theme="light"] {
-        color-scheme: light;
-        --bg: #f4f6fa; --panel: #ffffff; --border: #d5dbe4; --text: #1a2230;
-        --muted: #5b6675; --accent: #2f6fe4;
-      }
-      :root[data-theme="light"] input { background: #ffffff; }
-      :root[data-theme="light"] button { background: #eef1f6; }
-      :root[data-theme="light"] .preview-frame { background: #e6eaf1; }
-      body.hide-stats .stats { display: none; }
+      #placeholder, #remote-placeholder { color: var(--muted); font-size: var(--text-sm); text-align: center; padding: var(--space-4); }
       .preview-frame.actual { align-items: flex-start; justify-content: flex-start; overflow: auto; }
       .preview-frame.actual #remote { max-width: none; max-height: none; }
-      header .spacer { flex: 1; }
-      #open-settings { min-width: 0; }
-      .settings {
-        position: fixed; inset: 0; z-index: 20; background: rgba(5, 8, 12, 0.55);
-        display: flex; align-items: center; justify-content: center; padding: 24px;
+      #remote:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; }
+      #viewer-badge {
+        position: absolute; top: var(--space-2); left: var(--space-2); display: none;
+        background: color-mix(in srgb, var(--surface) 88%, transparent);
+        border: 1px solid var(--border-strong); border-radius: var(--radius-pill);
+        padding: 3px 12px; font-size: var(--text-xs); color: var(--text);
+        font-variant-numeric: tabular-nums;
       }
-      .settings.hidden { display: none; }
-      .settings-box {
-        background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-        width: min(980px, 100%); max-height: 88vh; display: grid;
-        grid-template-columns: 190px 1fr; grid-template-rows: auto 1fr auto;
-        grid-template-areas: "head head" "nav body" "foot foot"; overflow: hidden;
+      body.hide-stats .stats { display: none; }
+
+      /* ------------------------------------------------------ start screen */
+      .start {
+        position: fixed; inset: 0; z-index: 10;
+        background: radial-gradient(1200px 600px at 50% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 60%), var(--bg);
+        display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: var(--space-5); padding: var(--space-6); text-align: center;
       }
-      .settings-head { grid-area: head; display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
-      .settings-head h2 { margin: 0; font-size: 16px; }
-      .settings-head .hint { margin: 0; }
-      .settings-head .spacer { flex: 1; }
-      .settings-nav { grid-area: nav; border-right: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; gap: 4px; }
-      .settings-nav button { text-align: left; background: transparent; border: 1px solid transparent; }
-      .settings-nav button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
-      .settings-body { grid-area: body; padding: 18px 22px; overflow-y: auto; }
-      .settings-body h3 { margin: 0 0 4px; font-size: 14px; }
-      .settings-body .hint { margin: 0 0 14px; }
-      .setting { border-top: 1px solid var(--border); padding: 12px 0; display: grid; gap: 6px; }
+      .start.hidden { display: none; }
+      .start-mark {
+        width: 56px; height: 56px; border-radius: 16px; display: grid; place-items: center;
+        background: var(--accent); color: var(--on-accent); box-shadow: var(--shadow);
+      }
+      .start h1 { font-size: var(--text-hero); font-weight: 680; letter-spacing: -0.01em; }
+      .start .lede { max-width: 46ch; color: var(--muted); font-size: var(--text-md); }
+      .start .roles { gap: var(--space-4); margin-top: var(--space-2); }
+      .choice {
+        min-width: 250px; max-width: 300px; padding: var(--space-5);
+        display: grid; gap: var(--space-1); text-align: left;
+        background: var(--surface); border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+      }
+      .choice strong { font-size: var(--text-lg); }
+      .choice span { font-size: var(--text-sm); color: var(--muted); font-weight: 400; }
+      .choice.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+      .choice.primary span { color: color-mix(in srgb, var(--on-accent) 82%, transparent); }
+      .choice.primary:hover { background: var(--accent-hover); }
+      .start .meta { display: flex; gap: var(--space-2); align-items: center; color: var(--muted); font-size: var(--text-sm); }
+      .start .meta .linkish {
+        background: none; border: 0; padding: 2px 4px; font: inherit; color: var(--accent-text);
+        text-decoration: underline; text-underline-offset: 2px;
+      }
+      .chip { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-pill); padding: 2px 10px; font-size: var(--text-xs); }
+
+      /* --------------------------------------------------------- dialogs */
+      dialog {
+        border: 1px solid var(--border); border-radius: var(--radius-lg);
+        background: var(--surface); color: var(--text); padding: 0;
+        box-shadow: var(--shadow); max-width: min(960px, calc(100vw - 32px));
+        max-height: min(88vh, 900px); overflow: hidden;
+      }
+      #confirm { overflow: auto; }
+      dialog::backdrop { background: rgba(5, 8, 12, 0.6); backdrop-filter: blur(2px); }
+      .dialog-head { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-bottom: 1px solid var(--border); }
+      .dialog-head .spacer { flex: 1; }
+      .dialog-foot { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--border); }
+      .dialog-foot .spacer { flex: 1; }
+
+      .settings-box { width: 960px; max-width: 100%; height: min(82vh, 860px); display: grid; grid-template-columns: 210px 1fr; grid-template-rows: auto 1fr auto; }
+      .settings-head { grid-column: 1 / -1; }
+      .settings-nav {
+        border-right: 1px solid var(--border); padding: var(--space-3);
+        display: flex; flex-direction: column; gap: 2px; overflow-y: auto;
+        background: var(--surface-raised);
+        scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
+      }
+      .settings-nav button {
+        justify-content: flex-start; text-align: left;
+        background: transparent; border-color: transparent; color: var(--muted);
+        padding: 8px 12px; border-radius: var(--radius-sm);
+      }
+      .settings-nav button:hover { color: var(--text); }
+      .settings-nav button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+      .settings-body { padding: var(--space-4) var(--space-5); overflow-y: auto; min-height: 0; }
+      .settings-foot { grid-column: 1 / -1; }
+      #settings-status { font-size: var(--text-sm); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 50%; }
+      #settings-status.error { color: var(--danger); background: none; border: 0; padding: 0; margin: 0; display: block; }
+      #settings-status[data-tone="ok"] { color: var(--ok); }
+
+      .settings-body > h3 { margin-bottom: 2px; }
+      .settings-body > .hint { margin-bottom: var(--space-4); }
+      .setting { border-top: 1px solid var(--border); padding: var(--space-3) 0; display: grid; gap: var(--space-2); }
       .setting:first-of-type { border-top: 0; }
-      .setting .top { display: flex; align-items: baseline; gap: 10px; }
-      .setting label { font-size: 13.5px; color: var(--text); font-weight: 600; }
-      .setting .id { color: var(--muted); font-size: 11.5px; font-family: "Cascadia Mono", Consolas, monospace; }
-      .timing { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; }
-      .setting .help { color: var(--muted); font-size: 12px; }
-      .setting input[type="checkbox"] { width: 18px; height: 18px; }
-      .setting select { background: #0d1015; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; }
-      :root[data-theme="light"] .setting select { background: #fff; }
-      .setting .field-error { color: var(--danger); font-size: 12px; }
-      .settings-foot { grid-area: foot; display: flex; align-items: center; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); }
-      .settings-foot .spacer { flex: 1; }
-      #settings-status { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      #settings-status.error { color: var(--danger); }
-      .readonly { font-size: 13px; }
-      .readonly table { width: 100%; border-collapse: collapse; margin-top: 8px; }
-      .readonly td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+      .setting .top { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
+      .setting label { font-size: var(--text-md); color: var(--text); font-weight: 600; }
+      .setting .id { color: var(--muted); font-size: 11.5px; font-family: var(--font-mono); }
+      .timing { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: var(--radius-pill); padding: 1px 8px; white-space: nowrap; }
+      .setting .help { color: var(--muted); font-size: var(--text-xs); }
+      .setting input[type="checkbox"] { justify-self: start; width: 17px; height: 17px; accent-color: var(--accent); }
+      .setting .field-error { color: var(--danger); font-size: var(--text-xs); }
+      .setting[data-invalid="true"] { background: var(--danger-soft); margin: 0 -12px; padding-left: 12px; padding-right: 12px; border-radius: var(--radius-sm); }
+
+      .readonly { font-size: var(--text-sm); }
+      .readonly table { width: 100%; border-collapse: collapse; margin-top: var(--space-2); }
+      .readonly th { text-align: left; font-size: var(--text-xs); color: var(--muted); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+      .readonly td { padding: 8px; border-top: 1px solid var(--border); vertical-align: top; }
       .readonly td:first-child { color: var(--muted); width: 150px; }
-      .badge-ok { color: var(--ok); } .badge-no { color: var(--warn); }
+      .badge { display: inline-block; font-size: 11px; font-weight: 600; border-radius: var(--radius-pill); padding: 1px 8px; border: 1px solid currentColor; }
+      .badge-ok { color: var(--ok); background: var(--ok-soft); }
+      .badge-no { color: var(--warn); background: var(--warn-soft); }
+
+      /* ---------------------------------------------------- confirm dialog */
+      #confirm { width: min(440px, calc(100vw - 32px)); }
+      #confirm .dialog-body { padding: var(--space-4) var(--space-5); display: grid; gap: var(--space-2); }
+      #confirm .dialog-body p { color: var(--muted); font-size: var(--text-sm); }
+
+      /* --------------------------------------------------------- toast */
+      #toast {
+        position: fixed; left: 50%; bottom: var(--space-5); transform: translateX(-50%);
+        z-index: 90; background: var(--surface-raised); border: 1px solid var(--border-strong);
+        color: var(--text); border-radius: var(--radius-pill); padding: 8px 18px;
+        font-size: var(--text-sm); box-shadow: var(--shadow);
+        opacity: 0; pointer-events: none; transition: opacity 150ms ease;
+      }
+      #toast[data-show="true"] { opacity: 1; }
+      #toast[data-tone="error"] { border-color: var(--danger); color: var(--danger); }
+
+      /* ------------------------------------------------------ responsive */
+      @media (max-width: 860px) {
+        header { padding: var(--space-3) var(--space-4); }
+        main { padding: var(--space-4); }
+        .settings-box { width: calc(100vw - 24px); grid-template-columns: 1fr; grid-template-rows: auto auto 1fr auto; }
+        .settings-nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+        .settings-nav button { white-space: nowrap; }
+        .settings-head .hint { display: none; }
+      }
+      @media (max-width: 620px) {
+        .brand-text .sub { display: none; }
+        .start h1 { font-size: 24px; }
+        .start .roles { flex-direction: column; width: 100%; }
+        .choice { max-width: none; width: 100%; min-width: 0; }
+        .row .field { min-width: 100%; }
+        .stats { gap: var(--space-2) var(--space-4); }
+        #settings-status { flex-basis: 100%; max-width: 100%; white-space: normal; }
+        .dialog-foot { flex-wrap: wrap; }
+        .dialog-foot .spacer { display: none; }
+        .dialog-foot button { flex: 1 1 auto; }
+      }
+      @media (forced-colors: active) {
+        button, input, select, .card, .state { border: 1px solid ButtonText; }
+      }
     </style>
   </head>
   <body>
+    <a class="skip-link" href="#main">Skip to content</a>
     <header>
-      <h1>SSC</h1>
-      <span class="sub">LAN screen share &amp; control</span>
-      <span class="spacer"></span>
-      <button id="open-settings">Settings</button>
-    </header>
-    <main>
-      <section id="start-screen" class="start">
-        <h1>Share a screen on your network</h1>
-        <p class="hint">LAN only · encrypted · no account needed</p>
-        <div class="roles">
-          <button id="start-host" class="primary">Share this screen</button>
-          <button id="start-viewer">Connect to a screen</button>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="4" width="19" height="13" rx="2.5"></rect><path d="M8 21h8M12 17v4"></path>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1>SSC</h1>
+          <span class="sub">LAN screen share &amp; control</span>
         </div>
-        <p id="start-last" class="hint"></p>
+      </div>
+      <span class="spacer"></span>
+      <button id="open-settings" class="ghost" aria-haspopup="dialog" aria-keyshortcuts="Control+Comma" title="Settings (Ctrl+,)">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"></path>
+        </svg>
+        Settings
+      </button>
+    </header>
+
+    <main id="main">
+      <section id="start-screen" class="start" role="dialog" aria-modal="true" aria-labelledby="start-title">
+        <span class="start-mark" aria-hidden="true">
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2.5" y="4" width="19" height="13" rx="2.5"></rect><path d="M8 21h8M12 17v4"></path>
+          </svg>
+        </span>
+        <h1 id="start-title">Share a screen on your network</h1>
+        <p class="lede">Direct, encrypted screen sharing between two devices on the same LAN. No account, no cloud, no plaintext mode.</p>
+        <div class="roles">
+          <button id="start-host" class="choice primary" aria-describedby="start-host-desc">
+            <strong>Share this screen</strong>
+            <span id="start-host-desc">Host a session and show a 6-digit pairing code.</span>
+          </button>
+          <button id="start-viewer" class="choice" aria-describedby="start-viewer-desc">
+            <strong>Connect to a screen</strong>
+            <span id="start-viewer-desc">Enter a host address and the pairing code.</span>
+          </button>
+        </div>
+        <p class="meta"><span class="chip">TLS 1.3</span><span class="chip">LAN only</span><span id="start-last" class="hint"></span><button id="start-settings" class="linkish" type="button" aria-haspopup="dialog">Settings (Ctrl+,)</button></p>
       </section>
-      <section>
-        <h2>Role</h2>
-        <div class="roles" role="tablist">
-          <button id="tab-host" class="tab" role="tab" aria-selected="true">Host</button>
-          <button id="tab-viewer" class="tab" role="tab" aria-selected="false">Viewer</button>
+
+      <section class="card" aria-labelledby="role-title">
+        <div class="card-head">
+          <div class="section-title">
+            <h2 id="role-title">Role</h2>
+            <p class="hint">Host shares this screen; Viewer connects to another machine.</p>
+          </div>
+        </div>
+        <div class="roles" role="tablist" aria-label="Session role" style="margin-top: var(--space-3)">
+          <button id="tab-host" class="tab" role="tab" aria-selected="true" aria-controls="panel-host" tabindex="0">Host</button>
+          <button id="tab-viewer" class="tab" role="tab" aria-selected="false" aria-controls="panel-viewer" tabindex="-1">Viewer</button>
         </div>
       </section>
 
-      <section id="panel-host" class="panel active">
-        <h2>Host this screen</h2>
+      <section id="panel-host" class="card panel active" role="tabpanel" aria-labelledby="tab-host" tabindex="0">
+        <div class="card-head">
+          <div class="section-title">
+            <h2>Host this screen</h2>
+            <p class="hint">The pairing code is generated per session and kept in memory only — share it out-of-band.</p>
+          </div>
+        </div>
         <div class="row">
           <div class="field">
             <label for="host-port">Port</label>
-            <input id="host-port" type="number" min="1" max="65535" value="47600" />
+            <input id="host-port" type="number" inputmode="numeric" min="1" max="65535" value="47600" />
           </div>
+        </div>
+        <div class="row" role="group" aria-label="Host controls">
           <button id="host-start" class="primary">Start hosting</button>
-          <button id="host-stop" disabled>Stop hosting</button>
-          <button id="host-disconnect" disabled>Disconnect viewer</button>
-          <button id="host-block" disabled>Block peer</button>
+          <button id="host-stop">Stop hosting</button>
+          <button id="host-disconnect">Disconnect viewer</button>
+          <button id="host-block" class="danger">Block peer</button>
         </div>
-        <div class="grid">
-          <div class="field"><label>Status</label><div class="status-line"><span id="host-state" class="state" data-state="idle">idle</span><span id="host-peer" class="hint"></span></div></div>
-          <div class="field"><label>Pairing code</label><div id="host-code" class="code">–</div></div>
-          <div class="field"><label>Address</label><div id="host-addr" class="mono">–</div></div>
-          <div class="field"><label>Fingerprint (pin)</label><div id="host-fp" class="mono">–</div></div>
-        </div>
-        <div class="stats">
-          <span>frames: <b id="host-frames">–</b></span>
-          <span>fps: <b id="host-fps">–</b></span>
-          <span>quality: <b id="host-quality">–</b></span>
-          <span>target fps: <b id="host-target">–</b></span>
-          <span>control: <b id="host-control">–</b></span>
-          <span>audio frames: <b id="host-audio-frames">–</b></span>
-          <span>audio: <b id="host-audio">–</b></span>
-        </div>
-        <div id="host-notice" class="notice"></div>
-        <div id="host-error" class="notice" style="color: var(--danger)"></div>
-        <p class="hint">The pairing code is generated per session and kept in memory only. Share it out-of-band.</p>
+        <dl class="stats">
+          <div class="stat"><dt>Status</dt><dd><span class="status-line"><span id="host-state" class="state" data-state="idle">idle</span><span id="host-peer" class="hint"></span></span></dd></div>
+          <div class="stat"><dt>Pairing code</dt><dd id="host-code" class="code" aria-live="polite">–</dd></div>
+          <div class="stat"><dt>Address</dt><dd id="host-addr" class="mono">–</dd></div>
+          <div class="stat"><dt>Fingerprint (pin)</dt><dd id="host-fp" class="mono">–</dd></div>
+        </dl>
+        <dl class="stats" aria-label="Host statistics">
+          <div class="stat"><dt>frames</dt><dd id="host-frames">–</dd></div>
+          <div class="stat"><dt>fps</dt><dd id="host-fps">–</dd></div>
+          <div class="stat"><dt>quality</dt><dd id="host-quality">–</dd></div>
+          <div class="stat"><dt>target fps</dt><dd id="host-target">–</dd></div>
+          <div class="stat"><dt>control</dt><dd id="host-control">–</dd></div>
+          <div class="stat"><dt>audio frames</dt><dd id="host-audio-frames">–</dd></div>
+          <div class="stat"><dt>audio</dt><dd id="host-audio">–</dd></div>
+        </dl>
+        <div id="host-notice" class="notice" role="status" aria-live="polite"></div>
+        <div id="host-error" class="error" role="alert"></div>
       </section>
 
-      <section id="panel-viewer" class="panel">
-        <h2>View a remote screen</h2>
+      <section id="panel-viewer" class="card panel" role="tabpanel" aria-labelledby="tab-viewer" tabindex="0">
+        <div class="card-head">
+          <div class="section-title">
+            <h2>View a remote screen</h2>
+            <p class="hint">The first successful connection pins the host fingerprint (TOFU); later changes are rejected.</p>
+          </div>
+        </div>
         <div class="row">
           <div class="field">
             <label for="viewer-addr">Host address</label>
-            <input id="viewer-addr" type="text" placeholder="192.168.1.20:47600" />
+            <input id="viewer-addr" type="text" autocomplete="off" spellcheck="false" placeholder="192.168.1.20:47600" />
           </div>
           <div class="field">
             <label for="viewer-code">Pairing code</label>
-            <input id="viewer-code" type="text" inputmode="numeric" maxlength="6" placeholder="000000" />
+            <input id="viewer-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" />
           </div>
           <div class="field">
             <label for="viewer-pin">Fingerprint pin (optional)</label>
-            <input id="viewer-pin" type="text" placeholder="TOFU when empty" />
+            <input id="viewer-pin" type="text" autocomplete="off" spellcheck="false" placeholder="Trust on first use when empty" />
           </div>
+        </div>
+        <div class="row" role="group" aria-label="Viewer controls">
           <button id="viewer-connect" class="primary">Connect</button>
-          <button id="viewer-disconnect" disabled>Disconnect</button>
+          <button id="viewer-disconnect">Disconnect</button>
           <button id="viewer-fullscreen">Fullscreen</button>
         </div>
-        <div class="status-line">
+        <div class="status-line" style="margin-top: var(--space-3)">
           <span id="viewer-state" class="state" data-state="idle">idle</span>
           <span id="viewer-peer" class="mono"></span>
         </div>
         <div id="remote-frame" class="preview-frame">
           <span id="remote-placeholder">Not connected</span>
-          <span id="viewer-badge"></span>
-          <canvas id="remote" tabindex="0" aria-label="Remote screen — click to control"></canvas>
+          <span id="viewer-badge" aria-hidden="true"></span>
+          <canvas id="remote" tabindex="0" aria-label="Remote screen — click to control" aria-describedby="remote-hint"></canvas>
+          <p id="remote-hint" class="sr-only">When connected, move the pointer and type to control the remote machine. Focus is released when the window loses focus.</p>
         </div>
-        <div class="stats">
-          <span>size: <b id="viewer-size">–</b></span>
-          <span>frames: <b id="viewer-frames">–</b></span>
-          <span>fps: <b id="viewer-fps">–</b></span>
-          <span>rtt: <b id="viewer-rtt">–</b></span>
-          <span>reconnects: <b id="viewer-reconnects">–</b></span>
-          <span>quality: <b id="viewer-quality">–</b></span>
-          <span>target fps: <b id="viewer-target">–</b></span>
-          <span>audio frames: <b id="viewer-audio-frames">–</b></span>
-          <span>audio buffer: <b id="viewer-audio-buf">–</b></span>
-        </div>
-        <div id="viewer-notice" class="notice"></div>
-        <div id="viewer-error" class="notice" style="color: var(--danger)"></div>
+        <dl class="stats" aria-label="Viewer statistics">
+          <div class="stat"><dt>size</dt><dd id="viewer-size">–</dd></div>
+          <div class="stat"><dt>frames</dt><dd id="viewer-frames">–</dd></div>
+          <div class="stat"><dt>fps</dt><dd id="viewer-fps">–</dd></div>
+          <div class="stat"><dt>rtt</dt><dd id="viewer-rtt">–</dd></div>
+          <div class="stat"><dt>reconnects</dt><dd id="viewer-reconnects">–</dd></div>
+          <div class="stat"><dt>quality</dt><dd id="viewer-quality">–</dd></div>
+          <div class="stat"><dt>target fps</dt><dd id="viewer-target">–</dd></div>
+          <div class="stat"><dt>audio frames</dt><dd id="viewer-audio-frames">–</dd></div>
+          <div class="stat"><dt>audio buffer</dt><dd id="viewer-audio-buf">–</dd></div>
+        </dl>
+        <div id="viewer-notice" class="notice" role="status" aria-live="polite"></div>
+        <div id="viewer-error" class="error" role="alert"></div>
       </section>
 
-      <section>
-        <h2>Local capture preview <span class="hint">(diagnostics)</span></h2>
-        <div class="roles">
+      <section class="card" aria-labelledby="preview-title">
+        <div class="card-head">
+          <div class="section-title">
+            <h2 id="preview-title">Local capture preview</h2>
+            <p class="hint">Diagnostics: encodes this machine's screen locally; no network traffic.</p>
+          </div>
+        </div>
+        <div class="row" role="group" aria-label="Preview controls">
           <button id="start" class="primary">Start preview</button>
-          <button id="stop" disabled>Stop</button>
+          <button id="stop">Stop</button>
         </div>
         <div class="preview-frame">
-          <span id="placeholder">Preview stopped</span>
+          <span id="placeholder">Preview stopped — start it to verify capture and encoding.</span>
           <canvas id="preview" aria-label="Live screen preview"></canvas>
         </div>
-        <div class="stats">
-          <span>display: <b id="display-fps">–</b></span>
-          <span>source: <b id="source-fps">–</b></span>
-          <span>size: <b id="size">–</b></span>
-          <span>frames encoded: <b id="frames">–</b></span>
-          <span>last encode: <b id="encode-ms">–</b></span>
-        </div>
-        <div id="error"></div>
+        <dl class="stats" aria-label="Preview statistics">
+          <div class="stat"><dt>display</dt><dd id="display-fps">–</dd></div>
+          <div class="stat"><dt>source</dt><dd id="source-fps">–</dd></div>
+          <div class="stat"><dt>size</dt><dd id="size">–</dd></div>
+          <div class="stat"><dt>frames encoded</dt><dd id="frames">–</dd></div>
+          <div class="stat"><dt>last encode</dt><dd id="encode-ms">–</dd></div>
+        </dl>
+        <div id="error" class="error" role="alert"></div>
       </section>
-      <div id="settings" class="settings hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-        <div class="settings-box">
-          <div class="settings-head">
-            <h2 id="settings-title">Settings</h2>
-            <span class="hint">every control below is applied by the host/viewer runtime</span>
-            <span class="spacer"></span>
-            <button id="settings-close">Close</button>
-          </div>
-          <nav id="settings-nav" class="settings-nav" role="tablist"></nav>
-          <div id="settings-body" class="settings-body"></div>
-          <div class="settings-foot">
-            <span id="settings-status"></span>
-            <span class="spacer"></span>
-            <button id="settings-reset">Reset all</button>
-            <button id="settings-cancel">Cancel</button>
-            <button id="settings-apply" class="primary">Apply</button>
-          </div>
+    </main>
+
+    <dialog id="settings" aria-labelledby="settings-title">
+      <div class="settings-box">
+        <div class="dialog-head settings-head">
+          <h2 id="settings-title">Settings</h2>
+          <span class="hint">Every control is applied by the host or viewer runtime.</span>
+          <span class="spacer"></span>
+          <button id="settings-close" class="ghost" aria-label="Close settings">Close</button>
+        </div>
+        <nav id="settings-nav" class="settings-nav" role="tablist" aria-label="Settings categories" aria-orientation="vertical"></nav>
+        <div id="settings-body" class="settings-body" role="tabpanel" aria-labelledby="settings-nav" tabindex="0"></div>
+        <div class="dialog-foot settings-foot">
+          <span id="settings-status" role="status" aria-live="polite"></span>
+          <span class="spacer"></span>
+          <button id="settings-reset">Reset all</button>
+          <button id="settings-cancel">Cancel</button>
+          <button id="settings-apply" class="primary">Apply</button>
         </div>
       </div>
-    </main>
+    </dialog>
+
+    <dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+      <div class="dialog-head">
+        <h2 id="confirm-title">Confirm</h2>
+      </div>
+      <div class="dialog-body">
+        <p id="confirm-message"></p>
+      </div>
+      <div class="dialog-foot">
+        <span class="spacer"></span>
+        <button id="confirm-cancel">Cancel</button>
+        <button id="confirm-ok" class="primary">Confirm</button>
+      </div>
+    </dialog>
+
+    <div id="toast" role="status" aria-live="polite"></div>
     <script type="module" src="main.js"></script>
   </body>
 </html>
