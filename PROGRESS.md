@@ -6,16 +6,16 @@
 
 ---
 
-## Snapshot — 2026-12-06 (session 2)
+## Snapshot — 2026-12-06 (session 3)
 
 | Item | State |
 |---|---|
-| Phase | v1.0 shipped on Windows. M8 started: NVENC H.264 **encode** verified on real hardware; capability negotiation (protocol v2 `MediaCaps`/`MediaSelect`) implemented in `ssc-core`; **no H.264 streaming end-to-end, no hardware decode/render, no QUIC yet** |
-| Current milestone | M8 — Windows media path: encode probe+session done (T3 part, T5 part), decode/render/QUIC/app integration pending; ADR-017/018/019/020/023 remain Proposed for the missing legs |
-| Code in repo | v1.0 crates + new `ssc-media-hw` (NVENC shim, ADR-021) + `ssc-cli media-probe` + protocol ids 14/15 (`MediaCaps`, `MediaSelect`) with fixtures; JPEG/TCP remains the default and only streaming path |
+| Phase | v1.0 shipped on Windows. M8: NVENC H.264 **encode** verified on real hardware, including a measured **Tier T1** DXGI-duplication → NVENC texture path; `MediaCaps`/`MediaSelect` negotiated live in `serve/connect --media-h264` (loopback). **No H.264 streaming end-to-end, no hardware decode/present, no QUIC yet** |
+| Current milestone | M8 — T1/T2/T3/T4/T5/T8/T9/T11 done or partial with evidence; T7 (decode+present), T10 (app fallback), T6 (AMF/oneVPL) blocked by transport decision and hardware; gate T12 partial |
+| Code in repo | v1.0 crates + `ssc-media-hw` (NVENC shim, DD capture, adapter/decode probes, ADR-021) + `ssc-cli media-probe`/`media-capture --surface` + `serve/connect --media-h264`; JPEG/TCP remains the default and only streaming path |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
-| Git | Initialized (local), commits on `main` |
-| Active blocker | No GitHub remote (CI artifacts); no macOS/Linux machine; no AMD/Intel GPU; H.264 licensing unresolved |
+| Git | Initialized (local), commits on `main` (latest: media T1 + negotiation + gate docs) |
+| Active blocker | No GitHub remote; no macOS/Linux machine; no AMD/Intel GPU; H.264 licensing unresolved; H.264 media transport needs ADR-018 acceptance (or an interim-carriage ADR) |
 
 ## Milestone status
 
@@ -28,7 +28,7 @@
 | M5 | Audio loopback | 🟨 T1, T4–T8 ✅ (Windows); T2/T3 env-blocked | `ssc-audio` crate (WASAPI loopback, resample, Opus CBR 96k, jitter 60–120 ms, cpal playback) wired into CLI + app sessions with `AUDIO_UNAVAILABLE`; real loopback 279 frames/8 s; app↔CLI audio both directions; release bench A/V stream skew p50 45 ms; 15 audio tests; 74 workspace tests green |
 | M6 | Product UI | 🟨 T1–T6 ✅ (Windows); T7 3-OS env-blocked | Start screen, host disconnect/block + code rotation, viewer badge/fullscreen, settings persistence, tray menu, user-readable failure mapping; all paths exercised in the release app (`out/m6/*.png`, status logs) |
 | M7 | Packaging | 🟨 Windows ✅ (MSI+NSIS built, NSIS install smoke passed); mac/linux CI-only | Version 1.0.0, bundle config + icons, `bundle` CI job (msi/dmg/appimage), README (install/firewall/limitations), permission guidance strings; local `cargo tauri build` produced MSI 4.34 MiB + NSIS 2.99 MiB; installed-NSIS host → CLI viewer smoke 102 frames/4 s, clean uninstall |
-| M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC H.264 encode verified on RTX 3050 (session init, 1080p30 p50 3.0/p95 3.5 ms, ffmpeg-clean Main-profile bitstream, forced-failure hook); protocol v2 `MediaCaps`/`MediaSelect` + negotiation tests + fixtures; ADR-021 Accepted. **Missing:** hardware decode, GPU present, QUIC media channel, app fallback chain, capture-surface encode (T4/T7/T8/T10), T6/T11/T12 |
+| M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC encode verified (T0 WGC→CPU p95 6.71 ms; **T1 DD texture p95 5.87 ms, 0 readbacks/0 uploads over 65 s**, ffmpeg-clean); adapter+decode probes; MediaCaps negotiation wired (`--media-h264`, demotion tested); ADR-021/019 Accepted. **Missing:** H.264 transport, hardware decode+present, QUIC, app fallback chain, AMF/oneVPL (env) |
 | M9 | Media v2: cross-platform + LAN | ⬜ Planned (env-blocked) | Task list written (M9-T1…T12); no macOS/Linux hardware, no AMD/Intel GPU |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
@@ -54,10 +54,10 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | H.264 HW decode + GPU present | 🟨 Decode capability verified; decoding/present not implemented | `media-probe` reports `D3D11VA H.264 profile=true NV12-format=true` (driver-reported, same device); no access unit decoded, no wgpu present |
 | End-to-end H.264 streaming (host→viewer) | ⬜ Not implemented | Viewer still canvas/JPEG; no `VideoFrame` codec field yet |
 | JPEG/software fallback | ✅ v1.0 path unchanged | default; `bench` regression still required (M8-T11) |
-| Capability negotiation (`MediaCaps`) | 🟨 Protocol types + pure `negotiate()` + fixtures/tests done; not wired into serve/connect | `ssc-core::protocol` ids 14/15 |
+| Capability negotiation (`MediaCaps`) | ✅ Types + `negotiate()` + fixtures/tests + live opt-in exchange | `ssc-net::session::{host,viewer}_media_handshake`; `ssc-cli serve/connect --media-h264`; loopback H264 select + forced JPEG demotion verified 2026-12-06 |
 | QUIC/TLS media channel | ⬜ Not implemented | ADR-018 Proposed; no UDP path exists |
-| DXGI DD / WGC interop capture surfaces | ⬜ Not implemented | ADR-019 Proposed; v1 WGC→CPU path unchanged |
-| Copy tiers T0/T1/T2 | 🟨 T0 counters for the NVENC CPU-NV12 path (1 upload, 0 readback); T1+ not measured | `media-probe` output |
+| DXGI DD / WGC interop capture surfaces | ✅ Windows DD → `ID3D11Texture2D` (T1) | `ssc-media-hw::DesktopDuplicator` + `NvencEncoder::with_device/encode_texture`; `media-capture --surface`; WGC/CPU fallback |
+| Copy tiers T0/T1/T2 | 🟨 T1 measured on Windows (65 s, 0/0); T2 pending decoder/presenter | `media-capture` copy lines; TESTING §9.3 |
 | H.264 licensing | **Unresolved** (ADR-022) | blocks public installers |
 | Presentation clock / A/V sync ≤ 40 ms | ⬜ Not implemented | ADR-023 Proposed |
 | macOS SCK/VideoToolbox/Metal | ⬜ Env-blocked — **no hardware** | M9-T1…T3 |
