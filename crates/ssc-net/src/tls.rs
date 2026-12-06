@@ -27,6 +27,8 @@ pub type HostStream = ServerTlsStream<TcpStream>;
 pub type ViewerStream = ClientTlsStream<TcpStream>;
 /// Shared host-side TLS configuration.
 pub type TlsServerConfig = Arc<ServerConfig>;
+/// Shared viewer-side TLS configuration.
+pub type ClientTlsConfig = Arc<ClientConfig>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -84,7 +86,7 @@ impl std::fmt::Debug for PinPolicy {
 }
 
 /// Viewer-side TLS configuration, TLS 1.3 only, verifying against `policy`.
-pub fn client_config(policy: PinPolicy) -> Result<Arc<ClientConfig>, TlsError> {
+pub fn client_config(policy: PinPolicy) -> Result<ClientTlsConfig, TlsError> {
     let verifier = FingerprintVerifier { policy };
     let config = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?

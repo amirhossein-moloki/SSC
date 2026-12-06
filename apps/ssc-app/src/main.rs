@@ -2,7 +2,7 @@
 //!
 //! M2: Tauri shell with the role screen and a live capture preview
 //! (frames flow capture → JPEG encode → custom `ssc://` protocol → `<img>`).
-//! Networking arrives at M3; product UI at M6.
+//! M3: real host/viewer sessions (TLS + pairing + video) driven from the UI.
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
@@ -12,10 +12,15 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use ssc_capture::{CaptureError, CaptureSource};
+use ssc_core::protocol::Platform;
 use tauri::Manager;
+
+mod hosting;
+mod viewing;
 
 const PREVIEW_QUALITY: u8 = 70;
 const PREVIEW_FPS: u32 = 30;
+const HOST_PORT: u16 = 47600;
 
 struct PreviewShared {
     running: AtomicBool,
@@ -128,6 +133,125 @@ fn preview_stats(state: tauri::State<'_, PreviewState>) -> PreviewStats {
     }
 }
 
+fn current_platform() -> Platform {
+    if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else {
+        Platform::Other
+    }
+}
+
+#[tauri::command]
+fn host_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+    port: Option<u16>,
+    code: Option<String>,
+) -> Result<hosting::HostSnapshot, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    hosting::start(
+        &dir,
+        port.unwrap_or(HOST_PORT),
+        code,
+        Arc::clone(state.inner()),
+    )
+}
+
+#[tauri::command]
+fn host_stop(state: tauri::State<'_, Arc<hosting::HostShared>>) {
+    state.stop.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn host_status(state: tauri::State<'_, Arc<hosting::HostShared>>) -> hosting::HostSnapshot {
+    state
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+#[tauri::command]
+fn viewer_connect(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    addr: String,
+    code: String,
+    fingerprint: Option<String>,
+) -> Result<viewing::ViewerSnapshot, String> {
+    viewing::start(addr, code, fingerprint, Arc::clone(state.inner()))
+}
+
+#[tauri::command]
+fn viewer_disconnect(state: tauri::State<'_, Arc<viewing::ViewerShared>>) {
+    state.stop.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing::ViewerSnapshot {
+    state
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Debug/automation hook (`SSC_STATUS_FILE`): mirrors the session snapshots to
+/// a text file so headless smoke tests can observe the UI state. Never includes
+/// the pairing code (security invariant).
+fn spawn_status_writer(app: &tauri::AppHandle) {
+    let Ok(path) = std::env::var("SSC_STATUS_FILE") else {
+        return;
+    };
+    let host = Arc::clone(app.state::<Arc<hosting::HostShared>>().inner());
+    let viewer = app.state::<Arc<viewing::ViewerShared>>().inner().clone();
+    thread::spawn(move || loop {
+        let host = host
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let viewer = viewer
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let body = format!(
+            "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} notice={:?} error={:?}\n\
+             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} notice={:?} error={:?}\n",
+            host.running,
+            host.state,
+            host.port,
+            host.peer.as_deref().unwrap_or("-"),
+            host.frames,
+            host.fps,
+            host.quality,
+            host.target_fps,
+            host.notice,
+            host.last_error,
+            viewer.running,
+            viewer.state,
+            viewer.addr,
+            viewer.width,
+            viewer.height,
+            viewer.frames,
+            viewer.fps,
+            viewer.rtt_ms,
+            viewer.quality,
+            viewer.target_fps,
+            viewer.reconnects,
+            viewer.host_fingerprint,
+            viewer.notice,
+            viewer.last_error,
+        );
+        let _ = std::fs::write(&path, body);
+        thread::sleep(std::time::Duration::from_millis(500));
+    });
+}
+
 fn preview_loop(shared: &PreviewShared, mut source: Box<dyn CaptureSource>) {
     while shared.running.load(Ordering::SeqCst) {
         let frame = match source.next_frame() {
@@ -178,21 +302,65 @@ fn preview_loop(shared: &PreviewShared, mut source: Box<dyn CaptureSource>) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tauri::Builder::default()
         .manage(PreviewState::default())
+        .manage(hosting::shared())
+        .manage(viewing::ViewerShared::new())
         .setup(|app| {
             // Verification hook for automated smoke tests (no sharing is started).
             if std::env::var("SSC_AUTOSTART_PREVIEW").as_deref() == Ok("1") {
                 let state = app.state::<PreviewState>();
                 start_preview_impl(&state, None).map_err(std::io::Error::other)?;
             }
+            // Headless hooks for smoke tests: start a host (env-provided port/code)
+            // and/or connect as a viewer ("addr|code").
+            if std::env::var("SSC_AUTOSTART_HOST").as_deref() == Ok("1") {
+                let port = std::env::var("SSC_HOST_PORT")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(HOST_PORT);
+                let code = std::env::var("SSC_HOST_CODE").ok();
+                let dir = app.path().app_data_dir()?;
+                let state = app.state::<Arc<hosting::HostShared>>();
+                hosting::start(&dir, port, code, Arc::clone(state.inner()))
+                    .map_err(std::io::Error::other)?;
+            }
+            if let Ok(target) = std::env::var("SSC_AUTOCONNECT") {
+                if let Some((addr, code)) = target.split_once('|') {
+                    let pin = std::env::var("SSC_PIN").ok();
+                    let state = app.state::<Arc<viewing::ViewerShared>>();
+                    viewing::start(
+                        addr.to_owned(),
+                        code.to_owned(),
+                        pin,
+                        Arc::clone(state.inner()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                }
+            }
+            spawn_status_writer(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             start_preview,
             stop_preview,
-            preview_stats
+            preview_stats,
+            host_start,
+            host_stop,
+            host_status,
+            viewer_connect,
+            viewer_disconnect,
+            viewer_status
         ])
-        .register_uri_scheme_protocol("ssc", |ctx, _request| {
-            let (body, seq) = {
+        .register_uri_scheme_protocol("ssc", |ctx, request| {
+            let remote = request.uri().path().starts_with("/remote");
+            let (body, seq) = if remote {
+                let state = ctx.app_handle().state::<Arc<viewing::ViewerShared>>();
+                let body = state
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                (body, state.seq.load(Ordering::Relaxed))
+            } else {
                 let state = ctx.app_handle().state::<PreviewState>();
                 let latest = state
                     .shared

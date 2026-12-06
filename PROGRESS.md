@@ -10,9 +10,9 @@
 
 | Item | State |
 |---|---|
-| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport + video pipeline verified end-to-end over TLS (T1–T9) |
-| Current milestone | M3 (LAN session + video) |
-| Code in repo | Workspace, 7 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri preview app, TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust |
+| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked) |
+| Current milestone | M3 (LAN session + video) — closing out; M4 next |
+| Code in repo | Workspace, 7 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri Host/Viewer app (screens + `ssc://remote` frame route), TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust, FR-R1 reconnect (CLI + app) |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` |
 | Active blocker | None for local dev; cross-OS CI requires a GitHub remote (user-owned) |
@@ -24,7 +24,7 @@
 | M0 | Repo & tooling | ✅ local | Rust 1.100.1; `cargo build/clippy/test` green on Windows; CI file in `.github/workflows/ci.yml` (remote run pending) |
 | M1 | Core protocol | ✅ | 13 unit tests + 14 committed golden fixtures; fuzz loop 12k cases |
 | M2 | Capture + preview | 🟨 In progress (Windows) | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview T3 verified (26.4 fps live canvas); T4 macOS permission, T5 Wayland, T6 3-OS manual pending (env) |
-| M3 | LAN session + video | 🟨 In progress | T1 cert + T2 TLS 1.3 TOFU/pin; T3–T5 handshake, lockout, watchdog; T6–T9 JPEG stream, adaptive loop, serve/connect/bench (26.7 fps real / p95 102 ms); 36 workspace tests green |
+| M3 | LAN session + video | 🟨 T1–T10, T12 ✅; T11 env-blocked | T1 cert + T2 TLS 1.3 TOFU/pin; T3–T5 handshake, lockout, watchdog; T6–T9 JPEG stream, adaptive loop, serve/connect/bench (26.7 fps real / p95 102 ms); T10 in-app Host (29.1 fps to CLI viewer) + Viewer (26.8 fps from mock host) with UI; T12 FR-R1 reconnect live-verified in CLI and app; 36 workspace tests green |
 | M4 | Remote input | ⬜ Not started | — |
 | M5 | Audio loopback | ⬜ Not started | — |
 | M6 | Product UI | ⬜ Not started | — |
@@ -40,7 +40,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | SPEC.md | ✅ v1.0 | MVP = video + control + audio; LAN only |
 | ARCHITECTURE.md | ✅ v1.0 | Protocol, pipelines, failure matrix |
 | ROADMAP.md | ✅ v1.0 | M0–M7 MVP, M8 backlog |
-| TASKS.md | ✅ living | M0+M1 ticked; M2 queue active |
+| TASKS.md | ✅ living | M0–M3 (T11 env-blocked) ticked; M4 queue next |
 | DECISIONS.md | ✅ living | ADR-001…ADR-012 Accepted; version pins recorded |
 | TESTING.md | ✅ v1.0 | Layers L1–L6, manual matrix |
 | PROGRESS.md | ✅ | This file |
@@ -70,6 +70,12 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M3-T7 | Adaptive loop live: viewer reports 1 s windows (render_fps, RTT); host lowers quality 70→50 then fps, recovers quality after 3 good reports; final states observed in bench (steady q50/fps30 under real capture; q85/fps30 on mock) | bench stdout + `SSC_LOG=ssc_cli=debug` notes (`lower quality…`, `steady`, `raise quality`) | ✅ |
 | 2026-12-06 | M3-T8 | Two separate processes: `serve --mock --port 47610 --code 123456 --once` + `connect --seconds 5 --save-frames --fingerprint <full hex>`: pinned TLS handshake, 143 JPEGs written, 28.6 fps, host logged clean `Goodbye (deadline reached)` and exited; `--once` honored. Bug found+fixed: serve displayed the short fingerprint via the PEM helper on a hex pin (EmptyCertificate) | commands above; files in `/tmp/ssc-frames` | ✅ |
 | 2026-12-06 | M3-T9 | `ssc-cli bench`: loopback TLS session with temp identity, prints fps, Mbit/s, capture→receive p50/p95 and final PerfAdjust | mock 29.5 fps/p95 67 ms; real 26.7 fps/p95 102 ms; `cargo fmt --check`, clippy `-D warnings`, `cargo test --workspace` (36 passed) green | ✅ |
+| 2026-12-06 | M3-T10 | In-app Host panel (release `ssc-app`): state idle→listening→authenticating→streaming with peer, per-session code, LAN address, full pin; CLI viewer against the app host measured 29.1 fps, p50 32 ms, p95 71 ms; screenshot `out/app-m3-host.png` | `SSC_AUTOSTART_HOST=1 SSC_HOST_CODE=111222` + `ssc-cli connect`; screenshot file | ✅ |
+| 2026-12-06 | M3-T10 | In-app Viewer against `ssc-cli serve --mock`: `ssc://remote` canvas route with `X-Frame-Seq` dedupe, 1920×1080, 26.8 fps, rtt 0.3 ms, host fingerprint shown; status-file hook (`SSC_STATUS_FILE`) confirmed connected state | `SSC_AUTOCONNECT`/`SSC_STATUS_FILE` run; `out/app-m3-host.png` | ✅ |
+| 2026-12-06 | M3-T10 | Wrong-code notice fix verified on release build: viewer ends in `state=error`, `last_error="pairing code rejected (2 attempts left)"`, no retry loop | `SSC_AUTOCONNECT="127.0.0.1:47615|999999"` status file | ✅ |
+| 2026-12-06 | M3-T12 | CLI reconnect (FR-R1): killed `serve` mid-session → "reconnecting in 0.5 s" (WSAECONNRESET 10054), refused attempt → "reconnecting in 1.0 s" (10061), restarted host with same `--data-dir`/code → "reconnected to …" same fingerprint; 1 reconnect, frames resumed (417 frames/20 s incl. 10 s gap) | two-process run logs (`out/reconnect/*.log` pattern; earlier `/tmp/ssc-reconnect`) | ✅ |
+| 2026-12-06 | M3-T12 | App viewer reconnect live: status-file sampling (0.5 s) showed `connected → reconnecting` with 0.5/1/2 s notices → `connected`, `reconnects=1`, cumulative frames continued (573 total); successful-reconnect counter only increments after handshake succeeds | `out/reconnect/status.log` (SSC_AUTOCONNECT + SSC_STATUS_FILE) | ✅ |
+| 2026-12-06 | M3 gate | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green after reconnect work (36 tests: 4+13+19, 1 ignored) | commands above | ✅ |
 
 ## Environment notes (for future sessions)
 
@@ -87,12 +93,19 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 ## In-flight
 
-M3-T10 (Tauri Host screen: IP/code/fingerprint/status; Viewer render screen) is next. M3-T11
-(two-machine LAN ≥10 min) stays environment-blocked — only one Windows machine here; loopback
-evidence is recorded above. M2-T4/T5 code paths are cfg-gated but cannot be executed on this
-Windows machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists
-(see §Blockers).
+M3 is closing: T1–T10 and T12 are verified; T11 (two-machine LAN ≥10 min) stays
+environment-blocked — only one Windows machine here; loopback evidence is recorded above. M4
+(remote input) is next. M2-T4/T5 code paths are cfg-gated but cannot be executed on this Windows
+machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists (see
+§Blockers). Add the T11 two-machine run before v1.0 sign-off.
 
 Note for media work: Windows Graphics Capture only delivers frames when screen content changes
 (static desktop ≈ 4.5 fps of *arrivals*). Capture pacing is therefore measured with screen
 activity; the sender always forwards the latest available frame.
+
+Note for app runs on this machine: a force-killed app can leave `msedgewebview2.exe` children
+holding `%LOCALAPPDATA%\com.ssc.app\EBWebView`, which makes the next launch panic with
+`HRESULT(0x800700AA) "The requested resource is in use."` Kill only webview children whose
+command line mentions `com.ssc.app`/`ssc-app.exe`, or delete that regenerable cache folder.
+Use `taskkill //F //IM ssc-app.exe` (not `kill $!`) to stop test instances — Git Bash `kill`
+does not reach the native Windows process.

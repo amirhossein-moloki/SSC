@@ -15,9 +15,11 @@ const sourceFpsEl = document.querySelector("#source-fps");
 const sizeEl = document.querySelector("#size");
 const framesEl = document.querySelector("#frames");
 const encodeEl = document.querySelector("#encode-ms");
-const frameBase = navigator.userAgent.includes("Windows")
-    ? "http://ssc.localhost/frame"
-    : "ssc://localhost/frame";
+const originBase = navigator.userAgent.includes("Windows")
+    ? "http://ssc.localhost"
+    : "ssc://localhost";
+const frameBase = `${originBase}/frame`;
+const remoteBase = `${originBase}/remote`;
 let running = false;
 let generation = 0;
 let lastSeq = 0;
@@ -149,6 +151,239 @@ async function attachIfRunning() {
     }
 }
 void attachIfRunning();
+const tabHost = document.querySelector("#tab-host");
+const tabViewer = document.querySelector("#tab-viewer");
+const panelHost = document.querySelector("#panel-host");
+const panelViewer = document.querySelector("#panel-viewer");
+function selectRole(role) {
+    tabHost.setAttribute("aria-selected", String(role === "host"));
+    tabViewer.setAttribute("aria-selected", String(role === "viewer"));
+    panelHost.classList.toggle("active", role === "host");
+    panelViewer.classList.toggle("active", role === "viewer");
+}
+tabHost.addEventListener("click", () => selectRole("host"));
+tabViewer.addEventListener("click", () => selectRole("viewer"));
+function setState(el, state) {
+    el.textContent = state;
+    el.dataset.state = state;
+}
+function setText(el, text) {
+    if (el) {
+        el.textContent = text;
+    }
+}
+function setNotice(el, text) {
+    el.textContent = text ?? "";
+    el.style.display = text ? "block" : "none";
+}
+// --- Host
+const hostPort = document.querySelector("#host-port");
+const hostStartBtn = document.querySelector("#host-start");
+const hostStopBtn = document.querySelector("#host-stop");
+const hostStateEl = document.querySelector("#host-state");
+const hostPeerEl = document.querySelector("#host-peer");
+const hostCodeEl = document.querySelector("#host-code");
+const hostAddrEl = document.querySelector("#host-addr");
+const hostFpEl = document.querySelector("#host-fp");
+const hostFramesEl = document.querySelector("#host-frames");
+const hostFpsEl = document.querySelector("#host-fps");
+const hostQualityEl = document.querySelector("#host-quality");
+const hostTargetEl = document.querySelector("#host-target");
+const hostNoticeEl = document.querySelector("#host-notice");
+const hostErrorEl = document.querySelector("#host-error");
+let hostTimer;
+function renderHost(snapshot) {
+    setState(hostStateEl, snapshot.running ? snapshot.state : "idle");
+    setText(hostPeerEl, snapshot.peer ? `peer ${snapshot.peer}` : "");
+    setText(hostCodeEl, snapshot.running ? snapshot.code : "–");
+    const addresses = snapshot.running
+        ? snapshot.local_ips.length > 0
+            ? snapshot.local_ips.map((ip) => `${ip}:${snapshot.port}`).join("  ·  ")
+            : `port ${snapshot.port}`
+        : "–";
+    setText(hostAddrEl, addresses);
+    setText(hostFpEl, snapshot.running ? `${snapshot.fingerprint_short} · ${snapshot.fingerprint}` : "–");
+    setText(hostFramesEl, String(snapshot.frames));
+    setText(hostFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
+    setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
+    setText(hostTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setNotice(hostNoticeEl, snapshot.notice);
+    setNotice(hostErrorEl, snapshot.last_error);
+    hostStartBtn.disabled = snapshot.running;
+    hostStopBtn.disabled = !snapshot.running;
+    hostPort.disabled = snapshot.running;
+    if (snapshot.running && hostTimer === undefined) {
+        hostTimer = window.setInterval(() => void pollHost(), 500);
+    }
+    if (!snapshot.running && hostTimer !== undefined) {
+        window.clearInterval(hostTimer);
+        hostTimer = undefined;
+    }
+}
+async function pollHost() {
+    try {
+        renderHost(await invoke("host_status"));
+    }
+    catch {
+        // The runtime may be restarting; the next tick retries.
+    }
+}
+hostStartBtn.addEventListener("click", async () => {
+    hostStartBtn.disabled = true;
+    setNotice(hostErrorEl, null);
+    const port = Number.parseInt(hostPort.value, 10);
+    try {
+        renderHost(await invoke("host_start", { port }));
+    }
+    catch (e) {
+        setNotice(hostErrorEl, String(e));
+        hostStartBtn.disabled = false;
+    }
+});
+hostStopBtn.addEventListener("click", async () => {
+    hostStopBtn.disabled = true;
+    try {
+        await invoke("host_stop");
+    }
+    catch (e) {
+        setNotice(hostErrorEl, String(e));
+    }
+});
+// --- Viewer
+const viewerAddr = document.querySelector("#viewer-addr");
+const viewerCode = document.querySelector("#viewer-code");
+const viewerPin = document.querySelector("#viewer-pin");
+const viewerConnectBtn = document.querySelector("#viewer-connect");
+const viewerDisconnectBtn = document.querySelector("#viewer-disconnect");
+const viewerStateEl = document.querySelector("#viewer-state");
+const viewerPeerEl = document.querySelector("#viewer-peer");
+const remoteCanvas = document.querySelector("#remote");
+const remoteContext = remoteCanvas.getContext("2d");
+const remotePlaceholder = document.querySelector("#remote-placeholder");
+const viewerSizeEl = document.querySelector("#viewer-size");
+const viewerFramesEl = document.querySelector("#viewer-frames");
+const viewerFpsEl = document.querySelector("#viewer-fps");
+const viewerRttEl = document.querySelector("#viewer-rtt");
+const viewerReconnectsEl = document.querySelector("#viewer-reconnects");
+const viewerQualityEl = document.querySelector("#viewer-quality");
+const viewerTargetEl = document.querySelector("#viewer-target");
+const viewerNoticeEl = document.querySelector("#viewer-notice");
+const viewerErrorEl = document.querySelector("#viewer-error");
+let viewerTimer;
+let remoteRunning = false;
+let remoteGeneration = 0;
+let remoteLastSeq = 0;
+function stopRemotePump() {
+    remoteRunning = false;
+    remoteGeneration += 1;
+    remoteCanvas.style.display = "none";
+    remotePlaceholder.style.display = "inline";
+    remotePlaceholder.textContent = "Not connected";
+}
+async function pullRemote(gen) {
+    if (!remoteRunning || gen !== remoteGeneration) {
+        return;
+    }
+    try {
+        const response = await fetch(`${remoteBase}?t=${Date.now()}`, { cache: "no-store" });
+        const seqHeader = response.headers.get("X-Frame-Seq");
+        const seq = seqHeader ? Number.parseInt(seqHeader, 10) : 0;
+        if (response.ok && seq !== remoteLastSeq) {
+            const bitmap = await createImageBitmap(await response.blob());
+            if (remoteRunning && gen === remoteGeneration) {
+                if (remoteCanvas.width !== bitmap.width || remoteCanvas.height !== bitmap.height) {
+                    remoteCanvas.width = bitmap.width;
+                    remoteCanvas.height = bitmap.height;
+                }
+                remoteContext.drawImage(bitmap, 0, 0);
+                remoteLastSeq = seq;
+                remoteCanvas.style.display = "block";
+                remotePlaceholder.style.display = "none";
+            }
+            bitmap.close();
+        }
+    }
+    catch {
+        // Transient while frames are not flowing yet.
+    }
+    setTimeout(() => {
+        void pullRemote(gen);
+    }, 16);
+}
+function startRemotePump() {
+    remoteRunning = true;
+    remoteGeneration += 1;
+    remoteLastSeq = 0;
+    remotePlaceholder.style.display = "inline";
+    remotePlaceholder.textContent = "Waiting for frames…";
+    void pullRemote(remoteGeneration);
+}
+function renderViewer(snapshot) {
+    setState(viewerStateEl, snapshot.running ? snapshot.state : "idle");
+    setText(viewerPeerEl, snapshot.host_fingerprint ? `host ${snapshot.host_fingerprint.slice(0, 16)}…` : snapshot.addr);
+    setText(viewerSizeEl, snapshot.width > 0 ? `${snapshot.width}×${snapshot.height}` : "–");
+    setText(viewerFramesEl, String(snapshot.frames));
+    setText(viewerFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
+    setText(viewerRttEl, snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–");
+    setText(viewerReconnectsEl, String(snapshot.reconnects));
+    setText(viewerQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
+    setText(viewerTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setNotice(viewerNoticeEl, snapshot.notice);
+    setNotice(viewerErrorEl, snapshot.last_error);
+    viewerConnectBtn.disabled = snapshot.running;
+    viewerDisconnectBtn.disabled = !snapshot.running;
+    if (!snapshot.running) {
+        if (viewerTimer !== undefined) {
+            window.clearInterval(viewerTimer);
+            viewerTimer = undefined;
+        }
+        stopRemotePump();
+        viewerCode.value = "";
+    }
+    else {
+        if (viewerTimer === undefined) {
+            viewerTimer = window.setInterval(() => void pollViewer(), 500);
+        }
+        if (snapshot.state === "connected" && !remoteRunning) {
+            startRemotePump();
+        }
+    }
+}
+async function pollViewer() {
+    try {
+        renderViewer(await invoke("viewer_status"));
+    }
+    catch {
+        // Retried on the next tick.
+    }
+}
+viewerConnectBtn.addEventListener("click", async () => {
+    viewerConnectBtn.disabled = true;
+    setNotice(viewerErrorEl, null);
+    try {
+        const snapshot = await invoke("viewer_connect", {
+            addr: viewerAddr.value.trim(),
+            code: viewerCode.value.trim(),
+            fingerprint: viewerPin.value.trim() || null,
+        });
+        renderViewer(snapshot);
+    }
+    catch (e) {
+        setNotice(viewerErrorEl, String(e));
+        viewerConnectBtn.disabled = false;
+    }
+});
+viewerDisconnectBtn.addEventListener("click", async () => {
+    viewerDisconnectBtn.disabled = true;
+    try {
+        await invoke("viewer_disconnect");
+    }
+    catch (e) {
+        setNotice(viewerErrorEl, String(e));
+    }
+});
+void pollHost();
+void pollViewer();
 stopBtn.addEventListener("click", async () => {
     running = false;
     generation += 1;

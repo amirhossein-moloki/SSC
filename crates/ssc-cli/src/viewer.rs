@@ -1,17 +1,24 @@
 //! Viewer side of a real SSC session: TLS connect, handshake, receive loop, stats.
+//!
+//! Transient drops reconnect with the FR-R1 backoff (0.5 s, 1 s, 2 s, 5 s) for
+//! up to 60 s within the same --seconds session; auth or identity failures stop
+//! the session with a readable message (FR-R2).
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ssc_core::protocol::{Goodbye, Message, PerfReport, Ping, Pong};
-use ssc_net::session::{read_message, viewer_handshake, write_message};
+use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
 use ssc_net::tls::{self, PinPolicy};
 use tokio::io::{ReadHalf, WriteHalf};
 
 use crate::current_platform;
+
+const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
+const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct ConnectConfig {
     pub addr: String,
@@ -29,6 +36,7 @@ pub struct ViewerStats {
     pub latencies_ms: Vec<f64>,
     pub adjusted_quality: Option<u8>,
     pub adjusted_fps: Option<u16>,
+    pub reconnects: u32,
 }
 
 impl ViewerStats {
@@ -77,11 +85,12 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
     .await?;
     let (p50, p95) = stats.percentiles();
     println!(
-        "viewer session: {:.1} s, {} frames ({:.1} fps), {:.1} Mbit/s",
+        "viewer session: {:.1} s, {} frames ({:.1} fps), {:.1} Mbit/s, {} reconnect(s)",
         stats.secs,
         stats.frames,
         stats.fps(),
-        stats.mbit()
+        stats.mbit(),
+        stats.reconnects
     );
     println!(
         "frame latency (capture→receive): p50 {p50:.0} ms, p95 {p95:.0} ms (n={})",
@@ -94,7 +103,7 @@ pub async fn run(
     addr: &str,
     code: &str,
     seconds: u64,
-    save_frames: Option<&std::path::Path>,
+    save_frames: Option<&Path>,
     fingerprint: Option<&str>,
 ) -> Result<ViewerStats, Box<dyn std::error::Error>> {
     if seconds == 0 {
@@ -105,42 +114,187 @@ pub async fn run(
         .next()
         .ok_or_else(|| io::Error::other(format!("cannot resolve {addr}")))?;
 
-    let (policy, expected) = match fingerprint {
-        Some(pin) => (PinPolicy::Pinned(pin.to_owned()), Some(pin)),
-        None => (PinPolicy::TrustOnFirstUse(Arc::new(Mutex::new(None))), None),
+    let policy = match fingerprint {
+        Some(pin) => PinPolicy::Pinned(pin.to_owned()),
+        None => PinPolicy::TrustOnFirstUse(Arc::new(Mutex::new(None))),
     };
-    let stream = tls::connect(target, tls::client_config(policy)?, "ssc-host").await?;
+    let client_config = tls::client_config(policy)?;
+    if let Some(dir) = save_frames {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(seconds);
+    let mut stats = ViewerStats::default();
+    let mut backoff = Backoff::default();
+    let mut reconnected = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match session_attempt(
+            target,
+            &client_config,
+            code,
+            fingerprint,
+            deadline,
+            save_frames,
+            &mut stats,
+            reconnected,
+            &mut backoff,
+        )
+        .await
+        {
+            AttemptEnd::Deadline => break,
+            AttemptEnd::HostLeft(reason) => {
+                println!("host closed the session: {reason}");
+                break;
+            }
+            AttemptEnd::Fatal(message) => return Err(io::Error::other(message).into()),
+            AttemptEnd::Dropped(reason) => {
+                let wait = backoff.next_wait(Instant::now())?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if wait >= remaining {
+                    return Err(io::Error::other(format!(
+                        "connection lost ({reason}) and the session deadline arrived"
+                    ))
+                    .into());
+                }
+                println!(
+                    "connection lost ({reason}); reconnecting in {:.1} s",
+                    wait.as_secs_f64()
+                );
+                tokio::time::sleep(wait).await;
+                reconnected = true;
+            }
+        }
+    }
+
+    stats.secs = started.elapsed().as_secs_f64();
+    Ok(stats)
+}
+
+#[derive(Default)]
+struct Backoff {
+    window_started: Option<Instant>,
+    attempt: usize,
+}
+
+impl Backoff {
+    fn reset(&mut self) {
+        self.window_started = None;
+        self.attempt = 0;
+    }
+
+    fn next_wait(&mut self, now: Instant) -> Result<Duration, io::Error> {
+        let window_started = *self.window_started.get_or_insert(now);
+        if now.saturating_duration_since(window_started) >= RECONNECT_WINDOW {
+            return Err(io::Error::other(
+                "reconnecting failed for 60 s; giving up on this session",
+            ));
+        }
+        let idx = self.attempt.min(RECONNECT_BACKOFF_MS.len() - 1);
+        self.attempt += 1;
+        Ok(Duration::from_millis(RECONNECT_BACKOFF_MS[idx]))
+    }
+}
+
+enum AttemptEnd {
+    Deadline,
+    HostLeft(String),
+    Dropped(String),
+    Fatal(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_attempt(
+    target: SocketAddr,
+    client_config: &ssc_net::tls::ClientTlsConfig,
+    code: &str,
+    fingerprint: Option<&str>,
+    deadline: Instant,
+    save_frames: Option<&Path>,
+    stats: &mut ViewerStats,
+    reconnected: bool,
+    backoff: &mut Backoff,
+) -> AttemptEnd {
+    let stream = match tls::connect(target, Arc::clone(client_config), "ssc-host").await {
+        Ok(stream) => stream,
+        Err(e) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
+    };
     let mut stream = stream;
-    let host = viewer_handshake(&mut stream, current_platform(), false, code, expected).await?;
-    let trust = if expected.is_some() {
+    let host =
+        match viewer_handshake(&mut stream, current_platform(), false, code, fingerprint).await {
+            Ok(host) => host,
+            Err(e) => return classify_handshake(e),
+        };
+    backoff.reset();
+    let trust = if fingerprint.is_some() {
         "pinned"
     } else {
         "trust on first use"
     };
+    let verb = if reconnected {
+        "reconnected to"
+    } else {
+        "connected to"
+    };
     println!(
-        "connected to {target} (TLS 1.3, {trust}); host fingerprint: {}",
+        "{verb} {target} (TLS 1.3, {trust}); host fingerprint: {}",
         host.fingerprint
     );
-
-    if let Some(dir) = save_frames {
-        std::fs::create_dir_all(dir)?;
+    if reconnected {
+        stats.reconnects += 1;
     }
+
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut stats = ViewerStats::default();
-    receive_loop(reader, &mut writer, seconds, save_frames, &mut stats).await?;
-    Ok(stats)
+    receive_loop(reader, &mut writer, deadline, save_frames, stats).await
+}
+
+fn classify_handshake(e: SessionError) -> AttemptEnd {
+    match &e {
+        SessionError::AuthRejected {
+            attempts_left,
+            lockout_ms,
+        } => AttemptEnd::Fatal(if *lockout_ms > 0 {
+            format!(
+                "pairing code rejected; locked out for {} s after repeated failures",
+                lockout_ms.div_ceil(1000)
+            )
+        } else {
+            format!("pairing code rejected ({attempts_left} attempts left)")
+        }),
+        SessionError::LockedOut(ms) => AttemptEnd::Fatal(format!(
+            "temporarily locked out for {} s after repeated failures",
+            ms.div_ceil(1000)
+        )),
+        SessionError::FingerprintMismatch => AttemptEnd::Fatal(
+            "host identity changed since first use (fingerprint mismatch); refusing to connect"
+                .into(),
+        ),
+        SessionError::Version { peer, supported } => AttemptEnd::Fatal(format!(
+            "protocol version mismatch (host {peer}, supported {supported})"
+        )),
+        SessionError::Io(_) | SessionError::Closed => {
+            AttemptEnd::Dropped(format!("handshake: {e}"))
+        }
+        SessionError::Unexpected { .. } | SessionError::Protocol(_) | SessionError::Entropy(_) => {
+            AttemptEnd::Fatal(format!("handshake failed: {e}"))
+        }
+    }
 }
 
 async fn receive_loop(
     reader: ReadHalf<ssc_net::tls::ViewerStream>,
     writer: &mut WriteHalf<ssc_net::tls::ViewerStream>,
-    seconds: u64,
-    save_frames: Option<&std::path::Path>,
+    deadline: Instant,
+    save_frames: Option<&Path>,
     stats: &mut ViewerStats,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let started = Instant::now();
-    let deadline = tokio::time::sleep(Duration::from_secs(seconds));
-    tokio::pin!(deadline);
+) -> AttemptEnd {
+    let deadline_timer = tokio::time::sleep_until(deadline.into());
+    tokio::pin!(deadline_timer);
     let mut ping_timer = tokio::time::interval(Duration::from_secs(2));
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report_timer = tokio::time::interval(Duration::from_secs(1));
@@ -162,21 +316,17 @@ async fn receive_loop(
     let mut rtt_ms = 0.0f32;
     let mut last_ping_us = 0u64;
     let mut window_frames = 0u64;
-    let mut window_started = started;
-    let mut end_reason = String::from("deadline reached");
-
-    'session: loop {
+    let mut window_started = Instant::now();
+    let outcome = 'session: loop {
         tokio::select! {
             incoming = rx.recv() => {
                 let Some(incoming) = incoming else {
-                    end_reason = String::from("reader stopped");
-                    break 'session;
+                    break 'session AttemptEnd::Dropped("reader stopped".into());
                 };
                 let message = match incoming {
                     Ok(message) => message,
                     Err(e) => {
-                        end_reason = format!("connection ended: {e}");
-                        break 'session;
+                        break 'session AttemptEnd::Dropped(format!("connection ended: {e}"));
                     }
                 };
                 match message {
@@ -187,11 +337,19 @@ async fn receive_loop(
                         stats.bytes += frame.jpeg.len() as u64;
                         stats.latencies_ms.push(now.saturating_sub(frame.capture_ts_us) as f64 / 1000.0);
                         if let Some(dir) = save_frames {
-                            std::fs::write(dir.join(format!("frame_{:06}.jpg", frame.frame_id)), &frame.jpeg)?;
+                            if let Err(e) =
+                                std::fs::write(dir.join(format!("frame_{:06}.jpg", frame.frame_id)), &frame.jpeg)
+                            {
+                                break 'session AttemptEnd::Fatal(format!("cannot save frame: {e}"));
+                            }
                         }
                     }
                     Message::Ping(ping) => {
-                        write_message(writer, &Message::Pong(Pong { ts_us: ping.ts_us })).await?;
+                        if let Err(e) =
+                            write_message(writer, &Message::Pong(Pong { ts_us: ping.ts_us })).await
+                        {
+                            break 'session AttemptEnd::Dropped(format!("write failed: {e}"));
+                        }
                     }
                     Message::Pong(_) => {
                         rtt_ms = ssc_capture::now_us().saturating_sub(last_ping_us) as f32 / 1000.0;
@@ -207,18 +365,23 @@ async fn receive_loop(
                         );
                     }
                     Message::Goodbye(goodbye) => {
-                        end_reason = format!("host closed the session: {}", goodbye.reason);
-                        break 'session;
+                        break 'session AttemptEnd::HostLeft(goodbye.reason);
                     }
                     Message::Error(err) => {
-                        return Err(format!("host error [{}]: {}", err_code(&err.code), err.message).into());
+                        break 'session AttemptEnd::Fatal(format!(
+                            "host error [{}]: {}",
+                            err_code(&err.code),
+                            err.message
+                        ));
                     }
                     _ => {}
                 }
             }
             _ = ping_timer.tick() => {
                 last_ping_us = ssc_capture::now_us();
-                write_message(writer, &Message::Ping(Ping { ts_us: last_ping_us })).await?;
+                if let Err(e) = write_message(writer, &Message::Ping(Ping { ts_us: last_ping_us })).await {
+                    break 'session AttemptEnd::Dropped(format!("write failed: {e}"));
+                }
             }
             _ = report_timer.tick() => {
                 let window = window_started.elapsed().as_secs_f64();
@@ -232,18 +395,31 @@ async fn receive_loop(
                         dropped_frames: 0,
                         audio_buf_ms: 0,
                     };
-                    write_message(writer, &Message::PerfReport(report)).await?;
+                    if let Err(e) = write_message(writer, &Message::PerfReport(report)).await {
+                        break 'session AttemptEnd::Dropped(format!("write failed: {e}"));
+                    }
                 }
             }
-            _ = &mut deadline => break 'session,
+            _ = &mut deadline_timer => {
+                break 'session AttemptEnd::Deadline;
+            }
         }
-    }
+    };
 
-    stats.secs = started.elapsed().as_secs_f64();
-    let _ = write_message(writer, &Message::Goodbye(Goodbye { reason: end_reason })).await;
+    let goodbye_reason = match &outcome {
+        AttemptEnd::HostLeft(reason) => reason.clone(),
+        _ => String::from("viewer left"),
+    };
+    let _ = write_message(
+        writer,
+        &Message::Goodbye(Goodbye {
+            reason: goodbye_reason,
+        }),
+    )
+    .await;
     drop(rx);
     reader_task.abort();
-    Ok(())
+    outcome
 }
 
 fn err_code(code: &ssc_core::protocol::ErrorCode) -> &'static str {

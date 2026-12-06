@@ -1,0 +1,450 @@
+//! In-app viewer session (M3-T10/T12): TLS connect, pinning, reconnect, frames.
+//!
+//! Received JPEG frames land in a latest-frame slot served to the frontend via
+//! the `ssc://remote` route; the status snapshot feeds the on-screen stats.
+//! Transient drops retry with the FR-R1 backoff (0.5 s, 1 s, 2 s, 5 s) for up
+//! to 60 s; auth or identity failures stop the session with a readable message.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ssc_core::protocol::{Goodbye, Message, PerfReport, Ping, Pong};
+use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
+use ssc_net::tls::{self, PinPolicy};
+
+use crate::current_platform;
+
+const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
+const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct ViewerSnapshot {
+    pub running: bool,
+    pub state: String,
+    pub addr: String,
+    pub host_fingerprint: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub frames: u64,
+    pub fps: f64,
+    pub rtt_ms: f32,
+    pub quality: Option<u8>,
+    pub target_fps: Option<u16>,
+    pub reconnects: u32,
+    pub last_error: Option<String>,
+    pub notice: Option<String>,
+}
+
+pub struct ViewerShared {
+    pub stop: AtomicBool,
+    pub seq: AtomicU64,
+    pub frame: Mutex<Option<Vec<u8>>>,
+    pub status: Mutex<ViewerSnapshot>,
+}
+
+impl ViewerShared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            frame: Mutex::new(None),
+            status: Mutex::new(ViewerSnapshot::default()),
+        })
+    }
+}
+
+fn update(shared: &ViewerShared, f: impl FnOnce(&mut ViewerSnapshot)) {
+    let mut status = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut status);
+}
+
+pub fn start(
+    addr: String,
+    code: String,
+    fingerprint: Option<String>,
+    shared: Arc<ViewerShared>,
+) -> Result<ViewerSnapshot, String> {
+    if shared
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .running
+    {
+        return Err("a viewer session is already running".into());
+    }
+    if code.is_empty() {
+        return Err("pairing code is required".into());
+    }
+    let pin = fingerprint
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    shared.stop.store(false, Ordering::SeqCst);
+    shared.seq.store(0, Ordering::SeqCst);
+    *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    let initial = ViewerSnapshot {
+        running: true,
+        state: "connecting".into(),
+        addr: addr.clone(),
+        ..Default::default()
+    };
+    *shared.status.lock().unwrap_or_else(PoisonError::into_inner) = initial.clone();
+
+    let worker = Arc::clone(&shared);
+    thread::Builder::new()
+        .name("ssc-viewer".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    update(&worker, |s| {
+                        s.running = false;
+                        s.state = "error".into();
+                        s.last_error = Some(format!("runtime: {e}"));
+                    });
+                    return;
+                }
+            };
+            runtime.block_on(run(worker, addr, code, pin));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(initial)
+}
+
+#[derive(Default)]
+struct Backoff {
+    window_started: Option<Instant>,
+    attempt: usize,
+}
+
+impl Backoff {
+    fn reset(&mut self) {
+        self.window_started = None;
+        self.attempt = 0;
+    }
+
+    fn next_wait(&mut self, now: Instant) -> Result<Duration, String> {
+        let window_started = *self.window_started.get_or_insert(now);
+        if now.saturating_duration_since(window_started) >= RECONNECT_WINDOW {
+            return Err("reconnecting failed for 60 s; giving up on this session".into());
+        }
+        let idx = self.attempt.min(RECONNECT_BACKOFF_MS.len() - 1);
+        self.attempt += 1;
+        Ok(Duration::from_millis(RECONNECT_BACKOFF_MS[idx]))
+    }
+}
+
+enum AttemptEnd {
+    Stop,
+    HostLeft(String),
+    Dropped(String),
+    Fatal(String),
+}
+
+async fn run(shared: Arc<ViewerShared>, addr: String, code: String, fingerprint: Option<String>) {
+    let target = match tokio::net::lookup_host(&addr).await {
+        Ok(mut hosts) => match hosts.next() {
+            Some(target) => target,
+            None => return finish_error(&shared, format!("cannot resolve {addr}")),
+        },
+        Err(e) => return finish_error(&shared, format!("resolve {addr}: {e}")),
+    };
+    let (policy, expected) = match fingerprint.as_deref() {
+        Some(pin) => (PinPolicy::Pinned(pin.to_owned()), Some(pin)),
+        None => (PinPolicy::TrustOnFirstUse(Arc::new(Mutex::new(None))), None),
+    };
+    let client_config = match tls::client_config(policy) {
+        Ok(config) => config,
+        Err(e) => return finish_error(&shared, format!("TLS config: {e}")),
+    };
+
+    let mut backoff = Backoff::default();
+    let mut retrying = false;
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            return finish(&shared, "viewer stopped");
+        }
+        match attempt(
+            &shared,
+            target,
+            &client_config,
+            &code,
+            expected,
+            &mut backoff,
+            retrying,
+        )
+        .await
+        {
+            AttemptEnd::Stop => return finish(&shared, "viewer stopped"),
+            AttemptEnd::HostLeft(reason) => {
+                let notice = format!("host closed the session: {reason}");
+                return finish(&shared, &notice);
+            }
+            AttemptEnd::Fatal(message) => return finish_error(&shared, message),
+            AttemptEnd::Dropped(reason) => {
+                let wait = match backoff.next_wait(Instant::now()) {
+                    Ok(wait) => wait,
+                    Err(give_up) => {
+                        return finish_error(&shared, format!("{reason}; {give_up}"));
+                    }
+                };
+                update(&shared, |s| {
+                    s.state = "reconnecting".into();
+                    s.notice = Some(format!(
+                        "connection lost ({reason}); retrying in {:.1} s",
+                        wait.as_secs_f64()
+                    ));
+                });
+                if !sleep_checking_stop(&shared, wait).await {
+                    return finish(&shared, "viewer stopped");
+                }
+                retrying = true;
+            }
+        }
+    }
+}
+
+fn finish(shared: &ViewerShared, notice: &str) {
+    update(shared, |s| {
+        s.running = false;
+        s.state = "stopped".into();
+        s.notice = Some(notice.to_owned());
+        s.last_error = None;
+    });
+}
+
+fn finish_error(shared: &ViewerShared, message: String) {
+    update(shared, |s| {
+        s.running = false;
+        s.state = "error".into();
+        s.last_error = Some(message);
+    });
+}
+
+async fn sleep_checking_stop(shared: &ViewerShared, total: Duration) -> bool {
+    let mut left = total;
+    while !left.is_zero() {
+        if shared.stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = left.min(Duration::from_millis(100));
+        tokio::time::sleep(step).await;
+        left -= step;
+    }
+    !shared.stop.load(Ordering::SeqCst)
+}
+
+async fn attempt(
+    shared: &Arc<ViewerShared>,
+    target: std::net::SocketAddr,
+    client_config: &ssc_net::tls::ClientTlsConfig,
+    code: &str,
+    expected: Option<&str>,
+    backoff: &mut Backoff,
+    retrying: bool,
+) -> AttemptEnd {
+    update(shared, |s| {
+        s.state = "connecting".into();
+        s.notice = None;
+    });
+    let stream = match tls::connect(target, Arc::clone(client_config), "ssc-host").await {
+        Ok(stream) => stream,
+        Err(e) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
+    };
+    let mut stream = stream;
+    let host = match viewer_handshake(&mut stream, current_platform(), false, code, expected).await
+    {
+        Ok(host) => host,
+        Err(e) => return classify_handshake(e),
+    };
+    backoff.reset();
+    update(shared, |s| {
+        s.state = "connected".into();
+        s.host_fingerprint = Some(host.fingerprint.clone());
+        s.last_error = None;
+        s.notice = None;
+        if retrying {
+            s.reconnects += 1;
+        }
+    });
+    tracing::info!(%target, "viewer connected");
+
+    let base_frames = shared
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .frames;
+
+    let (reader, mut writer) = tokio::io::split(stream);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let reader_task = tokio::spawn(async move {
+        let mut reader = reader;
+        loop {
+            let message = read_message(&mut reader).await;
+            let failed = message.is_err();
+            if tx.send(message).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    let mut ping_timer = tokio::time::interval(Duration::from_secs(2));
+    ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut report_timer = tokio::time::interval(Duration::from_secs(1));
+    report_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut frames = 0u64;
+    let mut window_frames = 0u64;
+    let mut window_started = Instant::now();
+    let mut rtt_ms = 0.0f32;
+    let mut last_ping_us = 0u64;
+    let mut width = 0u16;
+    let mut height = 0u16;
+
+    let outcome = 'session: loop {
+        tokio::select! {
+            incoming = rx.recv() => {
+                let Some(incoming) = incoming else {
+                    break 'session AttemptEnd::Dropped("connection closed by host".into());
+                };
+                let message = match incoming {
+                    Ok(message) => message,
+                    Err(e) => {
+                        break 'session AttemptEnd::Dropped(format!("connection ended: {e}"));
+                    }
+                };
+                match message {
+                    Message::VideoFrame(frame) => {
+                        frames += 1;
+                        window_frames += 1;
+                        width = frame.width;
+                        height = frame.height;
+                        *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(frame.jpeg);
+                        shared.seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Message::Ping(ping) => {
+                        if write_message(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
+                            .await
+                            .is_err()
+                        {
+                            break 'session AttemptEnd::Dropped("write failed".into());
+                        }
+                    }
+                    Message::Pong(_) => {
+                        rtt_ms = ssc_capture::now_us().saturating_sub(last_ping_us) as f32 / 1000.0;
+                    }
+                    Message::PerfAdjust(adjust) => {
+                        update(shared, |s| {
+                            s.quality = Some(adjust.jpeg_quality);
+                            s.target_fps = Some(adjust.target_fps);
+                        });
+                    }
+                    Message::Goodbye(goodbye) => {
+                        break 'session AttemptEnd::HostLeft(goodbye.reason);
+                    }
+                    Message::Error(err) => {
+                        break 'session AttemptEnd::Fatal(format!("host error: {}", err.message));
+                    }
+                    _ => {}
+                }
+            }
+            _ = ping_timer.tick() => {
+                last_ping_us = ssc_capture::now_us();
+                if write_message(&mut writer, &Message::Ping(Ping { ts_us: last_ping_us }))
+                    .await
+                    .is_err()
+                {
+                    break 'session AttemptEnd::Dropped("write failed".into());
+                }
+            }
+            _ = report_timer.tick() => {
+                let window = window_started.elapsed().as_secs_f64();
+                if window >= 0.9 {
+                    let render_fps = window_frames as f32 / window as f32;
+                    window_frames = 0;
+                    window_started = Instant::now();
+                    update(shared, |s| {
+                        s.frames = base_frames + frames;
+                        s.fps = f64::from(render_fps);
+                        s.rtt_ms = rtt_ms;
+                        s.width = width;
+                        s.height = height;
+                    });
+                    let report = PerfReport {
+                        rtt_ms,
+                        render_fps,
+                        dropped_frames: 0,
+                        audio_buf_ms: 0,
+                    };
+                    if write_message(&mut writer, &Message::PerfReport(report))
+                        .await
+                        .is_err()
+                    {
+                        break 'session AttemptEnd::Dropped("write failed".into());
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    break 'session AttemptEnd::Stop;
+                }
+            }
+        }
+    };
+
+    let goodbye = match &outcome {
+        AttemptEnd::Stop | AttemptEnd::HostLeft(_) => "viewer left",
+        _ => "viewer connection lost",
+    };
+    let _ = write_message(
+        &mut writer,
+        &Message::Goodbye(Goodbye {
+            reason: goodbye.into(),
+        }),
+    )
+    .await;
+    drop(rx);
+    reader_task.abort();
+    outcome
+}
+
+fn classify_handshake(e: SessionError) -> AttemptEnd {
+    match &e {
+        SessionError::AuthRejected {
+            attempts_left,
+            lockout_ms,
+        } => AttemptEnd::Fatal(if *lockout_ms > 0 {
+            format!(
+                "pairing code rejected; locked out for {} s after repeated failures",
+                lockout_ms.div_ceil(1000)
+            )
+        } else {
+            format!("pairing code rejected ({attempts_left} attempts left)")
+        }),
+        SessionError::LockedOut(ms) => AttemptEnd::Fatal(format!(
+            "temporarily locked out for {} s after repeated failures",
+            ms.div_ceil(1000)
+        )),
+        SessionError::FingerprintMismatch => AttemptEnd::Fatal(
+            "host identity changed since first use (fingerprint mismatch); refusing to connect"
+                .into(),
+        ),
+        SessionError::Version { peer, supported } => AttemptEnd::Fatal(format!(
+            "protocol version mismatch (host {peer}, supported {supported})"
+        )),
+        SessionError::Io(_) | SessionError::Closed => {
+            AttemptEnd::Dropped(format!("handshake: {e}"))
+        }
+        SessionError::Unexpected { .. } | SessionError::Protocol(_) | SessionError::Entropy(_) => {
+            AttemptEnd::Fatal(format!("handshake failed: {e}"))
+        }
+    }
+}

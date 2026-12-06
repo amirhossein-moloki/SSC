@@ -1,0 +1,561 @@
+//! In-app host session (M3-T10): TLS listener, pairing UI state, video stream.
+//!
+//! The session loop mirrors `ssc-cli serve` (same primitives from `ssc-net`) but
+//! publishes user-facing state: listening address, pairing code, fingerprint,
+//! peer, authentication notices and live stream stats.
+
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ssc_capture::{CaptureError, CaptureSource, Frame};
+use ssc_core::protocol::{Goodbye, Message, PerfAdjust, Ping, Pong, VideoFrame};
+use ssc_net::adapt::AdaptiveEncoder;
+use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
+use ssc_net::session::{
+    generate_pairing_code, host_handshake, read_message, write_message, HostInfo, Lockout, Session,
+    WatchdogAction,
+};
+use ssc_net::tls;
+use tokio::net::TcpListener;
+
+use crate::current_platform;
+
+const STREAM_FPS: u32 = 30;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct HostSnapshot {
+    pub running: bool,
+    pub state: String,
+    pub port: u16,
+    pub code: String,
+    pub fingerprint: String,
+    pub fingerprint_short: String,
+    pub local_ips: Vec<String>,
+    pub peer: Option<String>,
+    pub last_error: Option<String>,
+    pub notice: Option<String>,
+    pub frames: u64,
+    pub fps: f64,
+    pub quality: Option<u8>,
+    pub target_fps: Option<u16>,
+}
+
+pub struct HostShared {
+    pub stop: AtomicBool,
+    pub status: Mutex<HostSnapshot>,
+}
+
+impl HostShared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(HostSnapshot::default()),
+        })
+    }
+}
+
+fn update(shared: &HostShared, f: impl FnOnce(&mut HostSnapshot)) {
+    let mut status = shared.status.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut status);
+}
+
+/// Starts a host thread; returns the initial snapshot once listening begins.
+pub fn start(
+    data_dir: &Path,
+    port: u16,
+    code: Option<String>,
+    shared: Arc<HostShared>,
+) -> Result<HostSnapshot, String> {
+    if shared
+        .status
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .running
+    {
+        return Err("hosting is already running".into());
+    }
+    let identity = load_or_create(&ssc_net::cert::identity_dir(data_dir))
+        .map_err(|e| format!("host identity: {e}"))?;
+    let fingerprint =
+        cert_fingerprint_hex(&identity.cert_pem).map_err(|e| format!("host identity: {e}"))?;
+    let code = match code {
+        Some(code) if !code.is_empty() => code,
+        _ => generate_pairing_code().map_err(|e| format!("pairing code: {e}"))?,
+    };
+
+    let local_ips = local_ipv4s().iter().map(ToString::to_string).collect();
+    let initial = HostSnapshot {
+        running: true,
+        state: "starting".into(),
+        port,
+        code,
+        fingerprint_short: fingerprint.get(..8).unwrap_or(&fingerprint).to_owned(),
+        fingerprint,
+        local_ips,
+        ..Default::default()
+    };
+    let code = initial.code.clone();
+    *shared.status.lock().unwrap_or_else(PoisonError::into_inner) = initial.clone();
+    update(&shared, |s| s.port = port);
+
+    let worker = Arc::clone(&shared);
+    thread::Builder::new()
+        .name("ssc-host".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    update(&worker, |s| {
+                        s.running = false;
+                        s.state = "error".into();
+                        s.last_error = Some(format!("runtime: {e}"));
+                    });
+                    return;
+                }
+            };
+            runtime.block_on(run_host(worker, identity, code, port));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(initial)
+}
+
+/// Asking the OS to route to a link-local address yields the primary LAN IPv4
+/// without sending any packet (`connect` on UDP only selects a route).
+fn local_ipv4s() -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("255.255.255.255:9").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                if !addr.ip().is_unspecified() {
+                    out.push(addr.ip());
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn run_host(
+    shared: Arc<HostShared>,
+    identity: ssc_net::cert::HostIdentity,
+    code: String,
+    port: u16,
+) {
+    let tls_config = match tls::server_config(&identity) {
+        Ok(config) => config,
+        Err(e) => {
+            update(&shared, |s| {
+                s.running = false;
+                s.state = "error".into();
+                s.last_error = Some(format!("TLS config: {e}"));
+            });
+            return;
+        }
+    };
+    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            update(&shared, |s| {
+                s.running = false;
+                s.state = "error".into();
+                s.last_error = Some(format!("bind port {port}: {e}"));
+            });
+            return;
+        }
+    };
+    let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    update(&shared, |s| {
+        s.state = "listening".into();
+        s.port = bound_port;
+        s.last_error = None;
+    });
+
+    let mut lockout = Lockout::new();
+    while !shared.stop.load(Ordering::SeqCst) {
+        let accepted = tokio::select! {
+            accepted = tls::accept_with_peer(&listener, Arc::clone(&tls_config)) => accepted,
+            () = tokio::time::sleep(Duration::from_millis(200)) => continue,
+        };
+        let (stream, peer) = match accepted {
+            Ok(pair) => pair,
+            Err(e) => {
+                update(&shared, |s| {
+                    s.notice = Some(format!("incoming connection failed: {e}"))
+                });
+                continue;
+            }
+        };
+        update(&shared, |s| {
+            s.state = "authenticating".into();
+            s.peer = Some(peer.to_string());
+            s.notice = None;
+        });
+
+        let outcome = session(stream, peer, &code, &mut lockout, &shared).await;
+        let (notice, error) = match outcome {
+            Ok(summary) => (Some(summary), None),
+            Err(e) => (None, Some(e)),
+        };
+        update(&shared, |s| {
+            s.state = "listening".into();
+            s.peer = None;
+            s.notice = notice;
+            s.last_error = error;
+            s.frames = 0;
+            s.fps = 0.0;
+            s.quality = None;
+            s.target_fps = None;
+        });
+    }
+
+    update(&shared, |s| {
+        s.running = false;
+        s.state = "stopped".into();
+        s.peer = None;
+    });
+}
+
+async fn session(
+    stream: tls::HostStream,
+    peer: std::net::SocketAddr,
+    code: &str,
+    lockout: &mut Lockout,
+    shared: &Arc<HostShared>,
+) -> Result<String, String> {
+    let captured = tokio::task::spawn_blocking(
+        || -> Result<(Box<dyn CaptureSource>, Frame), CaptureError> {
+            let mut source = ssc_capture::primary(STREAM_FPS)?;
+            let first = source.next_frame()?;
+            Ok((source, first))
+        },
+    )
+    .await
+    .map_err(|e| format!("capture task: {e}"))?
+    .map_err(|e| format!("capture unavailable: {e}"))?;
+    let (source, first) = captured;
+
+    let info = HostInfo {
+        platform: current_platform(),
+        monitor_w: first.width,
+        monitor_h: first.height,
+        fingerprint: shared
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fingerprint
+            .clone(),
+    };
+    let mut stream = stream;
+    let viewer = match host_handshake(&mut stream, &info, code, lockout, peer.ip()).await {
+        Ok(viewer) => viewer,
+        Err(e) => {
+            let notice = match &e {
+                ssc_net::session::SessionError::AuthRejected {
+                    attempts_left,
+                    lockout_ms,
+                } => Some(format_auth_rejection(*attempts_left, *lockout_ms)),
+                ssc_net::session::SessionError::LockedOut(ms) => {
+                    Some(format!("source is locked out for {} s", ms / 1000))
+                }
+                _ => None,
+            };
+            if let Some(notice) = notice {
+                return Ok(notice);
+            }
+            return Err(format!("handshake failed: {e}"));
+        }
+    };
+    tracing::info!(
+        %peer,
+        monitor_w = first.width,
+        monitor_h = first.height,
+        wants_audio = viewer.wants_audio,
+        "viewer authenticated"
+    );
+    update(shared, |s| {
+        s.state = "streaming".into();
+        s.quality = None;
+        s.target_fps = None;
+    });
+
+    stream_video(stream, source, first, shared).await
+}
+
+fn format_auth_rejection(attempts_left: u8, lockout_ms: u64) -> String {
+    if lockout_ms > 0 {
+        format!(
+            "wrong pairing code — locked out for {} s",
+            lockout_ms.div_ceil(1000)
+        )
+    } else {
+        format!("wrong pairing code — {attempts_left} attempts left")
+    }
+}
+
+async fn stream_video(
+    stream: tls::HostStream,
+    source: Box<dyn CaptureSource>,
+    first: Frame,
+    shared: &Arc<HostShared>,
+) -> Result<String, String> {
+    let (latest, stop_capture, capture_thread) = spawn_capture(source, first);
+    let (reader, mut writer) = tokio::io::split(stream);
+    let mut session = Session::authenticated(Instant::now());
+    let mut adapt = AdaptiveEncoder::new(u16::try_from(STREAM_FPS).unwrap_or(30));
+    let mut last_fps = adapt.fps();
+    let mut video_timer =
+        tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(last_fps)));
+    video_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watchdog = tokio::time::interval(Duration::from_millis(250));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let reader_task = tokio::spawn(async move {
+        let mut reader = reader;
+        loop {
+            let message = read_message(&mut reader).await;
+            let failed = message.is_err();
+            if tx.send(message).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(Frame, u8)>(1);
+    let (encoded_tx, mut encoded_rx) = tokio::sync::mpsc::channel::<Result<Encoded, String>>(1);
+    let encoder_task = tokio::spawn(async move {
+        while let Some((frame, quality)) = frame_rx.recv().await {
+            let (width, height, ts_us) = (frame.width, frame.height, frame.captured_at_us);
+            let result = tokio::task::spawn_blocking(move || frame.encode_jpeg(quality))
+                .await
+                .map_err(|e| format!("encoder task failed: {e}"))
+                .and_then(|r| r.map_err(|e| format!("JPEG encode failed: {e}")));
+            let out = result.map(|jpeg| Encoded {
+                width,
+                height,
+                ts_us,
+                jpeg,
+            });
+            if encoded_tx.send(out).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let mut frames = 0u64;
+    let mut frame_id = 0u64;
+    let mut window_frames = 0u64;
+    let mut window_started = started;
+    let mut end_reason = String::from("host closed the session");
+
+    'session: loop {
+        tokio::select! {
+            incoming = rx.recv() => {
+                let Some(incoming) = incoming else {
+                    end_reason = String::from("reader stopped");
+                    break 'session;
+                };
+                let message = match incoming {
+                    Ok(message) => message,
+                    Err(e) => {
+                        end_reason = format!("read failed: {e}");
+                        break 'session;
+                    }
+                };
+                session.observe_inbound(Instant::now());
+                match message {
+                    Message::PerfReport(report) => {
+                        let adjust = adapt.on_report(report.rtt_ms, report.render_fps);
+                        if adjust.target_fps != last_fps {
+                            last_fps = adjust.target_fps;
+                            video_timer = tokio::time::interval(Duration::from_micros(
+                                1_000_000 / u64::from(last_fps),
+                            ));
+                            video_timer.set_missed_tick_behavior(
+                                tokio::time::MissedTickBehavior::Skip,
+                            );
+                        }
+                        publish_adjust(shared, &adjust);
+                        if write_message(&mut writer, &Message::PerfAdjust(adjust)).await.is_err() {
+                            end_reason = String::from("viewer went away while adjusting");
+                            break 'session;
+                        }
+                    }
+                    Message::Ping(ping) => {
+                        if write_message(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
+                            .await
+                            .is_err()
+                        {
+                            end_reason = String::from("viewer went away on ping");
+                            break 'session;
+                        }
+                    }
+                    Message::Goodbye(goodbye) => {
+                        end_reason = format!("viewer left: {}", goodbye.reason);
+                        break 'session;
+                    }
+                    Message::Error(err) => {
+                        end_reason = format!("viewer reported an error: {}", err.message);
+                        break 'session;
+                    }
+                    _ => {}
+                }
+            }
+            _ = video_timer.tick() => {
+                let maybe = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let Some(frame) = maybe else { continue; };
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _))) =
+                    frame_tx.try_send((frame, adapt.quality()))
+                {
+                    *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                }
+            }
+            encoded = encoded_rx.recv() => {
+                let encoded = match encoded {
+                    Some(Ok(encoded)) => encoded,
+                    Some(Err(e)) => {
+                        end_reason = e;
+                        break 'session;
+                    }
+                    None => {
+                        end_reason = String::from("encoder stopped");
+                        break 'session;
+                    }
+                };
+                frame_id += 1;
+                frames += 1;
+                window_frames += 1;
+                let message = Message::VideoFrame(VideoFrame {
+                    frame_id,
+                    capture_ts_us: encoded.ts_us,
+                    width: encoded.width as u16,
+                    height: encoded.height as u16,
+                    jpeg: encoded.jpeg,
+                });
+                if write_message(&mut writer, &message).await.is_err() {
+                    end_reason = String::from("write failed (viewer disconnected)");
+                    break 'session;
+                }
+            }
+            _ = watchdog.tick() => {
+                if shared.stop.load(Ordering::SeqCst) {
+                    end_reason = String::from("host stopped");
+                    break 'session;
+                }
+                let window = window_started.elapsed().as_secs_f64();
+                if window >= 1.0 {
+                    let fps = window_frames as f64 / window;
+                    window_frames = 0;
+                    window_started = Instant::now();
+                    update(shared, |s| {
+                        s.frames = frames;
+                        s.fps = fps;
+                    });
+                }
+                match session.tick(Instant::now()) {
+                    WatchdogAction::Dead => {
+                        end_reason = String::from("viewer timed out (no traffic for 10 s)");
+                        break 'session;
+                    }
+                    WatchdogAction::SendPing => {
+                        let ping = Message::Ping(Ping {
+                            ts_us: ssc_capture::now_us(),
+                        });
+                        if write_message(&mut writer, &ping).await.is_err() {
+                            break 'session;
+                        }
+                    }
+                    WatchdogAction::Idle => {}
+                }
+            }
+        }
+    }
+
+    let _ = write_message(
+        &mut writer,
+        &Message::Goodbye(Goodbye {
+            reason: end_reason.clone(),
+        }),
+    )
+    .await;
+    drop(writer);
+    drop(rx);
+    reader_task.abort();
+    drop(frame_tx);
+    drop(encoded_rx);
+    encoder_task.abort();
+    stop_capture.store(true, Ordering::Relaxed);
+    if capture_thread.join().is_err() {
+        tracing::warn!("capture thread panicked");
+    }
+    let secs = started.elapsed().as_secs_f64();
+    Ok(format!(
+        "{end_reason} — {secs:.1} s, {frames} frames ({:.1} fps)",
+        if secs > 0.0 {
+            frames as f64 / secs
+        } else {
+            0.0
+        }
+    ))
+}
+
+fn publish_adjust(shared: &HostShared, adjust: &PerfAdjust) {
+    update(shared, |s| {
+        s.quality = Some(adjust.jpeg_quality);
+        s.target_fps = Some(adjust.target_fps);
+    });
+    tracing::debug!(
+        quality = adjust.jpeg_quality,
+        fps = adjust.target_fps,
+        note = %adjust.note,
+        "perf adjust"
+    );
+}
+
+struct Encoded {
+    width: u32,
+    height: u32,
+    ts_us: u64,
+    jpeg: Vec<u8>,
+}
+
+fn spawn_capture(
+    source: Box<dyn CaptureSource>,
+    first: Frame,
+) -> (
+    Arc<Mutex<Option<Frame>>>,
+    Arc<AtomicBool>,
+    thread::JoinHandle<()>,
+) {
+    let latest = Arc::new(Mutex::new(Some(first)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let slot = Arc::clone(&latest);
+    let flag = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let mut source = source;
+        loop {
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
+            match source.next_frame() {
+                Ok(frame) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame),
+                Err(_) => break,
+            }
+        }
+        source.stop();
+    });
+    (latest, stop, handle)
+}
+
+/// Creates the shared host state container (one per app process).
+pub fn shared() -> Arc<HostShared> {
+    HostShared::new()
+}

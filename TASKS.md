@@ -99,9 +99,29 @@
   - In-process loopback over TLS with a temp identity and self-pinning; prints fps, Mbit/s,
     capture→receive p50/p95 and the final adjust. Measured: mock 1080p 29.5 fps / p95 67 ms;
     real capture 26.7 fps / p95 102 ms (AC ≥25 fps @1080p, p95 ≤150 ms).
-- [ ] M3-T10 Tauri Host screen (IP/code/fingerprint/status) + Viewer render screen
+- [x] M3-T10 Tauri Host screen (IP/code/fingerprint/status) + Viewer render screen
+  - Host panel: port input, Start/Stop, state pill (listening/authenticating/streaming), per-session
+    code shown big, LAN address(es), full+short fingerprint pin, frames/fps/quality/target fps.
+    Viewer panel: address/code/pin inputs, Connect/Disconnect, remote `<canvas>` fed from the
+    `ssc://remote` route (`X-Frame-Seq` dedupe), size/frames/fps/rtt/quality/target/reconnects.
+    Verified on release build: app host ↔ CLI viewer 29.1 fps, p50 32 ms / p95 71 ms, status
+    transitions idle→listening→authenticating→streaming; app viewer ↔ CLI mock host 26.8 fps @
+    1920×1080, host fingerprint recorded, rtt 0.3 ms; UI screenshot `out/app-m3-host.png`.
+    Wrong-code path shows "pairing code rejected (2 attempts left)" in the panel (status-file
+    check after the notice fix).
 - [ ] M3-T11 Two-machine LAN test ≥ 10 min; results in `PROGRESS.md`
-- [ ] M3-T12 Reconnect after 5 s drop within same session (backoff per FR-R1)
+  - Environment-blocked (single machine, no second LAN host); loopback substitutes recorded in
+    `PROGRESS.md`. Needs a real two-machine run before v1.0 sign-off.
+- [x] M3-T12 Reconnect after 5 s drop within same session (backoff per FR-R1)
+  - CLI `connect` and the app viewer share the same policy: on a transient drop retry the same
+    target with 0.5/1/2/5 s backoff for ≤60 s within the `--seconds` session; auth rejection,
+    lockout, fingerprint mismatch and version mismatch stay fatal with readable messages (FR-R2).
+    Verified live: killed `serve` mid-viewer → "reconnecting in 0.5 s" (forced close 10054), then
+    "reconnecting in 1.0 s" (refused 10061), then "reconnected to …" with the same fingerprint and
+    `1 reconnect(s)`, frames resumed (417 frames/20 s incl. the gap). App viewer: sampled status
+    file showed connected → reconnecting (0.5/1/2 s notices) → connected with `reconnects=1` and
+    cumulative frames; wrong code produced `state=error error=Some("pairing code rejected
+    (2 attempts left)")` and no retry loop.
 
 ## M4 — Input
 

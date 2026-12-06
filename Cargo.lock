@@ -3800,8 +3800,12 @@ dependencies = [
  "jpeg-encoder",
  "serde",
  "ssc-capture",
+ "ssc-core",
+ "ssc-net",
  "tauri",
  "tauri-build",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
