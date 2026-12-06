@@ -60,4 +60,4 @@ pub use capability::probe_h264_encoder;
 pub use capability::{probe_h264_decoder, DecodeCaps};
 
 #[cfg(windows)]
-pub use platform::NvencEncoder;
+pub use platform::{DesktopDuplicator, NvencEncoder, SurfaceFrame};

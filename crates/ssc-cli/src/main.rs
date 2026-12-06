@@ -145,6 +145,10 @@ enum Cmd {
         /// Write the Annex-B bitstream here (validate with an external decoder)
         #[arg(long)]
         dump: Option<PathBuf>,
+        /// Try DXGI Desktop Duplication + NVENC texture input (Tier T1) before
+        /// falling back to the WGC/CPU path
+        #[arg(long)]
+        surface: bool,
     },
 }
 
@@ -234,7 +238,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fps,
             kbps,
             dump,
-        } => media::capture_encode(seconds, fps, kbps, dump.as_deref()),
+            surface,
+        } => media::capture_encode(seconds, fps, kbps, dump.as_deref(), surface),
     }
 }
 

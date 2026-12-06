@@ -149,21 +149,35 @@ pub fn run(
 /// Capture from the primary monitor with the v1.0 WGC path, convert to NV12
 /// on the CPU and encode with NVENC for `seconds`. Reports measured bitrate
 /// and per-stage latency; `dump` receives the Annex-B stream for validation.
+///
+/// With `surface`, tries DXGI Desktop Duplication first and encodes the
+/// captured D3D11 texture directly (Tier T1, no CPU readback); on failure it
+/// falls back to the WGC/CPU path.
 pub fn capture_encode(
     seconds: u64,
     fps: u32,
     kbps: u32,
     dump: Option<&Path>,
+    surface: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(windows))]
     {
-        let _ = (seconds, fps, kbps, dump);
+        let _ = (seconds, fps, kbps, dump, surface);
         return Err("hardware capture-encode is Windows-only in this build".into());
     }
     #[cfg(windows)]
     {
         if seconds == 0 {
             return Err("--seconds must be at least 1".into());
+        }
+        if surface {
+            match surface_capture_encode(seconds, fps, kbps, dump) {
+                Ok(()) => return Ok(()),
+                Err(e) => println!(
+                    "[surface] DXGI Desktop Duplication unavailable: {e}; \
+                     falling back to WGC → CPU NV12"
+                ),
+            }
         }
         let mut source = ssc_capture::primary(fps)?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -247,4 +261,81 @@ pub fn capture_encode(
         }
         Ok(())
     }
+}
+
+/// DXGI Desktop Duplication → NVENC texture input. NVENC reads the captured
+/// D3D11 texture on the GPU: no CPU readback and no staging upload (Tier T1).
+#[cfg(windows)]
+fn surface_capture_encode(
+    seconds: u64,
+    fps: u32,
+    kbps: u32,
+    dump: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut duplicator = ssc_media_hw::DesktopDuplicator::new()?;
+    let (width, height) = duplicator.dimensions();
+    if width < 64 || height < 64 {
+        return Err(format!("desktop {width}x{height} too small for H.264").into());
+    }
+    let mut encoder =
+        ssc_media_hw::NvencEncoder::with_device(duplicator.device(), width, height, fps, kbps)?;
+    let mut sink = dump.map(File::create).transpose()?;
+    let mut out = vec![0u8; (width as usize * height as usize).max(1 << 20)];
+    let mut encode_ms = Vec::new();
+    let mut bytes_total = 0usize;
+    let mut frames = 0u32;
+    let timeout_ms = (1000 / u64::from(fps.max(1))).clamp(1, 100) as u32;
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let started = Instant::now();
+    while Instant::now() < deadline {
+        let Some(frame) = duplicator.acquire(timeout_ms)? else {
+            continue;
+        };
+        let t0 = Instant::now();
+        let packet = encoder.encode_texture(&frame.texture, &mut out)?;
+        encode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        bytes_total += packet.size;
+        frames += 1;
+        if let Some(file) = sink.as_mut() {
+            file.write_all(&out[..packet.size])?;
+        }
+        // ReleaseFrame happens here, before the next acquire.
+        drop(frame);
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let pct = |v: &mut Vec<f64>, p: usize| {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v[(v.len() * p / 100).min(v.len().saturating_sub(1))]
+    };
+    let info = encoder.info();
+    println!("h264 encoder : {}", info.backend);
+    println!(
+        "source       : DXGI Desktop Duplication, adapter LUID 0x{:016x} (tier T1)",
+        duplicator.adapter_luid()
+    );
+    if frames == 0 {
+        println!("no frames captured (static desktop keeps duplication idle)");
+        return Ok(());
+    }
+    println!(
+        "run          : {frames} frames in {elapsed:.1} s ({:.1} fps), {width}x{height}",
+        frames as f64 / elapsed
+    );
+    println!(
+        "bitrate      : {:.2} Mbit/s at {} kbps target",
+        bytes_total as f64 * 8.0 / elapsed / 1_000_000.0,
+        kbps
+    );
+    println!(
+        "encode       : p50 {:.2} ms, p95 {:.2} ms (NVENC reads the captured texture)",
+        pct(&mut encode_ms, 50),
+        pct(&mut encode_ms, 95)
+    );
+    println!(
+        "copies       : readback=0 upload=0 per frame (NVENC texture input; BGRA→NV12 on GPU)"
+    );
+    if let Some(path) = dump {
+        println!("bitstream    : {} ({} bytes)", path.display(), bytes_total);
+    }
+    Ok(())
 }

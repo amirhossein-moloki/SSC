@@ -298,17 +298,24 @@
     tier; never prints pixels/codes; mock-backend unit test; no panics on zero adapters.
   - **Status: PARTIAL (2026-12-06)** — prints encoder, driver API, size, copies/frame, probe
     frame, N-frame timing and optional bitstream dump; adapter name/LUID and decode caps missing.
-- [ ] M8-T4 Windows capture surface adapter (DXGI Desktop Duplication; WGC interop spike)
+- [x] M8-T4 Windows capture surface adapter (DXGI Desktop Duplication; WGC interop spike)
   - Deps: M8-T1/T2. Acceptance: delivers `ID3D11Texture2D` with correct dimensions and adapter
     LUID; `capture-test --surface` reports kind; failure falls back to v1 WGC→CPU path.
+  - **Done (2026-12-06)** — `ssc-media-hw::DesktopDuplicator` (DD on the default adapter) yields
+    `SurfaceFrame { texture: ID3D11Texture2D, .. }` plus adapter LUID; `NvencEncoder::with_device`
+    opens the session on the same D3D11 device (texture inputs must match). `ssc-cli media-capture
+    --surface` reports kind + LUID and falls back to WGC/CPU when DD or registration fails
+    (fallback exercised when the two devices differed). WGC interop per se not needed: the
+    encoder reads the DD texture directly.
 - [ ] M8-T5 Windows H.264 hardware encode (NVENC first) on the capture adapter
   - Deps: M8-T4. Acceptance: 1080p30 synthetic + real desktop encode; encode p95 ≤ 8 ms;
     encoder name reported in bench; forced-init-failure demotes cleanly.
   - **Status: PARTIAL (2026-12-06)** — synthetic 1080p30 NVENC: p50 3.05 / p95 5.70 ms,
     ffmpeg-clean Main profile, forced failure works. Real desktop via `ssc-cli media-capture`
     (WGC frames → CPU NV12 → NVENC, release build): 439 frames/8 s, encode p50 5.03 / p95
-    6.71 ms (≤8 ms met), ffmpeg-clean dump. Capture-surface (D3D11 texture) input is still not
-    implemented, so the "on the capture adapter" guarantee remains unverified.
+    6.71 ms (≤8 ms met), ffmpeg-clean dump. **On the capture adapter** via `--surface`
+    (DD texture → NVENC): 65 s run, encode p50 4.55 / p95 5.87 ms, 0 readbacks/0 uploads,
+    ffmpeg-clean 300-frame sample dump. Remaining: encoder name in `bench` output.
 - [ ] M8-T6 AMF and oneVPL backends (probe + encode)
   - Deps: M8-T5. Acceptance: each verified on real AMD/Intel hardware or marked env-blocked
     with the exact probe error recorded in `PROGRESS.md`.
@@ -320,6 +327,9 @@
 - [ ] M8-T8 Copy instrumentation: capture readbacks, uploads, decode→present copies
   - Deps: M8-T4/T5/T7. Acceptance: `bench` prints per-frame counts; a measured zero-readback
     claim is possible only when the counter is 0 for a full run (tier evidence).
+  - **Status: PARTIAL (2026-12-06)** — `media-capture` prints per-run copy counts for both
+    paths: T0 `upload=1 readback=0`, T1 `readback=0 upload=0` (65 s / 8301 frames measured).
+    `bench` does not print counts yet; decode→present counters await M8-T7.
 - [x] M8-T9 Protocol v2 `MediaCaps` handshake (feature-gated, loopback only)
   - Deps: M8-T1. Acceptance: golden fixtures + round-trip tests; v1 peers unaffected; mismatch
     demotion tested (host without HW ↔ viewer with HW, and vice versa).

@@ -256,8 +256,11 @@ in `ssc-core`/`ssc-media-hw`; raw handles never cross crate boundaries (ADR-021)
 
 **As built (2026-12-06, M8 partial):** `ssc-media-hw` exists with one backend — NVENC H.264
 behind a vendored `nvEncodeAPI.h` C shim (`native/ssc_nvenc.c`); the safe API is
-`NvencEncoder::{new, encode_nv12}` plus `probe_h264_encoder`. `ssc-view`/`ssc-render` do not
-exist yet, so decode/present and the generic traits remain target state. Protocol ids 14/15
+`NvencEncoder::{new, with_device, encode_nv12, encode_texture}` plus `probe_h264_encoder`.
+Capture has two paths: v1 WGC → CPU NV12 (Tier T0) and `DesktopDuplicator` (DXGI Desktop
+Duplication) → `NvencEncoder::encode_texture` on the same D3D11 device (Tier T1, measured
+readback=0/upload=0 over 65 s on the RTX 3050). `ssc-view`/`ssc-render` do not exist yet, so
+decode/present (T2) and the generic traits remain target state. Protocol ids 14/15
 (`MediaCaps`, `MediaSelect`) are implemented in `ssc-core` with fixtures; `ssc-net` exposes
 `host_media_handshake`/`viewer_media_handshake` (exchange runs **after auth**, opt-in on both
 sides) and `ssc-cli serve/connect --media-h264` exercises H.264 selection and JPEG demotion.

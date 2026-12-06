@@ -322,3 +322,84 @@ int32_t ssc_nvenc_encode(
 const char *ssc_nvenc_backend_name(void) {
     return "NVIDIA NVENC (H.264)";
 }
+
+/*
+ * Encode straight from a D3D11 BGRA texture (capture surface, Tier T1):
+ * NVENC reads the resource on the GPU, so there is no CPU readback and no
+ * staging upload. The texture is registered for the duration of one frame.
+ */
+int32_t ssc_nvenc_encode_texture(
+    SscNvencEncoder *e,
+    void *d3d11_texture,
+    uint8_t *out,
+    uint32_t out_cap,
+    uint32_t *out_len,
+    uint64_t *pts,
+    char *err,
+    uint32_t err_cap)
+{
+    if (out_len) *out_len = 0;
+    if (!e || !d3d11_texture || !out || !out_len) {
+        set_err(err, err_cap, "invalid argument", 0);
+        return -2;
+    }
+
+    NV_ENC_REGISTER_RESOURCE rr;
+    memset(&rr, 0, sizeof(rr));
+    rr.version = NV_ENC_REGISTER_RESOURCE_VER;
+    rr.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+    rr.width = e->width;
+    rr.height = e->height;
+    rr.pitch = 0;
+    rr.subResourceIndex = 0;
+    rr.resourceToRegister = d3d11_texture;
+    rr.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+    rr.bufferUsage = NV_ENC_INPUT_IMAGE;
+    NVENCSTATUS st = e->fn.nvEncRegisterResource(e->encoder, &rr);
+    if (st != NV_ENC_SUCCESS) { last_error(e, err, err_cap, "NvEncRegisterResource"); return -3; }
+
+    NV_ENC_PIC_PARAMS pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.version = NV_ENC_PIC_PARAMS_VER;
+    pp.inputWidth = e->width;
+    pp.inputHeight = e->height;
+    pp.inputPitch = 0;
+    pp.inputBuffer = rr.registeredResource;
+    pp.outputBitstream = e->bitstream;
+    pp.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
+    pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    pp.frameIdx = e->frame_idx;
+    pp.inputTimeStamp = e->frame_idx;
+    st = e->fn.nvEncEncodePicture(e->encoder, &pp);
+    if (st != NV_ENC_SUCCESS) {
+        last_error(e, err, err_cap, "NvEncEncodePicture(texture)");
+        e->fn.nvEncUnregisterResource(e->encoder, rr.registeredResource);
+        return -4;
+    }
+
+    NV_ENC_LOCK_BITSTREAM lb;
+    memset(&lb, 0, sizeof(lb));
+    lb.version = NV_ENC_LOCK_BITSTREAM_VER;
+    lb.outputBitstream = e->bitstream;
+    st = e->fn.nvEncLockBitstream(e->encoder, &lb);
+    if (st != NV_ENC_SUCCESS) {
+        last_error(e, err, err_cap, "NvEncLockBitstream");
+        e->fn.nvEncUnregisterResource(e->encoder, rr.registeredResource);
+        return -5;
+    }
+
+    uint32_t size = lb.bitstreamSizeInBytes;
+    int32_t rc = -6;
+    if (size <= out_cap) {
+        memcpy(out, lb.bitstreamBufferPtr, size);
+        *out_len = size;
+        if (pts) *pts = lb.outputTimeStamp;
+        rc = 0;
+    } else {
+        set_err(err, err_cap, "output buffer too small", (int32_t)size);
+    }
+    e->fn.nvEncUnlockBitstream(e->encoder, e->bitstream);
+    e->fn.nvEncUnregisterResource(e->encoder, rr.registeredResource);
+    e->frame_idx++;
+    return rc;
+}

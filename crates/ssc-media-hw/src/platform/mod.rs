@@ -2,4 +2,4 @@
 pub(crate) mod windows;
 
 #[cfg(windows)]
-pub use windows::NvencEncoder;
+pub use windows::{DesktopDuplicator, NvencEncoder, SurfaceFrame};
