@@ -8,6 +8,7 @@ use std::time::Instant;
 use ssc_capture::mock::MockCapture;
 use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{Goodbye, Message, Ping, Pong, VideoFrame};
+use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
 use ssc_net::session::{
@@ -26,6 +27,8 @@ pub struct ServeConfig {
     pub code: Option<String>,
     pub fps: u32,
     pub mock: bool,
+    /// Simulate input injection (log only; never moves the real cursor)
+    pub mock_input: bool,
     pub data_dir: std::path::PathBuf,
     pub once: bool,
 }
@@ -34,6 +37,7 @@ pub struct ServeConfig {
 pub(crate) struct StreamSettings {
     pub fps: u32,
     pub mock: bool,
+    pub mock_input: bool,
 }
 
 pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +64,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
             StreamSettings {
                 fps: cfg.fps,
                 mock: cfg.mock,
+                mock_input: cfg.mock_input,
             },
             &mut lockout,
         )
@@ -115,7 +120,7 @@ pub(crate) async fn accept_one_session(
         "viewer authenticated"
     );
 
-    stream_video(stream, source, first, settings.fps).await
+    stream_video(stream, source, first, settings.fps, settings.mock_input).await
 }
 
 /// Blocks on the capture thread until the session ends.
@@ -161,8 +166,11 @@ async fn stream_video(
     source: Box<dyn CaptureSource>,
     first: Frame,
     target_fps: u32,
+    mock_input: bool,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let fps = u16::try_from(target_fps).unwrap_or(30).clamp(1, 240);
+    let (monitor_w, monitor_h) = (first.width, first.height);
+    let mut input = build_injector(mock_input, monitor_w, monitor_h);
     let (latest, stop, capture_thread) = spawn_capture(source, first);
     let (reader, mut writer) = tokio::io::split(stream);
     let mut session = Session::authenticated(Instant::now());
@@ -223,6 +231,8 @@ async fn stream_video(
     let mut frames = 0u64;
     let mut bytes = 0u64;
     let mut frame_id = 0u64;
+    let mut input_batches = 0u64;
+    let mut input_events = 0u64;
     let mut end_reason = String::from("host closed the session");
 
     'session: loop {
@@ -270,6 +280,16 @@ async fn stream_video(
                         {
                             end_reason = String::from("client went away on ping");
                             break 'session;
+                        }
+                    }
+                    Message::InputBatch(batch) => {
+                        if let Some(input) = &input {
+                            let accepted = input.submit(&batch);
+                            input_batches += 1;
+                            input_events += accepted as u64;
+                            if mock_input {
+                                println!("[host] input batch: {accepted} event(s) accepted");
+                            }
                         }
                     }
                     Message::Goodbye(goodbye) => {
@@ -358,15 +378,42 @@ async fn stream_video(
     if capture_thread.join().is_err() {
         tracing::warn!("capture thread panicked");
     }
+    if let Some(mut input) = input.take() {
+        // Teardown always releases every held key/button (ADR-008).
+        input.close();
+        if mock_input {
+            println!("[host] input released (ReleaseAll on teardown)");
+        }
+    }
 
     let secs = started.elapsed().as_secs_f64();
     Ok(Summary {
         secs,
         frames,
         bytes,
+        input_batches,
+        input_events,
         reason: end_reason,
     }
     .to_string())
+}
+
+fn build_injector(mock: bool, monitor_w: u32, monitor_h: u32) -> Option<InjectorHandle> {
+    let backend: Box<dyn Injector> = if mock {
+        Box::new(MockInjector::new().0)
+    } else {
+        match EnigoInjector::new() {
+            Ok(injector) => Box::new(injector),
+            Err(e) => {
+                println!("[host] remote control unavailable: {e}");
+                return None;
+            }
+        }
+    };
+    let handle = spawn_injector(backend, monitor_w, monitor_h);
+    // The session is authenticated before the stream starts (ADR-008 gate).
+    handle.set_gate(true);
+    Some(handle)
 }
 
 struct Encoded {
@@ -380,6 +427,8 @@ struct Summary {
     secs: f64,
     frames: u64,
     bytes: u64,
+    input_batches: u64,
+    input_events: u64,
     reason: String,
 }
 
@@ -397,8 +446,8 @@ impl std::fmt::Display for Summary {
         };
         write!(
             f,
-            "{} — {:.1} s, {} frames ({fps:.1} fps), {mbit:.1} Mbit/s",
-            self.reason, self.secs, self.frames
+            "{} — {:.1} s, {} frames ({fps:.1} fps), {mbit:.1} Mbit/s, {} input batch(es) / {} event(s)",
+            self.reason, self.secs, self.frames, self.input_batches, self.input_events
         )
     }
 }

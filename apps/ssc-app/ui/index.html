@@ -111,6 +111,7 @@
           <span>fps: <b id="host-fps">–</b></span>
           <span>quality: <b id="host-quality">–</b></span>
           <span>target fps: <b id="host-target">–</b></span>
+          <span>control: <b id="host-control">–</b></span>
         </div>
         <div id="host-notice" class="notice"></div>
         <div id="host-error" class="notice" style="color: var(--danger)"></div>
@@ -141,7 +142,7 @@
         </div>
         <div class="preview-frame">
           <span id="remote-placeholder">Not connected</span>
-          <canvas id="remote" aria-label="Remote screen"></canvas>
+          <canvas id="remote" tabindex="0" aria-label="Remote screen — click to control"></canvas>
         </div>
         <div class="stats">
           <span>size: <b id="viewer-size">–</b></span>

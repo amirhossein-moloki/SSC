@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ssc_core::protocol::{Goodbye, Message, PerfReport, Ping, Pong};
+use ssc_core::protocol::{
+    Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport, Ping, Pong,
+};
 use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
 use ssc_net::tls::{self, PinPolicy};
 use tokio::io::{ReadHalf, WriteHalf};
@@ -20,12 +22,22 @@ use crate::current_platform;
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
 const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 
+/// What `connect --send-input` sends after authentication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SendInput {
+    /// Move the pointer to the monitor center, then ReleaseAll (safe smoke test)
+    Move,
+    /// Move, click, key, text and ReleaseAll (use against `serve --mock-input`)
+    Full,
+}
+
 pub struct ConnectConfig {
     pub addr: String,
     pub code: String,
     pub seconds: u64,
     pub save_frames: Option<PathBuf>,
     pub fingerprint: Option<String>,
+    pub send_input: Option<SendInput>,
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +93,7 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
         cfg.seconds,
         cfg.save_frames.as_deref(),
         cfg.fingerprint.as_deref(),
+        cfg.send_input,
     )
     .await?;
     let (p50, p95) = stats.percentiles();
@@ -105,6 +118,7 @@ pub async fn run(
     seconds: u64,
     save_frames: Option<&Path>,
     fingerprint: Option<&str>,
+    send_input: Option<SendInput>,
 ) -> Result<ViewerStats, Box<dyn std::error::Error>> {
     if seconds == 0 {
         return Err(io::Error::other("--seconds must be at least 1").into());
@@ -141,6 +155,7 @@ pub async fn run(
             fingerprint,
             deadline,
             save_frames,
+            send_input,
             &mut stats,
             reconnected,
             &mut backoff,
@@ -216,6 +231,7 @@ async fn session_attempt(
     fingerprint: Option<&str>,
     deadline: Instant,
     save_frames: Option<&Path>,
+    send_input: Option<SendInput>,
     stats: &mut ViewerStats,
     reconnected: bool,
     backoff: &mut Backoff,
@@ -249,8 +265,51 @@ async fn session_attempt(
         stats.reconnects += 1;
     }
 
+    if let Some(mode) = send_input {
+        let batch = synthetic_input_batch(mode);
+        let events = batch.events.len();
+        match write_message(&mut stream, &Message::InputBatch(batch)).await {
+            Ok(()) => println!("sent synthetic input batch ({mode:?}, {events} events)"),
+            Err(e) => return AttemptEnd::Dropped(format!("write failed: {e}")),
+        }
+    }
+
     let (reader, mut writer) = tokio::io::split(stream);
     receive_loop(reader, &mut writer, deadline, save_frames, stats).await
+}
+
+/// Exercises the input path end-to-end: `Move` only moves the pointer (safe
+/// against a real host); `Full` also clicks, presses a key and types, so it is
+/// meant for `serve --mock-input`.
+fn synthetic_input_batch(mode: SendInput) -> InputBatch {
+    let mut events = Vec::new();
+    if let Some(pos) = NormalizedPos::new(0.5, 0.5) {
+        events.push(InputEvent::MouseMove { pos });
+    }
+    if mode == SendInput::Full {
+        events.push(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+        });
+        events.push(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: false,
+        });
+        events.push(InputEvent::Key {
+            code: 65,
+            down: true,
+        });
+        events.push(InputEvent::Key {
+            code: 65,
+            down: false,
+        });
+        events.push(InputEvent::Text { text: "ssc".into() });
+    }
+    events.push(InputEvent::ReleaseAll);
+    InputBatch {
+        first_ts_us: ssc_capture::now_us(),
+        events,
+    }
 }
 
 fn classify_handshake(e: SessionError) -> AttemptEnd {

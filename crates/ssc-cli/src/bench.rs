@@ -36,7 +36,12 @@ pub async fn bench(seconds: u64, fps: u32, mock: bool) -> Result<(), Box<dyn std
             tls_config,
             &pin,
             &code_for_host,
-            StreamSettings { fps, mock },
+            StreamSettings {
+                fps,
+                mock,
+                // Bench never injects into the real OS.
+                mock_input: true,
+            },
             &mut lockout,
         )
         .await
@@ -44,7 +49,15 @@ pub async fn bench(seconds: u64, fps: u32, mock: bool) -> Result<(), Box<dyn std
 
     // Give the listener a moment to be ready is unnecessary: it is bound and the
     // host task only waits for accept.
-    let stats = viewer::run(&addr.to_string(), &code, seconds, None, Some(&fingerprint)).await?;
+    let stats = viewer::run(
+        &addr.to_string(),
+        &code,
+        seconds,
+        None,
+        Some(&fingerprint),
+        None,
+    )
+    .await?;
     let host_result = host.await?;
     if let Err(e) = host_result {
         return Err(format!("host side failed: {e}").into());

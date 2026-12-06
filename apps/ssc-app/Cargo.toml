@@ -12,6 +12,7 @@ tauri-build = { version = "2", features = [] }
 ssc-capture = { path = "../../crates/ssc-capture" }
 ssc-core = { path = "../../crates/ssc-core" }
 ssc-net = { path = "../../crates/ssc-net" }
+ssc-input = { path = "../../crates/ssc-input" }
 tauri = { version = "2", features = [] }
 serde = { workspace = true }
 jpeg-encoder = "0.6"

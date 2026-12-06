@@ -189,6 +189,7 @@ const hostFramesEl = document.querySelector("#host-frames");
 const hostFpsEl = document.querySelector("#host-fps");
 const hostQualityEl = document.querySelector("#host-quality");
 const hostTargetEl = document.querySelector("#host-target");
+const hostControlEl = document.querySelector("#host-control");
 const hostNoticeEl = document.querySelector("#host-notice");
 const hostErrorEl = document.querySelector("#host-error");
 let hostTimer;
@@ -207,6 +208,7 @@ function renderHost(snapshot) {
     setText(hostFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
     setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
     setText(hostTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setText(hostControlEl, snapshot.running ? (snapshot.control_active ? "REMOTE CONTROL ACTIVE" : "idle") : "–");
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
     hostStartBtn.disabled = snapshot.running;
@@ -273,6 +275,84 @@ let viewerTimer;
 let remoteRunning = false;
 let remoteGeneration = 0;
 let remoteLastSeq = 0;
+let pendingMove = null;
+let pendingInput = [];
+function normalizedPoint(event) {
+    const rect = remoteCanvas.getBoundingClientRect();
+    const width = Math.max(1, rect.width);
+    const height = Math.max(1, rect.height);
+    return {
+        x: Math.min(1, Math.max(0, (event.clientX - rect.left) / width)),
+        y: Math.min(1, Math.max(0, (event.clientY - rect.top) / height)),
+    };
+}
+function flushInput() {
+    if (!remoteRunning) {
+        pendingInput = [];
+        pendingMove = null;
+        return;
+    }
+    const events = pendingInput;
+    pendingInput = [];
+    if (pendingMove) {
+        events.push({ kind: "move", ...pendingMove });
+        pendingMove = null;
+    }
+    if (events.length === 0) {
+        return;
+    }
+    void invoke("viewer_input", { events }).catch(() => {
+        // Session may have ended between the event and the flush.
+    });
+}
+function releaseInput() {
+    if (!remoteRunning) {
+        return;
+    }
+    pendingInput.push({ kind: "release_all" });
+    flushInput();
+}
+remoteCanvas.addEventListener("mousemove", (event) => {
+    if (remoteRunning) {
+        pendingMove = normalizedPoint(event);
+    }
+});
+remoteCanvas.addEventListener("mousedown", (event) => {
+    if (!remoteRunning) {
+        return;
+    }
+    remoteCanvas.focus();
+    pendingInput.push({ kind: "button", button: event.button, down: true });
+});
+window.addEventListener("mouseup", (event) => {
+    if (remoteRunning) {
+        pendingInput.push({ kind: "button", button: event.button, down: false });
+    }
+});
+remoteCanvas.addEventListener("wheel", (event) => {
+    if (!remoteRunning) {
+        return;
+    }
+    event.preventDefault();
+    pendingInput.push({ kind: "wheel", dx: event.deltaX, dy: event.deltaY });
+}, { passive: false });
+remoteCanvas.addEventListener("keydown", (event) => {
+    if (!remoteRunning) {
+        return;
+    }
+    event.preventDefault();
+    pendingInput.push({ kind: "key", code: event.keyCode, down: true });
+});
+remoteCanvas.addEventListener("keyup", (event) => {
+    if (!remoteRunning) {
+        return;
+    }
+    event.preventDefault();
+    pendingInput.push({ kind: "key", code: event.keyCode, down: false });
+});
+remoteCanvas.addEventListener("blur", releaseInput);
+window.addEventListener("blur", releaseInput);
+window.setInterval(flushInput, 8);
 function stopRemotePump() {
     remoteRunning = false;
     remoteGeneration += 1;
@@ -375,6 +455,7 @@ viewerConnectBtn.addEventListener("click", async () => {
 });
 viewerDisconnectBtn.addEventListener("click", async () => {
     viewerDisconnectBtn.disabled = true;
+    releaseInput();
     try {
         await invoke("viewer_disconnect");
     }

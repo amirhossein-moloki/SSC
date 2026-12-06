@@ -62,6 +62,9 @@ enum Cmd {
         /// Use the synthetic capture backend
         #[arg(long)]
         mock: bool,
+        /// Simulate input injection (log only; never moves the real cursor)
+        #[arg(long)]
+        mock_input: bool,
         /// Directory for the self-signed identity (cert.pem/key.pem)
         #[arg(long, default_value = "./out/ssc-host")]
         data_dir: PathBuf,
@@ -83,6 +86,10 @@ enum Cmd {
         /// Pinned SHA-256 fingerprint (64 hex); omit for trust on first use
         #[arg(long)]
         fingerprint: Option<String>,
+        /// Send a synthetic input batch after authenticating (`move` = pointer
+        /// only, safe on a real host; `full` = click/key/text, mock hosts only)
+        #[arg(long, value_enum)]
+        send_input: Option<viewer::SendInput>,
     },
     /// Loopback host+viewer benchmark over TLS (p50/p95 latency, fps, bitrate)
     Bench {
@@ -123,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             code,
             fps,
             mock,
+            mock_input,
             data_dir,
             once,
         } => {
@@ -132,6 +140,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 code,
                 fps,
                 mock,
+                mock_input,
                 data_dir,
                 once,
             })
@@ -143,6 +152,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             seconds,
             save_frames,
             fingerprint,
+            send_input,
         } => {
             viewer::connect(viewer::ConnectConfig {
                 addr,
@@ -150,6 +160,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seconds,
                 save_frames,
                 fingerprint,
+                send_input,
             })
             .await
         }

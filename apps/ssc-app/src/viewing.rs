@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ssc_core::protocol::{Goodbye, Message, PerfReport, Ping, Pong};
+use ssc_core::protocol::{
+    Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport, Ping, Pong,
+};
+use ssc_input::Coalescer;
 use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
 use ssc_net::tls::{self, PinPolicy};
 
@@ -42,6 +45,8 @@ pub struct ViewerShared {
     pub seq: AtomicU64,
     pub frame: Mutex<Option<Vec<u8>>>,
     pub status: Mutex<ViewerSnapshot>,
+    input: Mutex<Option<tokio::sync::mpsc::UnboundedSender<InputBatch>>>,
+    coalescer: Mutex<Coalescer>,
 }
 
 impl ViewerShared {
@@ -51,7 +56,89 @@ impl ViewerShared {
             seq: AtomicU64::new(0),
             frame: Mutex::new(None),
             status: Mutex::new(ViewerSnapshot::default()),
+            input: Mutex::new(None),
+            coalescer: Mutex::new(Coalescer::default()),
         })
+    }
+}
+
+/// One raw input event from the viewer UI (DOM-level, untrusted).
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RawInput {
+    Move { x: f32, y: f32 },
+    Button { button: u8, down: bool },
+    Wheel { dx: f32, dy: f32 },
+    Key { code: u16, down: bool },
+    ReleaseAll,
+}
+
+/// Coalesces UI events (≤120 Hz) and enqueues them for the session writer.
+/// Returns how many events were accepted; 0 when no session is connected.
+pub fn submit_input(shared: &ViewerShared, raws: Vec<RawInput>) -> usize {
+    let Some(tx) = shared
+        .input
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return 0;
+    };
+    let now = ssc_capture::now_us();
+    let mut coalescer = shared
+        .coalescer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut batches = Vec::new();
+    for raw in raws {
+        if let Some(event) = raw.into_event() {
+            if let Some(batch) = coalescer.push(event, now) {
+                batches.push(batch);
+            }
+        }
+    }
+    // The UI already throttles; one forced flush per call keeps latency low.
+    if let Some(batch) = coalescer.flush(now, true) {
+        batches.push(batch);
+    }
+    drop(coalescer);
+    let mut accepted = 0;
+    for batch in batches {
+        accepted += batch.events.len();
+        if tx.send(batch).is_err() {
+            break;
+        }
+    }
+    accepted
+}
+
+impl RawInput {
+    fn into_event(self) -> Option<InputEvent> {
+        match self {
+            RawInput::Move { x, y } => {
+                NormalizedPos::new(x, y).map(|pos| InputEvent::MouseMove { pos })
+            }
+            RawInput::Button { button, down } => {
+                let button = match button {
+                    0 => MouseButton::Left,
+                    1 => MouseButton::Middle,
+                    2 => MouseButton::Right,
+                    _ => return None,
+                };
+                Some(InputEvent::MouseButton { button, down })
+            }
+            RawInput::Wheel { dx, dy } => {
+                let to_lines = |delta: f32| (delta / 40.0).round().clamp(-100.0, 100.0) as i16;
+                let (dx, dy) = (to_lines(dx), to_lines(dy));
+                if dx == 0 && dy == 0 {
+                    None
+                } else {
+                    Some(InputEvent::Wheel { dx, dy })
+                }
+            }
+            RawInput::Key { code, down } => Some(InputEvent::Key { code, down }),
+            RawInput::ReleaseAll => Some(InputEvent::ReleaseAll),
+        }
     }
 }
 
@@ -83,6 +170,10 @@ pub fn start(
     shared.stop.store(false, Ordering::SeqCst);
     shared.seq.store(0, Ordering::SeqCst);
     *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *shared
+        .coalescer
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Coalescer::default();
     let initial = ViewerSnapshot {
         running: true,
         state: "connecting".into(),
@@ -281,6 +372,8 @@ async fn attempt(
         .frames;
 
     let (reader, mut writer) = tokio::io::split(stream);
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputBatch>();
+    *shared.input.lock().unwrap_or_else(PoisonError::into_inner) = Some(input_tx);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let reader_task = tokio::spawn(async move {
         let mut reader = reader;
@@ -397,8 +490,27 @@ async fn attempt(
                     break 'session AttemptEnd::Stop;
                 }
             }
+            Some(batch) = input_rx.recv() => {
+                if write_message(&mut writer, &Message::InputBatch(batch))
+                    .await
+                    .is_err()
+                {
+                    break 'session AttemptEnd::Dropped("write failed".into());
+                }
+            }
         }
     };
+
+    *shared.input.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    // Teardown always tells the host to release held input (ADR-008).
+    let _ = write_message(
+        &mut writer,
+        &Message::InputBatch(InputBatch {
+            first_ts_us: ssc_capture::now_us(),
+            events: vec![InputEvent::ReleaseAll],
+        }),
+    )
+    .await;
 
     let goodbye = match &outcome {
         AttemptEnd::Stop | AttemptEnd::HostLeft(_) => "viewer left",
@@ -446,5 +558,46 @@ fn classify_handshake(e: SessionError) -> AttemptEnd {
         SessionError::Unexpected { .. } | SessionError::Protocol(_) | SessionError::Entropy(_) => {
             AttemptEnd::Fatal(format!("handshake failed: {e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RawInput;
+    use ssc_core::protocol::{InputEvent, MouseButton};
+
+    #[test]
+    fn raw_events_map_to_protocol_events() {
+        assert!(matches!(
+            RawInput::Move { x: 0.25, y: 0.75 }.into_event(),
+            Some(InputEvent::MouseMove { .. })
+        ));
+        assert!(RawInput::Move { x: 2.0, y: 0.5 }.into_event().is_none());
+        assert!(RawInput::Button {
+            button: 9,
+            down: true
+        }
+        .into_event()
+        .is_none());
+        assert!(matches!(
+            RawInput::Button {
+                button: 0,
+                down: true
+            }
+            .into_event(),
+            Some(InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: true
+            })
+        ));
+        assert!(RawInput::Wheel { dx: 0.0, dy: 0.0 }.into_event().is_none());
+        assert!(matches!(
+            RawInput::Wheel { dx: 0.0, dy: 120.0 }.into_event(),
+            Some(InputEvent::Wheel { dx: 0, dy: 3 })
+        ));
+        assert!(matches!(
+            RawInput::ReleaseAll.into_event(),
+            Some(InputEvent::ReleaseAll)
+        ));
     }
 }

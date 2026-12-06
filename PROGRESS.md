@@ -10,8 +10,8 @@
 
 | Item | State |
 |---|---|
-| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked) |
-| Current milestone | M3 (LAN session + video) — closing out; M4 next |
+| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked); M4 remote input verified on Windows (T1–T6; T7/T8 env-blocked) |
+| Current milestone | M4 (remote input) — closing out; M5 (audio) next |
 | Code in repo | Workspace, 7 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri Host/Viewer app (screens + `ssc://remote` frame route), TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust, FR-R1 reconnect (CLI + app) |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` |
@@ -25,7 +25,7 @@
 | M1 | Core protocol | ✅ | 13 unit tests + 14 committed golden fixtures; fuzz loop 12k cases |
 | M2 | Capture + preview | 🟨 In progress (Windows) | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview T3 verified (26.4 fps live canvas); T4 macOS permission, T5 Wayland, T6 3-OS manual pending (env) |
 | M3 | LAN session + video | 🟨 T1–T10, T12 ✅; T11 env-blocked | T1 cert + T2 TLS 1.3 TOFU/pin; T3–T5 handshake, lockout, watchdog; T6–T9 JPEG stream, adaptive loop, serve/connect/bench (26.7 fps real / p95 102 ms); T10 in-app Host (29.1 fps to CLI viewer) + Viewer (26.8 fps from mock host) with UI; T12 FR-R1 reconnect live-verified in CLI and app; 36 workspace tests green |
-| M4 | Remote input | ⬜ Not started | — |
+| M4 | Remote input | 🟨 T1–T6 ✅ (Windows); T7/T8 env-blocked | `ssc-input` crate (coalescer, enigo injector, key map, pixel map) + viewer batching (CLI flag + app UI events) + host `control_active`; real cursor move verified; 22 input tests; 59 workspace tests green |
 | M5 | Audio loopback | ⬜ Not started | — |
 | M6 | Product UI | ⬜ Not started | — |
 | M7 | Packaging | ⬜ Not started | — |
@@ -40,7 +40,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | SPEC.md | ✅ v1.0 | MVP = video + control + audio; LAN only |
 | ARCHITECTURE.md | ✅ v1.0 | Protocol, pipelines, failure matrix |
 | ROADMAP.md | ✅ v1.0 | M0–M7 MVP, M8 backlog |
-| TASKS.md | ✅ living | M0–M3 (T11 env-blocked) ticked; M4 queue next |
+| TASKS.md | ✅ living | M0–M4 ticked (T7/T8/T11 and M2 env rows blocked); M5 queue next |
 | DECISIONS.md | ✅ living | ADR-001…ADR-012 Accepted; version pins recorded |
 | TESTING.md | ✅ v1.0 | Layers L1–L6, manual matrix |
 | PROGRESS.md | ✅ | This file |
@@ -76,6 +76,13 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M3-T12 | CLI reconnect (FR-R1): killed `serve` mid-session → "reconnecting in 0.5 s" (WSAECONNRESET 10054), refused attempt → "reconnecting in 1.0 s" (10061), restarted host with same `--data-dir`/code → "reconnected to …" same fingerprint; 1 reconnect, frames resumed (417 frames/20 s incl. 10 s gap) | two-process run logs (`out/reconnect/*.log` pattern; earlier `/tmp/ssc-reconnect`) | ✅ |
 | 2026-12-06 | M3-T12 | App viewer reconnect live: status-file sampling (0.5 s) showed `connected → reconnecting` with 0.5/1/2 s notices → `connected`, `reconnects=1`, cumulative frames continued (573 total); successful-reconnect counter only increments after handshake succeeds | `out/reconnect/status.log` (SSC_AUTOCONNECT + SSC_STATUS_FILE) | ✅ |
 | 2026-12-06 | M3 gate | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green after reconnect work (36 tests: 4+13+19, 1 ignored) | commands above | ✅ |
+| 2026-12-06 | M4-T1..T5 | `ssc-input` crate: coalescer (120 Hz between flushes, first flush immediate, 256-event cap), pixel map with clamping, DOM key whitelist, gated injector thread with `ReleaseAll` on close; 22 unit tests | `cargo test -p ssc-input` | ✅ |
+| 2026-12-06 | M4-T1,T5 | CLI end-to-end against `serve --mock-input`: `connect --send-input full` sent 7 events; host logged "input batch: 7 event(s) accepted" and "input released (ReleaseAll on teardown)" | two-process run, `SSC_LOG` off | ✅ |
+| 2026-12-06 | M4-T2 | Real injection smoke (Windows): normalized (0.5, 0.5) moved cursor 1264,725 → 960,540 via enigo SendInput; cursor restored after; no clicks/keys sent to the real desktop | release `ssc-cli connect --send-input move` + PowerShell cursor read | ✅ (Windows) |
+| 2026-12-06 | M4-T6 | App host (release, `SSC_MOCK_INPUT=1`) ↔ CLI viewer `--send-input full`: status file showed `control_active=true` during streaming, `false` after teardown | `SSC_AUTOSTART_HOST=1` + status file | ✅ |
+| 2026-12-06 | M4-T1,T5 | App viewer (release, `SSC_AUTOCONTROL=1` sends Move 1 Hz) ↔ `ssc-cli serve --mock-input`: mock host recorded 6 input batches accepted and a release on teardown (routed through `viewer_input` → coalescer → session writer) | two-process run + status file | ✅ |
+| 2026-12-06 | M4 gate | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green (59 tests: app 1, capture 4, core 13+1 ignored, input 22, net 19) | commands above | ✅ |
+| 2026-12-06 | Perf note | Bench fps is build-profile dependent: debug build encodes ~270–355 ms/frame (mock bench ≈3 fps) while the release build does 29.9 fps / p50 21 ms / p95 25 ms / 56 Mbit/s on the same machine | `bench --seconds 5 --mock` (debug vs release) | ℹ️ |
 
 ## Environment notes (for future sessions)
 
@@ -93,11 +100,13 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 ## In-flight
 
-M3 is closing: T1–T10 and T12 are verified; T11 (two-machine LAN ≥10 min) stays
-environment-blocked — only one Windows machine here; loopback evidence is recorded above. M4
-(remote input) is next. M2-T4/T5 code paths are cfg-gated but cannot be executed on this Windows
-machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists (see
-§Blockers). Add the T11 two-machine run before v1.0 sign-off.
+M4 (remote input) is verified on Windows: T1–T6 done, T7 (macOS Accessibility flow) and T8
+(cross-OS matrix) stay environment-blocked like M2-T4/T5 and M3-T11. Next: M5 (audio loopback)
+per `TASKS.md`. Before v1.0 sign-off, run the T11 two-machine LAN test and the cross-OS rows.
+
+Note for bench numbers: `bench` fps depends heavily on the build profile — the debug JPEG
+encoder costs ~270–355 ms/frame (≈3 fps mock bench), while the release build reaches ~30 fps at
+1080p. Record bench evidence from release builds, or at least label the profile.
 
 Note for media work: Windows Graphics Capture only delivers frames when screen content changes
 (static desktop ≈ 4.5 fps of *arrivals*). Capture pacing is therefore measured with screen

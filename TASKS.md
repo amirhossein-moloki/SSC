@@ -125,14 +125,39 @@
 
 ## M4 — Input
 
-- [ ] M4-T1 Viewer input capture + coalescing (≤120 Hz) + batching
-- [ ] M4-T2 `ssc-input`: injection thread over `enigo`; SendInput/CGEvent/XTest paths
-- [ ] M4-T3 Normalized→pixel mapping with monitor geometry from `HelloAck`
-- [ ] M4-T4 Key code mapping incl. modifiers + F1–F12/Enter/Tab/Esc/arrows
-- [ ] M4-T5 `ReleaseAll` on disconnect + Viewer focus loss; automated test
-- [ ] M4-T6 Host "remote control active" indicator
+- [x] M4-T1 Viewer input capture + coalescing (≤120 Hz) + batching
+  - App viewer: mouse move/button, wheel, key events buffered in `main.ts`, moves coalesced to the
+    latest point, flushed every 8 ms via the `viewer_input` Tauri command; Rust side validates and
+    pushes through `Coalescer` (120 Hz between flushes, first flush immediate) into `InputBatch`
+    messages on the session writer. CLI equivalent: `connect --send-input move|full`. Verified:
+    CLI `--send-input full` → app host accepted 7 events; `SSC_AUTOCONTROL` app viewer → mock CLI
+    host accepted 6 batches (Move events) while connected. DOM-listener path compiled and unit
+    tested (`raw_events_map_to_protocol_events`), not driven by a real browser gesture in tests.
+- [x] M4-T2 `ssc-input`: injection thread over `enigo`; SendInput/CGEvent/XTest paths
+  - `InjectorHandle` owns a dedicated thread; auth gate blocks everything except `ReleaseAll`;
+    thread exit calls `release_everything`. enigo 0.2.1 covers Win32 SendInput / CGEvent / XTest.
+    Verified on Windows release build: remote move to normalized (0.5, 0.5) moved the real cursor
+    1264,725 → 960,540 (restored afterwards; no clicks/keys against the real desktop).
+- [x] M4-T3 Normalized→pixel mapping with monitor geometry from `HelloAck`
+  - `map_to_pixels` clamps to [0,1] and scales to the HelloAck monitor size; unit tests cover
+    corners, midpoints and clamping.
+- [x] M4-T4 Key code mapping incl. modifiers + F1–F12/Enter/Tab/Esc/arrows
+  - `keys::key_from_code` whitelists the DOM code set; unknown codes are rejected and counted in
+    injector stats (unit test `rejects_unknown_key_codes`).
+- [x] M4-T5 `ReleaseAll` on disconnect + Viewer focus loss; automated test
+  - Viewer teardown sends `InputBatch{ReleaseAll}` before `Goodbye`; canvas/window blur and
+    Disconnect click flush `release_all` from the UI; injector thread releases on close; host
+    closes the injector on any teardown path. Verified in CLI (`input released (ReleaseAll on
+    teardown)`) and app (mock host log shows the release batch); unit tests cover coalescer and
+    injector release behaviour.
+- [x] M4-T6 Host "remote control active" indicator
+  - Host panel shows `REMOTE CONTROL ACTIVE` while accepted input is flowing; status file exposes
+    `control_active`. Verified: app host streaming to CLI viewer showed `control_active=true`,
+    returned to false after the session ended.
 - [ ] M4-T7 macOS Accessibility permission flow + actionable message
+  - Environment-blocked (no macOS machine here); enigo CGEvent path is compiled but unverified.
 - [ ] M4-T8 Cross-OS pair manual matrix run (record in `PROGRESS.md`)
+  - Environment-blocked (single Windows machine); Windows↔Windows loopback verified above.
 
 ## M5 — Audio
 

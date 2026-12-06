@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{Goodbye, Message, PerfAdjust, Ping, Pong, VideoFrame};
+use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
 use ssc_net::session::{
@@ -42,6 +43,8 @@ pub struct HostSnapshot {
     pub fps: f64,
     pub quality: Option<u8>,
     pub target_fps: Option<u16>,
+    /// True while an authenticated viewer has injected input (M4-T6).
+    pub control_active: bool,
 }
 
 pub struct HostShared {
@@ -213,6 +216,7 @@ async fn run_host(
             s.fps = 0.0;
             s.quality = None;
             s.target_fps = None;
+            s.control_active = false;
         });
     }
 
@@ -284,9 +288,38 @@ async fn session(
         s.state = "streaming".into();
         s.quality = None;
         s.target_fps = None;
+        s.control_active = false;
     });
 
-    stream_video(stream, source, first, shared).await
+    let input = build_injector(first.width, first.height, shared);
+    stream_video(stream, source, first, input, shared).await
+}
+
+/// Creates the injection thread for an authenticated session. `SSC_MOCK_INPUT=1`
+/// swaps the OS backend for the recorder (automated tests never move the cursor).
+fn build_injector(
+    monitor_w: u32,
+    monitor_h: u32,
+    shared: &Arc<HostShared>,
+) -> Option<InjectorHandle> {
+    let mock = std::env::var("SSC_MOCK_INPUT").as_deref() == Ok("1");
+    let backend: Box<dyn Injector> = if mock {
+        Box::new(MockInjector::new().0)
+    } else {
+        match EnigoInjector::new() {
+            Ok(injector) => Box::new(injector),
+            Err(e) => {
+                update(shared, |s| {
+                    s.notice = Some(format!("remote control unavailable: {e} (video only)"))
+                });
+                return None;
+            }
+        }
+    };
+    let handle = spawn_injector(backend, monitor_w, monitor_h);
+    // Only reachable after the pairing code was accepted (ADR-008).
+    handle.set_gate(true);
+    Some(handle)
 }
 
 fn format_auth_rejection(attempts_left: u8, lockout_ms: u64) -> String {
@@ -304,6 +337,7 @@ async fn stream_video(
     stream: tls::HostStream,
     source: Box<dyn CaptureSource>,
     first: Frame,
+    mut input: Option<InjectorHandle>,
     shared: &Arc<HostShared>,
 ) -> Result<String, String> {
     let (latest, stop_capture, capture_thread) = spawn_capture(source, first);
@@ -396,6 +430,14 @@ async fn stream_video(
                         {
                             end_reason = String::from("viewer went away on ping");
                             break 'session;
+                        }
+                    }
+                    Message::InputBatch(batch) => {
+                        if let Some(injector) = &input {
+                            let accepted = injector.submit(&batch);
+                            if accepted > 0 {
+                                update(shared, |s| s.control_active = true);
+                            }
                         }
                     }
                     Message::Goodbye(goodbye) => {
@@ -496,6 +538,11 @@ async fn stream_video(
     if capture_thread.join().is_err() {
         tracing::warn!("capture thread panicked");
     }
+    if let Some(mut injector) = input.take() {
+        // Teardown releases every held key/button (ADR-008).
+        injector.close();
+    }
+    update(shared, |s| s.control_active = false);
     let secs = started.elapsed().as_secs_f64();
     Ok(format!(
         "{end_reason} — {secs:.1} s, {frames} frames ({:.1} fps)",

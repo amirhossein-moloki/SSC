@@ -190,6 +190,15 @@ fn viewer_disconnect(state: tauri::State<'_, Arc<viewing::ViewerShared>>) {
     state.stop.store(true, Ordering::SeqCst);
 }
 
+/// Viewer UI input (M4-T1): coalesced to ≤120 Hz and sent to the host session.
+#[tauri::command]
+fn viewer_input(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    events: Vec<viewing::RawInput>,
+) -> usize {
+    viewing::submit_input(state.inner(), events)
+}
+
 #[tauri::command]
 fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing::ViewerSnapshot {
     state
@@ -220,7 +229,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let body = format!(
-            "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} notice={:?} error={:?}\n\
+            "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} notice={:?} error={:?}\n\
              viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} notice={:?} error={:?}\n",
             host.running,
             host.state,
@@ -230,6 +239,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             host.fps,
             host.quality,
             host.target_fps,
+            host.control_active,
             host.notice,
             host.last_error,
             viewer.running,
@@ -336,6 +346,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(std::io::Error::other)?;
                 }
             }
+            // Debug hook for automated smoke tests: while connected, send a
+            // pointer-centre move through the same path as the UI command.
+            if std::env::var("SSC_AUTOCONTROL").as_deref() == Ok("1") {
+                let viewer = app.state::<Arc<viewing::ViewerShared>>().inner().clone();
+                thread::spawn(move || loop {
+                    let connected = viewer
+                        .status
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .state
+                        == "connected";
+                    if connected {
+                        viewing::submit_input(
+                            &viewer,
+                            vec![viewing::RawInput::Move { x: 0.5, y: 0.5 }],
+                        );
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1000));
+                });
+            }
             spawn_status_writer(app.handle());
             Ok(())
         })
@@ -348,6 +378,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             host_status,
             viewer_connect,
             viewer_disconnect,
+            viewer_input,
             viewer_status
         ])
         .register_uri_scheme_protocol("ssc", |ctx, request| {

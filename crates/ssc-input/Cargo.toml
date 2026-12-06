@@ -6,3 +6,5 @@ license.workspace = true
 description = "SSC remote input injection"
 
 [dependencies]
+enigo = "0.2"
+ssc-core = { path = "../ssc-core" }
