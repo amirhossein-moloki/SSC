@@ -6,6 +6,17 @@
 
 ---
 
+## Snapshot — 2026-12-06 (session 6, UI/UX professionalization)
+
+| Item | State |
+|---|---|
+| Phase | v1.0 + M10 unchanged functionally. UI rebuilt around a tokenized design system: start screen, role tabs, host/viewer/preview state polish, accessible native dialogs, confirmations, keyboard shortcuts, responsive settings, dark/light themes. No command, protocol, or security behavior changed. |
+| Skills | QoderWork **Product Design** plugin v0.5.10 installed (user scope, 28 skills; installer reported runtime ready). Method used: WCAG checklist, Nielsen audit, edge-state matrix, design QA. skills.sh returned no candidates for the UI/UX queries. No other plugin installed; no duplicate found. |
+| Verification | `tsc` green; dev harness (`tools/ui-harness`) exercised start/role/host/viewer/preview/settings incl. validation, backend failure, reset, unsaved prompt, Ctrl+,, Escape fix, all 10 categories (30 fields), theme/contrast, hide-stats; no console errors or failed frame requests; layouts measured at 1280/900/700/600 (no page overflow). Screenshots captured at 780/506 px (dark+light). |
+| Current milestone | M11 — implementation + harness QA done; full multi-width visual matrix (M11-T8) and native/cross-platform a11y (M11-T9) remain UNVERIFIED |
+| Git | commits pending at snapshot time |
+| Active blockers | Browser surface became hidden mid-pass (multi-width screenshots unavailable); no macOS/Linux; packaging click-through not run |
+
 ## Snapshot — 2026-12-06 (session 5, settings system)
 
 | Item | State |
@@ -41,6 +52,7 @@
 | M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC encode verified (T0 WGC→CPU p95 6.71 ms; **T1 DD texture p95 5.87 ms, 0 readbacks/0 uploads over 65 s**, ffmpeg-clean); adapter+decode probes; media schema 3 negotiation + reselection + 4-combo loopback matrix (T13–T15); ADR-021/019/024 Accepted. **Missing:** H.264 wire transport (T16), hardware decode+present, QUIC, app fallback chain, AMF/oneVPL (env) |
 | M9 | Media v2: cross-platform + LAN | ⬜ Planned (env-blocked) | Task list written (M9-T1…T12); no macOS/Linux hardware, no AMD/Intel GPU |
 | M10 | Settings system | 🟨 Windows core verified | 30 settings / 10 categories, model+persistence+projection+UI+runtime, 12 app + 9 core + encoder/audio/net tests green, 2 two-process runs; manual matrix + macOS/Linux unverified |
+| M11 | UI/UX professionalization | 🟨 Harness-verified; visual matrix partial | Token design system, accessible dialogs/confirmations, start/role flows, settings polish, keyboard/theme/responsive coverage; DOM/a11y/contrast/layout checks pass; multi-width screenshots + native/cross-platform passes unverified |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
 
@@ -48,14 +60,14 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 | File | State | Notes |
 |---|---|---|
-| SPEC.md | ✅ v1.0 + v1.1 addendum + §13 settings | v1.0 scope shipped; §12 targets marked Target/Research; §13 setting inventory + acceptance criteria |
-| ARCHITECTURE.md | ✅ v1.0 + target §13/14 + §15 settings | §1–§12 as-built; §13 target media; §14 corrections; §15 settings layers/apply timing/runtime points |
-| ROADMAP.md | ✅ v1.0 + M8/M9/M10 | M0–M7 shipped; M8/M9 media track planned; M10 settings stages + exit criteria |
-| TASKS.md | ✅ living | M0–M7 history; M8/M9 media tasks; M10-T1…T9 done, M10-T10 unverified |
+| SPEC.md | ✅ v1.0 + v1.1 addendum + §13 settings + §14 UI | v1.0 scope shipped; §12 targets; §13 settings; §14 UX requirements + UX-AC-1…5 |
+| ARCHITECTURE.md | ✅ v1.0 + target §13/14 + §15 settings + §16 UI | §1–§12 as-built; §13 target media; §14 corrections; §15 settings; §16 design system/components/harness |
+| ROADMAP.md | ✅ v1.0 + M8/M9/M10/M11 | M0–M7 shipped; M8/M9 media track; M10 settings; M11 UI/UX stages + exit criteria |
+| TASKS.md | ✅ living | M0–M7 history; M8/M9 media; M10-T1…T9 done, T10 unverified; M11-T1…T7 done, T8 partial, T9 unverified |
 | DECISIONS.md | ✅ living | ADR-001…016/019/021/024/025 Accepted; ADR-017/018/020/022/023 Proposed |
-| TESTING.md | ✅ v1.0 + §9/§10/§11 | L1–L7; media benchmark contract §9; §11 settings per-setting traceability |
+| TESTING.md | ✅ v1.0 + §9/§10/§11/§12 | L1–L7; media benchmarks; §11 settings traceability; §12 UI/a11y plan |
 | PROGRESS.md | ✅ | This file |
-| AGENTS.md | ✅ v1.0 + §12/§13 | Media principles + settings honesty/testing rules |
+| AGENTS.md | ✅ v1.0 + §12/§13/§14 | Media principles, settings honesty/testing, UI/UX rules |
 
 ## Media v2 (v1.1) — implementation status
 
@@ -103,6 +115,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
    ADR-022 licensing decision and a new dependency (ADR-010). CPU-only peers use the JPEG
    fallback instead (M8-T17); this is a product gap for bandwidth, not for connectivity.
 8. **Settings manual matrix unrun (M10-T10)** — theme/scaling/smoothing/fullscreen click-through, physical NIC removal/switch, VPN/virtual adapters, IPv6-only links, DHCP/route changes, session-limit expiry, named-device switching, and macOS/Linux builds were not exercised. Non-interactive runs cannot prove DOM behavior or device switching; rows stay UNVERIFIED (TESTING §11.2). Windows loopback settings behavior is verified.
+9. **UI visual matrix partial (M11-T8/T9)** — the in-app Browser surface became hidden mid-pass, so multi-width screenshots (1280/900/700/600) could not be captured; layout was verified structurally (no overflow, dialog fit, nav orientation) but not visually at those widths. Native Tauri/WebView2 click-through, macOS/Linux WebView behavior, forced-colors, and screen-reader passes (NVDA/VoiceOver/Orca) are unrun. Do not claim full visual verification until these are recorded.
 
 ## Verification log
 
@@ -173,6 +186,13 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M10-T8 (integration pair 1) | Two app instances + `config.json` on 127.0.0.1:47651, stream_fps 20, jpeg_quality 65, adaptive off: host `state=streaming frames=32 quality=Some(65) target_fps=Some(20) control_active=true`, viewer `state=connected 1920x1080 frames=32 quality=Some(65) target_fps=Some(20) host_fp=1BAF…` → bind, port, fixed quality/fps, host input gate, TOFU all observed | `out/settings-int/host1.status.txt`, `viewer1.status.txt` | ✅ (Windows) |
 | 2026-12-06 | M10-T8 (integration pair 2) | 127.0.0.1:47652, stream_fps 15, quality 70, adaptive on, host input off, audio on both sides: host `frames=33 fps=4.0 quality=Some(50) target_fps=Some(15) control_active=false audio_frames=470 audio_active=true notice="system audio: synthetic tone (mock)"`, viewer `frames=33 quality=Some(50) target_fps=Some(15) audio_frames=463 audio_buf_ms=20 audio_active=true` → adaptive demotion, input gate off, audio capture+playback with configured buffer | `out/settings-int/` | ✅ (mock audio; fps depressed by two GUI instances; audibility not measured) |
 
+| 2026-12-06 | M11-T1 | Skill discovery: Qoder market search for UI/UX/design-system/a11y/testing returned Product Design (QoderWork official) and others; skills.sh returned no candidates for the queries; installed Product Design v0.5.10 user-scope (installer `runtimeReady=true`); inspected skill docs only (no scripts executed). No duplicates found | `qoder-settings.search_extensions` / `install_extension`; `npx skills@1.5.22 find` outputs; plugin dir listing | ✅ (install + source recorded; current-session usage is method-only) |
+| 2026-12-06 | M11-T2/T3 | Theme + contrast: dark text/bg 15.7, muted/surface 6.8, accent-text 8.3, danger/soft 5.5, ok/soft 7.5, warn/soft 7.7, focus 8.3; light 14.6 / 5.9 / 5.7 / 5.8 / 4.7 / 5.2 / 5.7 — all text pairs ≥4.5. Start screen traps focus (skip link/header/main inert; Tab cycles host→viewer→settings→host); role arrows switch panels; header tagline no longer wraps | harness computed-style script + DOM assertions | ✅ |
+| 2026-12-06 | M11-T4/T5 | Host flow in harness: start (busy/disabled) → streaming with code/peer/ips/stats; Stop/Disconnect/Block each opened a confirm naming the peer and cancel kept the session; confirm stopped and reset controls. Viewer: empty/invalid code shows inline `role=alert` + `aria-invalid`, cleared on edit; connect → connecting → connected with remote canvas/badge/stats; disconnect confirm clears canvas/code. Preview start/stop and empty text | `tools/ui-harness` + in-app Browser automation | ✅ (DOM behavior; not native build) |
+| 2026-12-06 | M11-T5/T6 | Settings: all 10 categories render (30 rows + read-only capabilities table); keyboard arrows/Home/End; dirty status; Escape opens discard prompt without closing (keydown fix for non-cancelable `cancel`); discard/cancel paths; Reset prompt; Apply busy/success; backend failure keeps dialog + error; `performance.stream_fps=99` maps to the field row with inline error; backend failure toast; Ctrl+, opens; focus trap cycles; all 10 categories verified | harness + screenshots (dark/light at 780/506 px) | ✅ (harness) |
+| 2026-12-06 | M11-T7 | Responsive/layout: 1280/900/700/600 px — no page horizontal overflow; settings dialog fits (`scrollWidth == clientWidth`); nav orientation attribute follows 860 px breakpoint; footer wraps ≤620; start choices stack at 600; brand tagline hidden at 600; `show_stats=false` hides stats immediately | `sizes.html` iframe geometry assertions | ✅ (structural) / 🟨 (visual at widths blocked) |
+| 2026-12-06 | M11 gate | `tsc -p tsconfig.json` green; harness full pass produced no console errors and no failed `/frame`/`/remote` requests; no Rust code changed in this pass (fmt/clippy/test unaffected) | `npx tsc`; console/network lists | ✅ (with M11-T8/T9 open) |
+
 ## Environment notes (for future sessions)
 
 - **OS:** Windows 10.0.28000 x64; Git Bash shell; 94 GB free at setup time.
@@ -213,6 +233,16 @@ All gates green. Live sessions still negotiate JPEG by design (`FEATURE_H264_WIR
 the wire transport decision; no physical second-vendor or CPU-only-to-HW machine was available,
 so those rows stay labelled simulated. Next: M8-T16 (transport) if ADR-018 or an interim
 carriage ADR is accepted; otherwise M8-T7 decode+present remains the hardware next step.
+
+**UI/UX professionalization (2026-12-06, session 6):** `index.html` was rebuilt on design tokens
+with dark/light themes; `main.ts` gained accessible native dialogs, `confirmAction()` for all
+destructive actions, busy/error/empty states, roving-tab settings nav, dirty tracking, field-error
+mapping, Ctrl+, and a keydown Escape fix (Chromium fires non-cancelable `cancel`). Host/viewer/
+preview flows were exercised through the new dev harness (`node tools/ui-harness/server.cjs`,
+`http://127.0.0.1:47890/`, `sizes.html` for widths). Remaining for M11: multi-width screenshots
+when the Browser surface is visible, a packaged Tauri click-through, and macOS/Linux +
+screen-reader/forced-colors passes (M11-T8/T9). No Rust code, commands, protocol, or security
+behavior changed.
 
 Next session (v1.0 track): attach a GitHub remote, let CI build the mac/linux artifacts, then
 run the two-machine LAN checklist (TESTING §5) on real hardware.

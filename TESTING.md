@@ -348,3 +348,52 @@ the §5 manual matrix; settings changes must not alter TLS, pairing, or ReleaseA
 
 Every run records: OS/build, commit, config used, host/viewer status values, and pass/fail.
 Rows not run stay **U** here and in PROGRESS — never copied forward as passing.
+
+---
+
+## 12. UI and accessibility test plan (M11, SPEC §14)
+
+### 12.1 Layers
+
+| Layer | What | How |
+|---|---|---|
+| L-UI-1 Build | TypeScript compiles, no `any`-suppression, main.js current | `cd apps/ssc-app/ui && npx --no-install tsc -p tsconfig.json` |
+| L-UI-2 Harness | Real `index.html` with stubbed `invoke` and same-origin frames | `node tools/ui-harness/server.cjs` → `http://127.0.0.1:47890/` |
+| L-UI-3 Interaction | Role choice, tabs, host/viewer actions, dialogs, settings, keyboard | In-app Browser automation against the harness |
+| L-UI-4 Layout | No page overflow; dialog fits; nav orientation | Harness `sizes.html` (1280/900/700/600 iframes) + geometry assertions |
+| L-UI-5 Contrast | Text pairs ≥4.5:1 both themes | Computed-style ratio script (record numbers) |
+| L-UI-6 Real app | Native `<dialog>`, WebView2 DPI, permission prompts | Manual pass on packaged build (Windows); macOS/Linux when available |
+
+### 12.2 Required interaction checks (harness)
+
+1. Start screen: only its controls are tabbable (skip link/header/main inert); focus starts on
+   "Share this screen"; Settings link opens the dialog; choosing a role unhides the app.
+2. Role tabs: ArrowLeft/Right/Up/Down/Home/End move selection, roving tabindex, panel switches,
+   `last_role` persisted.
+3. Host: Start busy → running snapshot (code, ips, stats); Stop/Disconnect/Block prompt and
+   cancel/confirm paths; controls disable correctly when idle/listening.
+4. Viewer: empty/invalid input shows inline `role=alert` and `aria-invalid`, cleared on edit;
+   connect shows busy → connected; remote canvas/badge/stats; disconnect prompt and cleanup
+   (canvas hidden, code cleared).
+5. Preview: start/stop, empty state text, stats roll when running.
+6. Settings: open via header/start/Ctrl+,, Close/Cancel/Escape; dirty status; discard prompt;
+   Reset prompt; Apply busy/success; backend failure keeps dialog with error; invalid value maps
+   to the field row; all 10 categories render (30 rows + read-only capabilities).
+7. Confirm dialog: Escape/cancel resolves false and leaves the underlying dialog state intact.
+8. Console: no uncaught errors; network: no failed `/frame` or `/remote` fetches.
+
+### 12.3 Accessibility checks
+
+- Contrast (dark): text/bg 15.7, muted/surface 6.8, accent-text 8.3, danger/soft 5.5, ok/soft
+  7.5, warn/soft 7.7, focus 8.3. (light): 14.6, 5.9, 5.7, 5.8, 4.7, 5.2, 5.7. All ≥4.5.
+- Focus visible on every control; dialog traps focus; Escape restore path recorded.
+- Tablists expose `aria-selected`, `aria-controls`, orientation; start screen is `inert` while
+  modal; errors `role=alert`; pairing code `aria-live=polite`; icon-only Settings has a name.
+- 200% zoom / 600 px width: no horizontal page scroll.
+
+### 12.4 Honesty rules
+
+- A harness run proves DOM behavior, not native WebView rendering. Multi-width screenshots and a
+  packaged-build click-through are required before claiming "visually verified on all layouts".
+- Record partial coverage explicitly (which screens, which widths, which theme) with date.
+- Do not mark M11-T8/T9 done from DOM assertions alone.

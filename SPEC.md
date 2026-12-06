@@ -391,3 +391,69 @@ start or viewer connect, not the currently running session.
 | SET-AC-6 | Input enable/mouse/keyboard settings gate real injection; ReleaseAll always passes. |
 | SET-AC-7 | Audio enable/device/volume/buffer settings affect the real playback path. |
 | SET-AC-8 | No hidden control claims a capability the build cannot provide. |
+
+---
+
+## 14. User interface and UX requirements (desktop, v1.0+, 2026-12-06)
+
+The app must read as one production desktop product, not a diagnostics page. These are
+normative for every UI change; acceptance is measured by the checks in TESTING §12.
+
+### 14.1 Visual system
+
+- UX-1: One token-based design system (color, type, spacing, radii, shadows) drives every
+  screen; both dark (default) and light themes are complete and switchable in Settings.
+- UX-2: Text meets WCAG 2.2 AA contrast (≥4.5:1 for normal text) in both themes; focus rings,
+  state badges, and disabled states remain distinguishable without color alone where practical.
+- UX-3: Consistent iconography (single stroke style, inline SVG) and consistent control sizes;
+  icon-only controls carry an accessible name.
+- UX-4: Layout adapts to window resizing at ≥600 px without page-level horizontal scrolling;
+  settings uses a side nav on wide windows and a horizontal tab strip on narrow ones.
+
+### 14.2 Flows
+
+- UX-5: Launch presents a role choice (Host / Viewer) with a one-line explanation of each and
+  access to Settings before a session starts. Choosing a role moves focus into that role.
+- UX-6: Host flow: port → Start hosting (busy) → visible pairing code/address/fingerprint →
+  running stats → Stop/Disconnect/Block with confirmations naming the peer.
+- UX-7: Viewer flow: address + 6-digit code (+ optional pin) → inline validation → connecting
+  state → live remote canvas with quality/fps/latency badge → Disconnect confirmation.
+- UX-8: Diagnostics preview starts/stops with clear empty state and live stats; it is marked as
+  local-only.
+- UX-9: Settings is reachable from the header, the start screen, and Ctrl+,; it opens a modal
+  with 10 categories, dirty tracking, Apply/Cancel/Reset, per-field validation errors, and an
+  unsaved-changes prompt on close/Escape.
+
+### 14.3 States and feedback
+
+- UX-10: Every async action exposes busy (`aria-busy` + label), empty, success, and error
+  states; failures leave the UI retryable and never half-updated.
+- UX-11: Destructive actions require confirmation; confirmations state the consequence.
+- UX-12: Errors are announced (`role=alert` / live regions) and, for form fields, shown inline
+  next to the field; toasts are supplementary, not the only error channel.
+- UX-13: No fake metrics or capability claims: displayed stats come from snapshots; security
+  capabilities are read-only and match the build (AGENTS §13).
+
+### 14.4 Keyboard, screen readers, and OS integration
+
+- UX-14: All interactive elements are reachable and operable by keyboard in visual order;
+  dialogs trap and restore focus; Escape closes with the dirty prompt.
+- UX-15: Tablists support arrow/Home/End with roving tabindex; start screen prevents focus from
+  reaching inert background content.
+- UX-16: The pairing code is announced when it appears; security/fingerprint values are
+  copyable text, never logged.
+- UX-17: OS permission/system prompts are explained in plain language before they can appear
+  (capture, input, audio); a denied permission shows an actionable message, not a dead UI.
+
+### 14.5 Acceptance criteria
+
+- UX-AC-1: All screens/states can be driven with the UI harness; no uncaught console errors and
+  no failed frame/remote requests during a full pass.
+- UX-AC-2: Dark and light themes verified on start, host, viewer, preview, settings (all
+  categories), confirm, toast; measured contrast ≥4.5:1 for text.
+- UX-AC-3: 1280/900/700/600 px widths: no horizontal page overflow, dialogs fit, settings nav
+  accessible in both orientations.
+- UX-AC-4: Keyboard-only pass: start role choice, role tabs, settings categories/fields,
+  Apply/Cancel/Reset, confirm dialogs, Escape behavior.
+- UX-AC-5: Every visible control writes real state or is disabled with a reason; settings effects
+  (theme, hide stats, scaling) proven at runtime.

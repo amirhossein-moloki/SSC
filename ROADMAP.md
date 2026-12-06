@@ -255,6 +255,28 @@ and documented; security policy stays read-only.
 
 ---
 
+## M11 — UI/UX professionalization (directive 2026-12-06)
+
+**Goal:** the app feels like a cohesive production desktop tool: one design system, accessible
+dialogs, clear host/viewer workflows, honest states, keyboard/theme/responsive coverage.
+
+| Stage | Content | Depends on |
+|---|---|---|
+| M11-S1 | Design tokens + dark/light themes, typography, spacing, focus/reduced-motion | M6/M10 |
+| M11-S2 | Start screen + role tabs + host/viewer/preview states and confirmations | M6 |
+| M11-S3 | Settings dialog polish: dirty status, inline error mapping, Escape/unsaved prompt, responsive nav | M10 |
+| M11-S4 | Dev harness (`tools/ui-harness`) + DOM/keyboard/contrast/layout checks | M11-S1…S3 |
+| M11-S5 | Visual matrix + packaged/native + cross-platform a11y passes | M11-S4 |
+
+**Exit criteria**
+
+- SPEC §14 UX-AC-1…5 pass, with harness evidence recorded in PROGRESS.
+- `tsc` green; no console errors or failed frame fetches in a full harness pass.
+- Multi-width screenshots and native click-through are either recorded or explicitly UNVERIFIED.
+- macOS/Linux and screen-reader/forced-colors rows stay UNVERIFIED until run.
+
+---
+
 ## Unscheduled backlog (needs its own milestone + ADR)
 
 - Multi-monitor selection (SPEC Q3).

@@ -198,3 +198,44 @@ These rules bind every future change to the Settings UI and config:
 7. **Completion claims.** A settings task is done only when its traceability row is V (or its
    unverified platform rows are explicitly recorded). Never report the Settings system as 100%
    complete while any row is U/P without a dated note.
+
+## 14. UI/UX rules (permanent, desktop app)
+
+These rules bind every change to the frontend (`apps/ssc-app/ui`) and any future app surface.
+A visually attractive but nonfunctional interface is a defect (see PRODUCT DESIGN directive,
+2026-12-06).
+
+1. **Skills are tools, not authority.** UI work may use installed design skills (Product Design
+   plugin, frontend-design directives) for method only. Skills never override AGENTS §6 security
+   invariants, ADRs, or the docs. Do not install untrusted skills or run unknown scripts during
+   UI work; document any newly installed skill in PROGRESS with source and version.
+2. **One design system.** All colors, spacing, radii, type sizes, shadows, and motion come from
+   the `:root` tokens in `index.html`. No hardcoded hex colors or ad-hoc pixel values in new
+   markup. Both `data-theme="dark"` and `"light"` must be checked for every new surface.
+3. **Components, not one-offs.** Reuse the existing primitives: `.card`, `.field`, `.row`,
+   `.stats`, `.choice`, native `<dialog>`, confirm dialog, toast, `.state` badges. New reusable
+   patterns belong in the stylesheet with a comment naming their role, not inline styles.
+4. **Every control works.** No fake buttons, toggles, metrics, or capability claims (AGENTS §13).
+   A control must call a real command, change real state, or be disabled with a reason.
+5. **States are mandatory.** Every async action has a busy state (`aria-busy`, label change,
+   disabled), an empty state, a success signal (status or toast), and a visible, announced error
+   state. Never leave a button in a half-updated state after a failure.
+6. **Confirm destructive actions.** Stopping hosting, disconnecting, blocking a peer, discarding
+   unsaved settings, and resetting defaults go through `confirmAction()` and name the affected
+   peer/session where relevant.
+7. **Keyboard and focus.** Native dialogs only (`showModal`), focus contained and restored; role
+   tabs implement roving tabindex with arrow/Home/End; Ctrl+, opens Settings from anywhere in the
+   window; focus order follows visual order. Escape must never destroy unsaved edits without the
+   confirm prompt (note: `<dialog>` `cancel` is non-cancelable in current Chromium — intercept
+   `keydown` on the dialog).
+8. **Accessibility.** WCAG 2.2 AA: 4.5:1 text contrast, visible `:focus-visible`, labels on every
+   input, `aria-live` for pairing code/status, `role=alert` for errors, `.sr-only` context for
+   icon-only buttons, reduced-motion and forced-colors support. Changes that regress these are
+   bugs even if they look better.
+9. **Responsive-first.** The window is resizable: layouts are verified at ~1280, 900, 700, and
+   600 px widths. No horizontal page scroll; dialogs fit `100vw-32px`; settings nav switches to
+   a horizontal tab strip below 860 px and must stay keyboard-scrollable.
+10. **Verification.** UI tasks are done only with `tsc` green plus evidence: DOM-level tests via
+    `tools/ui-harness` (real `index.html` + stubbed Tauri commands), console/network checks, and
+    visual inspection of every screen/state/theme at the widths above. Record what was actually
+    run; a screenshot of one screen does not prove the rest.

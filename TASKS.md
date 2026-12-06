@@ -457,6 +457,34 @@
   NIC switch, VPN/virtual adapter, IPv6-only link, DHCP/route change mid-session, session-limit
   expiry, named-device switching, macOS and Linux builds. **Unverified** (see PROGRESS).
 
+## M11 — UI/UX professionalization (directive 2026-12-06)
+
+- [x] M11-T1 Skill discovery/install: searched Qoder market (`search_extensions`) and skills.sh
+  (`skills@1.5.22`) for UI/UX, design-system, a11y, and UI-testing skills; installed QoderWork
+  **Product Design** plugin v0.5.10 (user scope, 28 skills); inspected methodology only (WCAG
+  checklist, Nielsen audit, edge-state matrix). Sources/requirements recorded in PROGRESS.
+- [x] M11-T2 Design system: tokenized dark/light themes, type scale, spacing, radii, shadows,
+  focus/reduced-motion/forced-colors handling in `index.html`; contrast measured in both themes.
+  Evidence: token table + ratios in PROGRESS session 6; ARCHITECTURE §16.
+- [x] M11-T3 Start and role flows: full-screen role chooser with descriptions, inert background,
+  focus start, Settings entry, Host/Viewer tablist (roving tabindex, arrows), busy states.
+- [x] M11-T4 Confirmations: `confirmAction()` for stop hosting, host/viewer disconnect, block
+  peer, discard settings, reset defaults; peer/consequence in messages. Evidence: harness runs.
+- [x] M11-T5 Settings UI: 10 categories / 30 controls, timing badges, dirty status, Apply/Cancel/
+  Reset, per-field backend error mapping, unsaved-changes prompt, Ctrl+, global shortcut,
+  responsive nav. Evidence: harness click/keyboard pass, screenshots 506/780 px.
+- [x] M11-T6 States/accessibility: busy labels + `aria-busy`, `role=status|alert`, inline viewer
+  validation, sr-only context, aria-live pairing code, dialog focus trap/restore, Escape
+  keydown interception (Chromium non-cancelable cancel). Evidence: harness assertions.
+- [x] M11-T7 Dev harness: `tools/ui-harness/server.cjs` + `harness-boot.js` + `sizes.html` serve
+  the real UI with stubbed Tauri commands and same-origin frames; no production hooks.
+- [ ] M11-T8 Visual QA matrix: screenshots of every screen/state/theme at 1280/900/700/600 px on
+  a visible Browser surface and in a real Tauri build. **Partially verified** — start/host/
+  viewer/preview/settings dark+light captured at 780/506 px; multi-width screenshots blocked by
+  the Browser surface being hidden during the pass; native Tauri click-through not run.
+- [ ] M11-T9 Cross-platform UI: Windows DPI scaling, macOS/Linux WebView behavior, forced-colors
+  and screen-reader (NVDA/VoiceOver/Orca) passes. **Unverified** (environment).
+
 ## Post-M9 backlog (do not start without a milestone + ADR)
 
 - [ ] P1 Multi-monitor selection

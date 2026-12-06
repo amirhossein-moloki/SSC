@@ -508,3 +508,74 @@ and lists the locked security policies. No setting toggles a capability the buil
 `tracing-subscriber` (log-level setting) are now part of the budget; `tracing-subscriber`
 was already listed. All are safe, pure-Rust or small platform shims; `forbid(unsafe_code)`
 remains in every crate.
+
+---
+
+## 16. UI design system and frontend architecture (v1.0+, 2026-12-06)
+
+The desktop UI is plain HTML + TypeScript (`apps/ssc-app/ui/index.html`, `main.ts` compiled by
+`tsc` to `main.js`), loaded into the Tauri WebView. No framework, no CSS build step; this keeps
+ADR-001 intact and keeps the bundle inspectable.
+
+### 16.1 Layer map
+
+| Layer | Where | Rule |
+|---|---|---|
+| Design tokens | `:root` / `[data-theme="light"]` in `index.html` | Single source for color, spacing, radii, type, shadows, motion. Components consume vars only. |
+| Primitives | `.card`, `.field`, `.row`, `.stats`, `.state`, `.choice`, `.tab`, `.badge`, `.notice`, `.error` | Reusable structural classes; new screens compose these before adding CSS. |
+| Surfaces | `header`, start screen, role tabs/panels, preview card, `<dialog id="settings">`, `<dialog id="confirm">`, `#toast` | Native `<dialog>` + `showModal()` for modal focus containment; no custom modal implementations. |
+| Behavior | `main.ts` | One module; command invocations unchanged (`settings_get`, `host_start`, …). UI never decides security policy. |
+
+### 16.2 Theme and typography
+
+- `data-theme` on `<html>` is the only theme switch; `applyLiveSettings()` sets it from
+  `general.theme`. Light overrides remap tokens (`--accent-text`, `--ok`, `--warn`, `--danger`)
+  so contrast holds in both modes.
+- Type scale: hero (start screen), lg/md/sm/xs plus a system UI stack and a mono stack for
+  fingerprints, addresses, and field keys. FPS/size values use tabular numbers.
+- All measured text pairs pass 4.5:1 in both themes (dark text/bg 15.7:1, muted/surface 6.8:1,
+  accent-text/surface 8.3:1; light 14.6:1, 5.9:1, 5.7:1). Focus ring is 2 px `--focus`.
+
+### 16.3 Interaction architecture
+
+- **Start screen:** first-run role chooser rendered above the app; everything else (skip link,
+  header, role/preview content) is made `inert` until a role is chosen, focus lands on
+  "Share this screen". A Settings entry inside the screen opens the same dialog (Ctrl+, works
+  globally).
+- **Role tabs:** WAI-ARIA tablist with roving tabindex; Arrow/Home/End switch Host/Viewer and
+  persist `last_role` through `settings_save`. Panels are real `role=tabpanel` sections.
+- **Dialogs:** Settings is 82 vh tall (max 860 px), nav + scrollable body + fixed footer; below
+  860 px the nav becomes a horizontal strip and `aria-orientation` follows the layout. Confirm
+  dialog is a single-purpose component (`confirmAction()`) returning a Promise; Escape resolves
+  false. Because Chromium fires a non-cancelable `cancel` on `<dialog>` for Escape, the Settings
+  dialog intercepts `keydown` and runs its own close path; this is required for the
+  unsaved-changes prompt to survive Escape.
+- **Async feedback:** `setBusy()` swaps labels and sets `aria-busy`; `setSettingsStatus()` uses
+  info/ok/error tones; backend field errors of the form `field: message; …` are mapped onto the
+  matching settings rows (`data-invalid`, inline `.field-error`, `aria-invalid`), and the part
+  that cannot be mapped stays as the dialog status. Viewer form validation writes a persistent
+  `role=alert` message (not only a toast) and clears it on edit.
+- **Confirmations:** stop hosting, disconnect (host/viewer), block peer, discard settings, reset
+  defaults. Messages include the peer or session consequence where applicable.
+
+### 16.4 Settings UI mapping
+
+The 10 categories / 30 fields in SPEC §13 are rendered from `SETTINGS_CATEGORIES` and the typed
+field list in `main.ts`; each row shows label, key, timing badge, control, help text, and an
+error slot. Timing badges are informational; the backend owns actual apply timing
+(`ApplyTiming`). The Security category is a read-only table built from
+`settings::capabilities()` with an accessible caption and scoped headers.
+
+### 16.5 Responsive behavior
+
+Breakpoints: 860 px (settings single column, horizontal nav, compact header), 620 px (start
+choices stack, brand tagline hidden, footer buttons wrap, status full width). Verified layouts
+at 1280/900/700/600 px have no page-level horizontal overflow and dialogs fit the viewport.
+`prefers-reduced-motion` disables transitions; `forced-colors` adds system borders.
+
+### 16.6 Verification harness
+
+`tools/ui-harness/` hosts a dev-only Node server (no deps) that serves the real `index.html`,
+injects `harness-boot.js` (stubs `window.__TAURI__.core.invoke` for settings/host/viewer/preview,
+rewrites `ssc.localhost` frame fetches to same-origin PNGs), and adds `sizes.html` for
+multi-width layout checks. It is not bundled with the app and adds no runtime dependency.
