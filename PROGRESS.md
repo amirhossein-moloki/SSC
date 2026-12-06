@@ -10,9 +10,9 @@
 
 | Item | State |
 |---|---|
-| Phase | M0, M1 verified; M2 in progress (capture verified on Windows, Tauri preview next) |
-| Current milestone | M2 (capture + local preview) |
-| Code in repo | Workspace, 7 crates, full wire protocol v1, golden fixtures, real Windows capture + CLI |
+| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport started |
+| Current milestone | M3 (LAN session + video) |
+| Code in repo | Workspace, 7 crates, wire protocol v1, Windows capture + CLI, Tauri preview app, TLS identity + TOFU/pin transport |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` |
 | Active blocker | None for local dev; cross-OS CI requires a GitHub remote (user-owned) |
@@ -23,8 +23,8 @@
 |----|-----------|--------|----------|
 | M0 | Repo & tooling | ✅ local | Rust 1.100.1; `cargo build/clippy/test` green on Windows; CI file in `.github/workflows/ci.yml` (remote run pending) |
 | M1 | Core protocol | ✅ | 13 unit tests + 14 committed golden fixtures; fuzz loop 12k cases |
-| M2 | Capture + preview | 🟨 In progress | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview (T3), macOS permission (T4), Wayland (T5), 3-OS manual (T6) pending |
-| M3 | LAN session + video | ⬜ Not started | — |
+| M2 | Capture + preview | 🟨 In progress (Windows) | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview T3 verified (26.4 fps live canvas); T4 macOS permission, T5 Wayland, T6 3-OS manual pending (env) |
+| M3 | LAN session + video | 🟨 In progress | T1 cert identity + T2 TLS 1.3 with TOFU/pin verified by loopback tests (6 green) |
 | M4 | Remote input | ⬜ Not started | — |
 | M5 | Audio loopback | ⬜ Not started | — |
 | M6 | Product UI | ⬜ Not started | — |
@@ -61,7 +61,9 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M1 | Binaries run: `ssc-cli 0.1.0`, `ssc-app 0.1.0` scaffolds | `target/debug/*.exe` | ✅ |
 | 2026-12-06 | M2-T1 | Real Windows desktop capture 1920×1080 BGRA via `windows-capture` 1.5; frames visually inspected (PNG shows live desktop); latest-frame drop-oldest slot replaces unbounded channel | `ssc-cli capture-test --out ./out/real4 --count 10`; PNGs in `out/real4/` | ✅ (Windows) |
 | 2026-12-06 | M2-T2 | Capture pacing measured without PNG in the loop: 84 frames / 3 s, 27.5 fps arrival, interval p50 36.4 ms, p95 37.3 ms at 30 fps target; 10 valid PNGs at native res | `ssc-cli capture-test --seconds 3`; `ssc-cli capture-test --count 10` | ✅ |
-| 2026-12-06 | M2-T1 | Mock backend pacing sanity (synthetic): 20.3 fps, p50 48.1 ms; PNG path deterministic | `ssc-cli capture-test --seconds 2 --mock`; `--count 10 --mock` | ✅ |
+| 2026-12-06 | M2-T3 | Tauri 2 role screen with live JPEG capture preview; release build, canvas 1920×1080, display 26.4 fps over 599 encoded frames, last encode 15 ms; custom `ssc` protocol + `X-Frame-Seq` dedup renders unique frames only | `cargo build --release -p ssc-app`; `SSC_AUTOSTART_PREVIEW=1`; screenshot `out/app-preview.png`; stats captured in app | ✅ |
+| 2026-12-06 | M3-T1 | Host identity: rcgen self-signed CN/SAN `ssc-host`, PEM persisted, reload on second run, SHA-256 fingerprint + 8-char display, key 0600 on Unix | `cargo test -p ssc-net` (cert tests) | ✅ (Unix perms test cfg-gated) |
+| 2026-12-06 | M3-T2 | TLS 1.3-only server/client over tokio-rustls; TOFU records first fingerprint, pin mismatch rejected; constant-time compare; TLS 1.2 signature path refused | `cargo test -p ssc-net`: 6 passed (loopback handshake asserts TLSv1_3) | ✅ |
 
 ## Environment notes (for future sessions)
 
@@ -79,6 +81,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 ## In-flight
 
-M2-T3 (Tauri role screen + live capture preview) is next. M2-T4/T5 code paths are
-cfg-gated but cannot be executed on this Windows machine; M2-T6 macOS/Linux rows are
-environment-blocked until a GitHub remote exists (see §Blockers).
+M3-T3 (handshake Hello/HelloAck/AuthRequest/AuthResult over the TLS stream) is next, followed by
+T4 lockout and T5 session watchdog. M2-T4/T5 code paths are cfg-gated but cannot be executed on
+this Windows machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists
+(see §Blockers).

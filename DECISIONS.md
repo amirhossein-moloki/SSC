@@ -193,6 +193,21 @@ The build machine cannot reach `static.rust-lang.org` or `crates.io`; crates and
 fetched from the `rsproxy.cn` mirror (sparse index). This is machine configuration only
 (`~/.cargo/config.toml`) and does not affect repository contents or CI runners.
 
+## ADR-016 — M3 transport dependencies (crypto helpers + async TLS stack)
+
+- **Status:** Proposed (2026-12-06) — required to start M3; no Accepted decision changes
+- **Context:** `ARCHITECTURE.md` §10 budgets `tokio`, `tokio-rustls`, `rustls`, `rcgen` and
+  `tracing*` for transport, but the M3 acceptance needs two helpers not listed there:
+  SHA-256 for the certificate fingerprint (SPEC FR-H1) and PEM parsing of the stored cert
+  (`rustls-pemfile`). Both are small, ubiquitous crates already present transitively in the
+  rustls tree; writing our own crypto/PEM parsing would violate the no-hand-rolled-crypto rule.
+- **Decision:** Add `sha2` 0.10 and `rustls-pemfile` 2 to the dependency budget for `ssc-net`,
+  and record the M3 pins: `rcgen` 0.13, `rustls` 0.23, `tokio-rustls` 0.26, `tokio` 1.x,
+  `tracing`/`tracing-subscriber` 0.3. No other new crates are introduced.
+- **Consequences:** Dependency surface stays within common rustls ecosystem crates; all are
+  already inspected/license-compatible (MIT/Apache-2.0). This ADR becomes Accepted at the M3
+  gate if no objection is raised.
+
 ## Proposed / open
 
 _(none yet — agent appends `Proposed` ADRs here only when an Accepted decision is found to be

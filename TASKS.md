@@ -51,15 +51,23 @@
 - [x] M2-T2 `ssc-cli capture-test --out <dir> --count <n>` writes PNGs + prints fps
   - `--seconds N` measures true arrival pacing (no PNG in the loop); PNG mode reports wall rate incl. encoding.
     2026-12-06 Windows: 10 valid 1920x1080 PNGs; pacing 27.5 fps, p50 36.4 ms (30 fps target)
-- [ ] M2-T3 Tauri role screen + "Preview capture" live view (canvas)
+- [x] M2-T3 Tauri role screen + "Preview capture" live view (canvas)
+  - Release build verified 2026-12-06 (Windows): preview canvas 1920×1080, display 26.4 fps,
+    599 frames encoded, last encode 15 ms. JPEG preview served via custom `ssc` protocol with
+    `X-Frame-Seq` dedup; `SSC_AUTOSTART_PREVIEW=1` drives the same code path as the Start button.
 - [ ] M2-T4 macOS Screen Recording permission detection + user message
 - [ ] M2-T5 Wayland detection + explicit limitation message; X11 path verified
 - [ ] M2-T6 Manual verification on 3 OSes recorded in `PROGRESS.md`
 
 ## M3 — LAN session + video
 
-- [ ] M3-T1 `ssc-net`: rcgen cert generation + storage (0600 perms on Unix)
-- [ ] M3-T2 TLS listener + connector (tokio-rustls, TLS 1.3 only)
+- [x] M3-T1 `ssc-net`: rcgen cert generation + storage (0600 perms on Unix)
+  - `cert.rs`: `HostIdentity::load_or_create`, SHA-256 fingerprint hex + 8-char display,
+    key file created 0600 on Unix. Tests: generate/reload, incomplete-pair error, fingerprint shape.
+- [x] M3-T2 TLS listener + connector (tokio-rustls, TLS 1.3 only)
+  - `tls.rs`: server/client configs pinned to TLS 1.3; `PinPolicy::{Pinned, TrustOnFirstUse}` with
+    custom `ServerCertVerifier`, constant-time fingerprint compare, TLS 1.2 rejected.
+    Loopback tests: handshake negotiates TLSv1.3 + TOFU records pin; mismatched pin fails. 6 tests green.
 - [ ] M3-T3 Handshake: Hello/HelloAck/AuthRequest/AuthResult with constant-time code compare
 - [ ] M3-T4 Lockout: 3 fails → 30 s, 6 fails → 5 min; in-memory per source
 - [ ] M3-T5 Session state machine + Ping/Pong watchdog (10 s) + `Goodbye`

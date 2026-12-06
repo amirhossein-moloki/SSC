@@ -3,7 +3,7 @@
 LAN screen sharing with remote mouse/keyboard control and system audio.
 Rust + Tauri 2. Windows 10+, macOS 13+, Linux (X11).
 
-**Status:** M0 (repo & tooling). See `PROGRESS.md` for the real state.
+**Status:** M2 preview + M3 transport in progress. See `PROGRESS.md` for the real state.
 
 ## Docs (read in this order)
 
