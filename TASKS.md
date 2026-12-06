@@ -297,8 +297,11 @@
 - [ ] M8-T3 `ssc-cli media-probe`: adapters + probed encode/decode caps + chosen tier
   - Deps: M8-T2. Acceptance: prints adapter name/LUID, encoder name after a 1-frame probe,
     tier; never prints pixels/codes; mock-backend unit test; no panics on zero adapters.
-  - **Status: PARTIAL (2026-12-06)** — prints encoder, driver API, size, copies/frame, probe
-    frame, N-frame timing and optional bitstream dump; adapter name/LUID and decode caps missing.
+  - **Status: PARTIAL (2026-12-06)** — now prints adapter name + LUID (real DXGI
+    enumeration: "NVIDIA GeForce RTX 3050 (LUID 0x…d0dd)"), encoder, driver API, size,
+    copies/frame, probe frame, N-frame timing, decode caps and optional bitstream dump.
+    The `--frames` mock-backend unit test is still missing; zero-adapter path reported
+    as `adapter : unavailable (...)` without panic.
 - [x] M8-T4 Windows capture surface adapter (DXGI Desktop Duplication; WGC interop spike)
   - Deps: M8-T1/T2. Acceptance: delivers `ID3D11Texture2D` with correct dimensions and adapter
     LUID; `capture-test --surface` reports kind; failure falls back to v1 WGC→CPU path.

@@ -44,6 +44,18 @@ pub fn probe_h264_encoder(
 #[cfg(windows)]
 pub use crate::platform::windows::DecodeCaps;
 
+/// Adapter that hardware media would use, from real DXGI enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterInfo {
+    pub name: String,
+    pub luid: u64,
+}
+
+#[cfg(windows)]
+pub fn probe_adapter() -> Result<AdapterInfo, MediaError> {
+    crate::platform::windows::probe_adapter()
+}
+
 /// Driver-reported D3D11VA decode capability for H.264 on the same D3D11
 /// device family used for encode. This checks the decoder profiles and the
 /// NV12 output format the driver accepts; it does not yet decode an access

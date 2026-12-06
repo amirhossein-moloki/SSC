@@ -70,6 +70,14 @@ pub fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let report = ssc_media_hw::probe_h264_encoder(width, height, fps, kbps)?;
     let info = &report.info;
+    #[cfg(windows)]
+    match ssc_media_hw::probe_adapter() {
+        Ok(adapter) => println!(
+            "adapter      : {} (LUID 0x{:016x})",
+            adapter.name, adapter.luid
+        ),
+        Err(e) => println!("adapter      : unavailable ({e})"),
+    }
     println!("h264 encoder : {}", info.backend);
     println!(
         "driver api   : 0x{:08x} (max API version reported by the DLL)",

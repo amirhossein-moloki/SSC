@@ -469,6 +469,38 @@ fn synth_nv12(width: u32, height: u32, seed: u8) -> Vec<u8> {
     frame
 }
 
+/// Adapter that a probe would use, by real DXGI enumeration (never a
+/// name-based allowlist).
+pub(crate) fn probe_adapter() -> Result<crate::capability::AdapterInfo, MediaError> {
+    let device = create_d3d11_device()?;
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|e| MediaError::Unavailable(format!("IDXGIDevice: {e}")))?;
+    // SAFETY: COM calls on live interfaces; the description is copied out.
+    #[allow(unsafe_code)]
+    let (adapter, desc) = unsafe {
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|e| MediaError::Unavailable(format!("GetAdapter: {e}")))?;
+        let desc = adapter
+            .GetDesc()
+            .map_err(|e| MediaError::Unavailable(format!("adapter GetDesc: {e}")))?;
+        (adapter, desc)
+    };
+    let _ = &adapter;
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    Ok(crate::capability::AdapterInfo {
+        name,
+        luid: ((desc.AdapterLuid.HighPart as u32 as u64) << 32)
+            | u64::from(desc.AdapterLuid.LowPart),
+    })
+}
+
 pub(crate) fn probe_decode() -> Result<DecodeCaps, MediaError> {
     let device = create_d3d11_device()?;
     let video: ID3D11VideoDevice = device
