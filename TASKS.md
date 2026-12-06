@@ -480,8 +480,9 @@
   the real UI with stubbed Tauri commands and same-origin frames; no production hooks.
 - [ ] M11-T8 Visual QA matrix: screenshots of every screen/state/theme at 1280/900/700/600 px on
   a visible Browser surface and in a real Tauri build. **Partially verified** — start/host/
-  viewer/preview/settings dark+light captured at 780/506 px; multi-width screenshots blocked by
-  the Browser surface being hidden during the pass; native Tauri click-through not run.
+  viewer/preview/settings dark+light captured at 780/506 px; settings matrix at 1280/900/700/600
+  (dark), Performance validation error, and light theme captured via `sizes.html` iframes
+  (`out/m11/sizes-settings.png`, `out/m11/sizes-states.png`); native Tauri click-through not run.
 - [ ] M11-T9 Cross-platform UI: Windows DPI scaling, macOS/Linux WebView behavior, forced-colors
   and screen-reader (NVDA/VoiceOver/Orca) passes. **Unverified** (environment).
 
