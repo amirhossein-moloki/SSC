@@ -5,5 +5,11 @@ edition.workspace = true
 license.workspace = true
 description = "SSC desktop application (Host/Viewer)"
 
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
-ssc-core = { path = "../../crates/ssc-core" }
+ssc-capture = { path = "../../crates/ssc-capture" }
+tauri = { version = "2", features = [] }
+serde = { workspace = true }
+jpeg-encoder = "0.6"

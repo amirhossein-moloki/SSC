@@ -1,12 +1,223 @@
-//! SSC desktop application entry point.
+//! SSC desktop application.
 //!
-//! M0: plain binary scaffold. The Tauri 2 shell and role UI are added in M2/M6
-//! per `ROADMAP.md`; keep logic out of this crate until then.
+//! M2: Tauri shell with the role screen and a live capture preview
+//! (frames flow capture → JPEG encode → custom `ssc://` protocol → `<img>`).
+//! Networking arrives at M3; product UI at M6.
 #![forbid(unsafe_code)]
 
-fn main() {
-    println!(
-        "ssc-app {} (M0 scaffold: Tauri shell arrives at M2)",
-        ssc_core::VERSION
-    );
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use ssc_capture::{CaptureError, CaptureSource};
+use tauri::Manager;
+
+const PREVIEW_QUALITY: u8 = 70;
+const PREVIEW_FPS: u32 = 30;
+
+struct PreviewShared {
+    running: AtomicBool,
+    latest_jpeg: Mutex<Option<Vec<u8>>>,
+    width: AtomicU32,
+    height: AtomicU32,
+    encoded_frames: AtomicU64,
+    last_encode_ms: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl Default for PreviewShared {
+    fn default() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            latest_jpeg: Mutex::new(None),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            encoded_frames: AtomicU64::new(0),
+            last_encode_ms: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreviewState {
+    shared: Arc<PreviewShared>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PreviewState {
+    fn stop(&self) {
+        self.shared.running.store(false, Ordering::SeqCst);
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        let mut latest = self
+            .shared
+            .latest_jpeg
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *latest = None;
+    }
+}
+
+#[derive(serde::Serialize)]
+struct PreviewStats {
+    running: bool,
+    width: u32,
+    height: u32,
+    encoded_frames: u64,
+    last_encode_ms: u64,
+    last_error: Option<String>,
+}
+
+#[tauri::command]
+fn start_preview(state: tauri::State<'_, PreviewState>, fps: Option<u32>) -> Result<(), String> {
+    start_preview_impl(&state, fps)
+}
+
+fn start_preview_impl(state: &PreviewState, fps: Option<u32>) -> Result<(), String> {
+    if state.shared.running.load(Ordering::SeqCst) {
+        return Err("preview is already running".into());
+    }
+    let fps = fps.unwrap_or(PREVIEW_FPS).clamp(1, 120);
+    let source = ssc_capture::primary(fps).map_err(|e| e.to_string())?;
+
+    *state
+        .shared
+        .last_error
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
+    state.shared.encoded_frames.store(0, Ordering::Relaxed);
+    state.shared.running.store(true, Ordering::SeqCst);
+
+    let shared = Arc::clone(&state.shared);
+    let mut worker = state.worker.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(old) = worker.take() {
+        let _ = old.join();
+    }
+    let handle = thread::Builder::new()
+        .name("preview-capture".into())
+        .spawn(move || preview_loop(&shared, source))
+        .map_err(|e| e.to_string())?;
+    *worker = Some(handle);
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_preview(state: tauri::State<'_, PreviewState>) {
+    state.stop();
+}
+
+#[tauri::command]
+fn preview_stats(state: tauri::State<'_, PreviewState>) -> PreviewStats {
+    let shared = &state.shared;
+    PreviewStats {
+        running: shared.running.load(Ordering::SeqCst),
+        width: shared.width.load(Ordering::Relaxed),
+        height: shared.height.load(Ordering::Relaxed),
+        encoded_frames: shared.encoded_frames.load(Ordering::Relaxed),
+        last_encode_ms: shared.last_encode_ms.load(Ordering::Relaxed),
+        last_error: shared
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    }
+}
+
+fn preview_loop(shared: &PreviewShared, mut source: Box<dyn CaptureSource>) {
+    while shared.running.load(Ordering::SeqCst) {
+        let frame = match source.next_frame() {
+            Ok(frame) => frame,
+            Err(CaptureError::Closed) => break,
+            Err(e) => {
+                *shared
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                break;
+            }
+        };
+        let rgb = frame.to_rgb();
+        let mut jpeg = Vec::with_capacity(rgb.len() / 6);
+        let started = Instant::now();
+        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, PREVIEW_QUALITY);
+        if let Err(e) = encoder.encode(
+            &rgb,
+            frame.width as u16,
+            frame.height as u16,
+            jpeg_encoder::ColorType::Rgb,
+        ) {
+            *shared
+                .last_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(format!("JPEG encode failed: {e}"));
+            break;
+        }
+        shared
+            .last_encode_ms
+            .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        shared.width.store(frame.width, Ordering::Relaxed);
+        shared.height.store(frame.height, Ordering::Relaxed);
+        {
+            let mut latest = shared
+                .latest_jpeg
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *latest = Some(jpeg);
+        }
+        shared.encoded_frames.fetch_add(1, Ordering::Relaxed);
+    }
+    source.stop();
+    shared.running.store(false, Ordering::SeqCst);
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tauri::Builder::default()
+        .manage(PreviewState::default())
+        .setup(|app| {
+            // Verification hook for automated smoke tests (no sharing is started).
+            if std::env::var("SSC_AUTOSTART_PREVIEW").as_deref() == Ok("1") {
+                let state = app.state::<PreviewState>();
+                start_preview_impl(&state, None).map_err(std::io::Error::other)?;
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            start_preview,
+            stop_preview,
+            preview_stats
+        ])
+        .register_uri_scheme_protocol("ssc", |ctx, _request| {
+            let (body, seq) = {
+                let state = ctx.app_handle().state::<PreviewState>();
+                let latest = state
+                    .shared
+                    .latest_jpeg
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                (
+                    latest.clone(),
+                    state.shared.encoded_frames.load(Ordering::Relaxed),
+                )
+            };
+            let builder = tauri::http::Response::builder()
+                .header("Content-Type", "image/jpeg")
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Expose-Headers", "X-Frame-Seq")
+                .header("X-Frame-Seq", seq.to_string());
+            match body {
+                Some(bytes) => builder.status(200).body(Cow::<'static, [u8]>::Owned(bytes)),
+                None => builder
+                    .status(204)
+                    .body(Cow::<'static, [u8]>::Borrowed(&[])),
+            }
+            .unwrap_or_else(|_| tauri::http::Response::new(Cow::Borrowed(&[])))
+        })
+        .run(tauri::generate_context!())?;
+    Ok(())
 }

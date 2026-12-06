@@ -8,3 +8,4 @@ apps/ssc-app/ui/dist/
 Thumbs.db
 .idea/
 .vscode/
+apps/ssc-app/gen/

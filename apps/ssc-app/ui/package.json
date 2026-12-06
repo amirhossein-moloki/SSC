@@ -1,0 +1,12 @@
+{
+  "name": "ssc-ui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SSC frontend (plain HTML+TS, no framework) — ADR-001",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

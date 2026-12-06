@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SSC</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #101318;
+        --panel: #171b22;
+        --border: #2a3038;
+        --text: #e6e9ee;
+        --muted: #8b93a1;
+        --accent: #4f8cff;
+        --danger: #ff6b6b;
+        font-family: "Segoe UI", system-ui, sans-serif;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--text); }
+      header {
+        display: flex; align-items: baseline; gap: 12px;
+        padding: 18px 24px; border-bottom: 1px solid var(--border);
+      }
+      header h1 { margin: 0; font-size: 20px; letter-spacing: 0.5px; }
+      header .sub { color: var(--muted); font-size: 13px; }
+      main { padding: 24px; display: grid; gap: 20px; max-width: 1200px; }
+      section {
+        background: var(--panel); border: 1px solid var(--border);
+        border-radius: 10px; padding: 18px;
+      }
+      section h2 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
+      .roles { display: flex; gap: 12px; }
+      button {
+        background: #222833; color: var(--text); border: 1px solid var(--border);
+        border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer;
+      }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+      button.primary:disabled { background: #2a3648; border-color: #2a3648; }
+      .hint { color: var(--muted); font-size: 12.5px; margin-top: 10px; }
+      .preview-frame {
+        margin-top: 14px; border: 1px solid var(--border); border-radius: 8px;
+        background: #0a0c10; min-height: 280px; display: flex;
+        align-items: center; justify-content: center; overflow: hidden;
+      }
+      #preview { max-width: 100%; max-height: 42vh; display: none; }
+      #placeholder { color: var(--muted); font-size: 13px; }
+      .stats { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 12px; font-size: 13px; color: var(--muted); }
+      .stats b { color: var(--text); font-weight: 600; }
+      #error { color: var(--danger); font-size: 13px; margin-top: 10px; display: none; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>SSC</h1>
+      <span class="sub">LAN screen share &amp; control — development build</span>
+    </header>
+    <main>
+      <section>
+        <h2>Role</h2>
+        <div class="roles">
+          <button disabled>Host</button>
+          <button disabled>Viewer</button>
+        </div>
+        <p class="hint">Host/Viewer sessions arrive with M3 (networking). The preview below is local-only.</p>
+      </section>
+
+      <section>
+        <h2>Local capture preview</h2>
+        <div class="roles">
+          <button id="start" class="primary">Start preview</button>
+          <button id="stop" disabled>Stop</button>
+        </div>
+        <div class="preview-frame">
+          <span id="placeholder">Preview stopped</span>
+          <canvas id="preview" aria-label="Live screen preview"></canvas>
+        </div>
+        <div class="stats">
+          <span>display: <b id="display-fps">–</b></span>
+          <span>source: <b id="source-fps">–</b></span>
+          <span>size: <b id="size">–</b></span>
+          <span>frames encoded: <b id="frames">–</b></span>
+          <span>last encode: <b id="encode-ms">–</b></span>
+        </div>
+        <div id="error"></div>
+      </section>
+    </main>
+    <script type="module" src="main.js"></script>
+  </body>
+</html>
