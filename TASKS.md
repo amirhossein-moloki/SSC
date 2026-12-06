@@ -68,9 +68,17 @@
   - `tls.rs`: server/client configs pinned to TLS 1.3; `PinPolicy::{Pinned, TrustOnFirstUse}` with
     custom `ServerCertVerifier`, constant-time fingerprint compare, TLS 1.2 rejected.
     Loopback tests: handshake negotiates TLSv1.3 + TOFU records pin; mismatched pin fails. 6 tests green.
-- [ ] M3-T3 Handshake: Hello/HelloAck/AuthRequest/AuthResult with constant-time code compare
-- [ ] M3-T4 Lockout: 3 fails → 30 s, 6 fails → 5 min; in-memory per source
-- [ ] M3-T5 Session state machine + Ping/Pong watchdog (10 s) + `Goodbye`
+- [x] M3-T3 Handshake: Hello/HelloAck/AuthRequest/AuthResult with constant-time code compare
+  - `session.rs`: framing over the TLS stream (length cap checked before allocating), both roles,
+    version checks, HelloAck fingerprint checked against the pin before the code is sent,
+    16-byte nonces from OS CSPRNG. Loopback tests: success (nonce match), wrong code, mismatch.
+- [x] M3-T4 Lockout: 3 fails → 30 s, 6 fails → 5 min; in-memory per source
+  - `Lockout` keyed by source IP; failures 3–5 re-lock 30 s, 6+ → 5 min; success resets;
+    locked peers are rejected right after HelloAck without reading the code. Unit + handshake tests.
+- [x] M3-T5 Session state machine + Ping/Pong watchdog (10 s) + `Goodbye`
+  - `Session` (Authenticated/Closed, `can_inject_input` gate) + `Watchdog` (ping every 2 s,
+    dead after 10 s of silence); `Goodbye` is carried by the CLI session loop (M3-T8).
+    Unit tests for ping cadence, liveness reset, death, and the input gate.
 - [ ] M3-T6 JPEG encoder stage + `VideoFrame` send path with backpressure (drop-oldest)
 - [ ] M3-T7 `PerfReport`/`PerfAdjust` adaptive quality/fps loop
 - [ ] M3-T8 `ssc-cli serve` + `ssc-cli connect --headless --save-frames`

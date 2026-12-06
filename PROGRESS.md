@@ -24,7 +24,7 @@
 | M0 | Repo & tooling | ✅ local | Rust 1.100.1; `cargo build/clippy/test` green on Windows; CI file in `.github/workflows/ci.yml` (remote run pending) |
 | M1 | Core protocol | ✅ | 13 unit tests + 14 committed golden fixtures; fuzz loop 12k cases |
 | M2 | Capture + preview | 🟨 In progress (Windows) | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview T3 verified (26.4 fps live canvas); T4 macOS permission, T5 Wayland, T6 3-OS manual pending (env) |
-| M3 | LAN session + video | 🟨 In progress | T1 cert identity + T2 TLS 1.3 with TOFU/pin verified by loopback tests (6 green) |
+| M3 | LAN session + video | 🟨 In progress | T1 cert + T2 TLS 1.3 TOFU/pin; T3–T5 handshake, lockout, watchdog; 14 `ssc-net` tests green |
 | M4 | Remote input | ⬜ Not started | — |
 | M5 | Audio loopback | ⬜ Not started | — |
 | M6 | Product UI | ⬜ Not started | — |
@@ -64,6 +64,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M2-T3 | Tauri 2 role screen with live JPEG capture preview; release build, canvas 1920×1080, display 26.4 fps over 599 encoded frames, last encode 15 ms; custom `ssc` protocol + `X-Frame-Seq` dedup renders unique frames only | `cargo build --release -p ssc-app`; `SSC_AUTOSTART_PREVIEW=1`; screenshot `out/app-preview.png`; stats captured in app | ✅ |
 | 2026-12-06 | M3-T1 | Host identity: rcgen self-signed CN/SAN `ssc-host`, PEM persisted, reload on second run, SHA-256 fingerprint + 8-char display, key 0600 on Unix | `cargo test -p ssc-net` (cert tests) | ✅ (Unix perms test cfg-gated) |
 | 2026-12-06 | M3-T2 | TLS 1.3-only server/client over tokio-rustls; TOFU records first fingerprint, pin mismatch rejected; constant-time compare; TLS 1.2 signature path refused | `cargo test -p ssc-net`: 6 passed (loopback handshake asserts TLSv1_3) | ✅ |
+| 2026-12-06 | M3-T3..T5 | Handshake over duplex streams: success with matching nonces, wrong code rejects with attempts/lockout wire fields, lockout at 3 → 30 s / 6 → 5 min, locked peer refused before code read, pin mismatch aborts before code, version mismatch refused; watchdog pings at 2 s and reports dead after 10 s; input gate closes with session | `cargo test -p ssc-net`: 14 passed; `cargo clippy --workspace --all-targets -- -D warnings` clean; `cargo test --workspace` all green | ✅ |
 
 ## Environment notes (for future sessions)
 
@@ -81,7 +82,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 ## In-flight
 
-M3-T3 (handshake Hello/HelloAck/AuthRequest/AuthResult over the TLS stream) is next, followed by
-T4 lockout and T5 session watchdog. M2-T4/T5 code paths are cfg-gated but cannot be executed on
-this Windows machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists
+M3-T6..T9 (JPEG video send path with drop-oldest, PerfReport/PerfAdjust loop, `ssc-cli serve` /
+`connect` / `bench`) is next. M2-T4/T5 code paths are cfg-gated but cannot be executed on this
+Windows machine; M2-T6 macOS/Linux rows are environment-blocked until a GitHub remote exists
 (see §Blockers).

@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cert;
+pub mod session;
 pub mod tls;
 
 /// Constant-time byte equality (no early exit) for pairing codes and fingerprints.

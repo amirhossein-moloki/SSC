@@ -203,7 +203,9 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
   rustls tree; writing our own crypto/PEM parsing would violate the no-hand-rolled-crypto rule.
 - **Decision:** Add `sha2` 0.10 and `rustls-pemfile` 2 to the dependency budget for `ssc-net`,
   and record the M3 pins: `rcgen` 0.13, `rustls` 0.23, `tokio-rustls` 0.26, `tokio` 1.x,
-  `tracing`/`tracing-subscriber` 0.3. No other new crates are introduced.
+  `tracing`/`tracing-subscriber` 0.3. `getrandom` 0.3 is also added for the 16-byte handshake
+  nonces (OS CSPRNG, already in the tree via rcgen); no hand-rolled RNG. No other new crates are
+  introduced.
 - **Consequences:** Dependency surface stays within common rustls ecosystem crates; all are
   already inspected/license-compatible (MIT/Apache-2.0). This ADR becomes Accepted at the M3
   gate if no objection is raised.
