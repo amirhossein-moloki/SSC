@@ -1,7 +1,9 @@
 # SSC — Product Specification
 
 > **Working name:** SSC (Screen Share & Control). Rename is a doc-only change; see `DECISIONS.md` ADR-011.
-> **Status:** v1.0 — baseline agreed 2026-12-06.
+> **Status:** v1.0 baseline (2026-12-06) + **v1.1 media addendum** (2026-12-06). v1.0 sections are
+> shipped and verified where `PROGRESS.md` says so; v1.1 requirements (§12) are **targets gated by
+> Proposed ADRs 017–023** and are not implemented yet.
 > **Scope of this document:** WHAT we build and for whom. HOW it is built lives in `ARCHITECTURE.md`.
 
 ---
@@ -26,6 +28,11 @@ MVP target: personal use between a user's own devices (e.g. laptop → desktop n
 | G4 | Safe by default | Encrypted transport, pairing-code auth, lockout after repeated failures |
 | G5 | Works on all three desktop OSes | Full feature parity on Windows 10+, macOS 13+, Linux (X11; Wayland best-effort) |
 | G6 | Simple UX | Host starts sharing in ≤ 3 steps; Viewer connects in ≤ 3 steps |
+| G7 | **Hardware first (v1.1)** | On hardware with a media engine, video encode/decode uses it; verified per platform matrix in §12.3 |
+| G8 | **Near-zero-copy (v1.1)** | No capture readback on Windows/macOS (Tier T1+); no decode→present copy where the OS allows it (Tier T2); copy counts measured, never assumed |
+
+Status legend for all v1.1 rows: **Verified** = measurement exists in `PROGRESS.md`;
+**Target** = accepted requirement, not implemented; **Research** = feasibility unproven.
 
 ## 3. Users and scenarios
 
@@ -42,7 +49,7 @@ Primary scenario:
 
 ## 4. MVP scope
 
-### In scope (v1.0)
+### In scope (v1.0 — shipped baseline)
 - Role selection: **Host** or **Viewer** in one app.
 - Capture of the **primary monitor only**, native resolution.
 - Video streaming: JPEG-per-frame, adaptive quality/fps, 30 fps target.
@@ -53,6 +60,14 @@ Primary scenario:
 - Reconnect after short network interruption (same session, ≤ 60 s window).
 - Status/error UI, basic logs, tray icon for Host.
 
+### In scope (v1.1 — hardware media track; targets, see §12)
+- Hardware-first H.264 encode/decode with runtime capability detection and safe fallback.
+- Near-zero-copy capture→encode path on Windows/macOS; best achievable tier on Linux.
+- GPU video rendering (wgpu with per-OS surface interop; native swap chain fallback).
+- Secured datagram media transport (QUIC/TLS 1.3) beside the existing TCP control channel.
+- Viewer presentation clock for A/V synchronization.
+- JPEG + software pipelines remain supported throughout (never removed).
+
 ### Non-goals (explicitly NOT in v1.0)
 - Internet / NAT traversal (deferred; see ADR-002).
 - Multi-monitor selection, 4K/60, HDR.
@@ -60,7 +75,8 @@ Primary scenario:
 - Unattended / always-on access, user accounts, cloud services.
 - Mobile clients, web client.
 - Audio **microphone** capture (mic is v1.x; v1 only system/loopback audio).
-- Codec beyond JPEG (H.264/VP9 is post-MVP).
+- Codec beyond JPEG **in v1.0** (H.264 is planned for v1.1 under ADR-017; HEVC/AV1 are out of
+  Media v2 scope).
 
 Anything not listed under "In scope" must not be built in v1.0 without a new ADR.
 
@@ -111,26 +127,40 @@ Anything not listed under "In scope" must not be built in v1.0 without a new ADR
 
 | # | Requirement | Target |
 |---|-------------|--------|
-| NFR-1 | End-to-end video latency (LAN, 1080p) | p95 ≤ 150 ms |
-| NFR-2 | Frame rate | 25–30 fps sustained; adaptive down to 15 fps under load |
-| NFR-3 | Video bitrate | 2–8 Mbps typical at 1080p (adaptive) |
-| NFR-4 | Audio | Opus 96 kbps CBR; A/V offset ≤ 80 ms; no drift > 20 ms/min |
-| NFR-5 | Host CPU (capture+encode, 1080p30) | ≤ 15% of a modern 4-core CPU |
+| NFR-1 | End-to-end video latency (LAN, 1080p) | p95 ≤ 150 ms — **loopback verified** (38–102 ms); **two-machine Target** (never run) |
+| NFR-2 | Frame rate | 25–30 fps sustained; adaptive down to 15 fps under load — **loopback verified** |
+| NFR-3 | Video bitrate | 2–8 Mbps typical at 1080p (adaptive) — **not met by v1.0 JPEG** (measured 26–69 Mbit/s); hard **v1.1 acceptance criterion** |
+| NFR-4 | Audio | Opus 96 kbps CBR; A/V offset ≤ 80 ms; no drift > 20 ms/min — **stream skew verified**, presentation sync is v1.1 (ADR-023) |
+| NFR-5 | Host CPU (capture+encode, 1080p30) | ≤ 15% of a modern 4-core CPU — **Target; never instrumented** |
 | NFR-6 | Startup time | ≤ 2 s to interactive window |
-| NFR-7 | Memory | ≤ 300 MB RSS both roles steady-state |
+| NFR-7 | Memory | ≤ 300 MB RSS both roles steady-state — **Target; never instrumented** |
 | NFR-8 | Security | TLS 1.3 + pinning + code auth; no telemetry, no cloud calls |
 | NFR-9 | Robustness | Malformed/hostile packets cannot crash or panic the parser |
 | NFR-10 | Logging | Structured `tracing` logs; rolling file; no secrets |
+| NFR-11 | **GPU utilization (v1.1)** | Hardware encode path uses the media engine, not GPU 3D shaders; measured util reported per platform — **Target** |
+| NFR-12 | **Frame copies (v1.1)** | Capture→encode and decode→present copy counts measured and documented per platform; Tier T2 claims require zero measured CPU readbacks — **Target** |
+| NFR-13 | **Harmless fallback (v1.1)** | Any hardware probe/init failure demotes one tier and continues; a session never fails because of acceleration — **Target** |
+| NFR-14 | **Scene-change keyframes (v1.1)** | IDR within 1 frame of viewer join and within 100 ms of a reported loss/concealment event — **Target** |
 
 ## 7. Platform matrix
 
+> Capture/encode paths below are stated **as implemented in v1.0** and with the **v1.1 target**
+> beside them. The v1.0 Windows capture path is the Windows Graphics Capture API via
+> `windows-capture` (ADR-015), not raw DXGI Desktop Duplication; the README/SPEC previously said
+> "DXGI Desktop Duplication" — corrected here (see also `README.md`).
+
 | Capability | Windows 10/11 | macOS 13+ | Linux |
 |---|---|---|---|
-| Screen capture | DXGI Desktop Duplication (`scap`) | ScreenCaptureKit via `scap` | X11 (XShm); Wayland via portal (best-effort) |
-| Input injection | `SendInput` (`enigo`) | `CGEvent` (`enigo`) | XTest (`enigo`); Wayland → `uinput`/portal, may need root or permission |
-| System audio loopback | WASAPI loopback (`wasapi` crate) | ScreenCaptureKit audio, or BlackHole fallback (documented) | PulseAudio/PipeWire monitor source (`cpal`+monitor device) |
-| Required permissions | None | Screen Recording + Accessibility + Audio Capture | X11: none extra; Wayland: portal consent / `uinput` group |
-| Known limitation | None in MVP | Loopback path may require virtual device on some versions | Wayland injection is best-effort; must be documented in-app |
+| Screen capture — v1.0 | **WGC** via `windows-capture` 1.5 (BGRA → CPU) ✅ verified | ScreenCaptureKit via `scap` (compile-gated, **unverified**) | X11 via `scap` (compile-gated, **unverified**); Wayland unsupported (explicit error) |
+| Screen capture — v1.1 target | DXGI Desktop Duplication / WGC surface interop → D3D11 texture | ScreenCaptureKit `SCStream` → IOSurface `CVPixelBuffer` | PipeWire ScreenCast portal + DMA-BUF; XShm fallback |
+| Video encode — v1.0 | JPEG software (CPU) ✅ verified | JPEG software (compile-gated) | JPEG software (compile-gated) |
+| Video encode — v1.1 target | NVENC → AMF → oneVPL (on the capture adapter) → software | VideoToolbox → software | VA-API → software |
+| Video decode/render — v1.0 | WebView canvas (`createImageBitmap` + `drawImage`) ✅ verified | same (unverified) | same (unverified) |
+| Video decode/render — v1.1 target | D3D11VA + wgpu/DXGI present (T2); native swap chain fallback | VideoToolbox + wgpu/Metal (T2) | wgpu; X11 VA-API (T1); Wayland DMA-BUF (research) |
+| Input injection | `SendInput` (`enigo`) ✅ verified | `CGEvent` (`enigo`) — permission flow unverified | XTest on X11; Wayland: `libei`/portal research (not supported) |
+| System audio loopback | WASAPI loopback (`wasapi` crate) ✅ verified | ScreenCaptureKit audio (v1.0: `AUDIO_UNAVAILABLE`); BlackHole fallback flow documented | Pulse/PipeWire monitor source (`cpal`+monitor) — compiled, unverified |
+| Required permissions | None | Screen Recording + Accessibility (+ Audio Capture) | X11: none extra; Wayland: portal consent |
+| Known limitation | WGC delivers no texture to the current crate; protected content unsupported in any path | Loopback path may require virtual device on some versions | Wayland injection/capture unsupported; NVIDIA VA-API is a compatibility layer |
 
 ## 8. Security model (summary)
 
@@ -163,9 +193,97 @@ Every screen has a single obvious primary action. Errors appear as inline messag
 - **S4 (resilience):** Unplug Viewer network 5 s → reconnect same session automatically; Host
   keeps sharing and shows reconnect status.
 - **S5 (host side):** Host *Disconnect* instantly stops Viewer rendering and blocks input within 1 s.
+- **S6 (hardware media, v1.1 — Target, never run):** Windows Host with a media engine ↔ Viewer
+  on the same wired LAN negotiate H.264 hardware encode/decode; `bench` reports the encoder name,
+  p95 e2e ≤ 150 ms, ≤ 10 Mbit/s at 1080p30, Tier T1 copy counters; forcing software fallback
+  completes the same session with one notice. Gated by M8/M9 and hardware availability.
 
 ## 11. Open questions (non-blocking, revisit post-MVP)
 
 1. Internet access strategy (WireGuard/Tailscale vs WebRTC) — deferred by ADR-002.
 2. macOS loopback audio: require ScreenCaptureKit path only, or ship BlackHole guidance? (Resolve in M5.)
 3. Multi-monitor: selection UI vs "follow cursor" mode in v1.1.
+
+## 12. Hardware media requirements (v1.1 target — gated by ADR-017…ADR-023)
+
+> This section is normative for v1.1. Nothing here is implemented in v1.0; the v1.0 JPEG/TCP
+> pipeline remains the shipped baseline and fallback. A requirement is only "met" when
+> `PROGRESS.md` holds a measurement on the named platform.
+
+### 12.1 Mandatory vs platform-dependent
+
+**Mandatory on every platform:**
+- Runtime capability detection with an **initialization probe** (not GPU-name matching).
+- A working fallback chain that never fails a session because acceleration is unavailable.
+- TLS 1.3 on every media path; pairing-code auth before any media is accepted.
+- No unsupported configuration is silently chosen: negotiated capabilities must be an
+  intersection of both peers' advertised sets.
+- Copy counts and tier achieved are reported by instrumentation (`ssc-cli bench`).
+
+**Platform-dependent (documented per matrix in §7 and ARCHITECTURE §13):**
+- Which encoder/decoder vendor is used, the acceleration tier (T1/T2), achievable fps/bitrate,
+  and whether zero-copy is possible at all. Linux X11 is accepted at Tier T1; Wayland capture
+  remains research.
+
+### 12.2 Capability detection
+
+- Enumerate adapters; reject software/basic-render adapters.
+- For the **capturing adapter only**, probe vendor encoders in order (NVENC, AMF, oneVPL,
+  VideoToolbox, VA-API) by creating an encoder session with real parameters and encoding one
+  frame. Name-based detection is not evidence.
+- Probe decoders equivalently (D3D11VA, VideoToolbox, VA-API, software).
+- Exchange the resulting `MediaCaps` (codec list, encode/decode flags, max resolution, tier) in
+  the v2 handshake; host selects the intersection; mismatch demotes, never blocks.
+- Every probe result is logged (capability only — never pixels, keys, or codes).
+
+### 12.3 Copy tiers (definitions are normative)
+
+| Tier | Definition | Windows target | macOS target | Linux target |
+|---|---|---|---|---|
+| T0 | CPU capture buffer + CPU encode/decode + upload to renderer | baseline | baseline | baseline (all paths) |
+| T1 | Encode input lives in GPU memory; **no GPU→CPU readback** (a CPU→GPU upload from X11 Shm is allowed and counted) | Yes | Yes | Yes (one upload on X11; none with DMA-BUF) |
+| T2 | No decode→present CPU copy (GPU-imported decoded surface) | Yes (D3D11VA + present) | Yes (VideoToolbox + Metal) | Research (Wayland DMA-BUF) |
+
+"Zero-copy" may only be used with the tier name and the measured copy count. Literal zero-copy
+is not claimed anywhere.
+
+### 12.4 Encoding
+
+- Codec: H.264 baseline/main, no B-frames, GOP 1–2 s, IDR on join/recovery, CBR or capped VBR.
+- Bitrate target: 4–10 Mbit/s at 1080p30 (NFR-3), adaptive with the existing PerfReport loop.
+- Resolution adaptation before quality floor: downscale (GPU scaler in the accelerated path).
+- Software fallback: OpenH264-class; same adaptation policy, lower ceiling.
+
+### 12.5 Decoding and rendering
+
+- Hardware decode when negotiated (D3D11VA / VideoToolbox / VA-API); software otherwise.
+- Video plane rendered by a GPU surface (wgpu with per-OS interop; native swap chain fallback);
+  WebView retains UI only.
+- The renderer presents on arrival (JPEG) or on the presentation clock (v1.1 scheduler, ADR-023).
+
+### 12.6 Transport and synchronization
+
+- Control/input/auth stay on TLS 1.3 TCP; media moves to a QUIC/TLS 1.3 channel with datagram
+  video/audio (ADR-018). No plaintext mode, no unauthenticated media.
+- Viewer presentation clock is audio-master; target presentation offset ≤ 40 ms; stream skew
+  remains reported as a separate metric.
+
+### 12.7 Acceptance criteria (v1.1 gate — all Target until measured)
+
+| # | Criterion | Target | Status |
+|---|---|---|---|
+| HW-1 | Windows host with NVENC/AMF/QSV uses it; `bench` reports encoder name | works | Target |
+| HW-2 | Hardware unplugged/blocked → software fallback with one notice, session continues | works | Target |
+| HW-3 | Hybrid GPU: encode on capture adapter; no silent cross-adapter copy | works | Target |
+| HW-4 | 1080p30 H.264 bitrate | ≤ 10 Mbit/s p95 | Target |
+| HW-5 | Encode latency (hardware) | p95 ≤ 8 ms | Target |
+| HW-6 | End-to-end p95 latency, two-machine wired LAN | ≤ 150 ms | Target |
+| HW-7 | Capture readback eliminated on Windows/macOS | Tier T1+ measured | Target |
+| HW-8 | Decode→present copy eliminated where supported | Tier T2 measured | Target |
+| HW-9 | A/V presentation offset | ≤ 40 ms | Target |
+| HW-10 | Fallback matrix: every failure row in ARCHITECTURE §13 produces a readable notice | works | Target |
+
+### 12.8 Licensing gate
+
+H.264 distribution is blocked on ADR-022. Until it is Accepted, v1.1 builds may be used
+internally but no public installer may contain H.264 code. JPEG remains shippable in all cases.

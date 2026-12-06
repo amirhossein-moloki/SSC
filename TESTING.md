@@ -29,6 +29,7 @@
 | L4 Benchmark | p50/p95 latency, fps, bitrate, audio buffer, A/V offset | `ssc-cli bench` | 1–5 min |
 | L5 Manual matrix | real capture/injection/audio on 3 OSes, source+viewer pairs | recorded checklist (§5) | per release |
 | L6 Smoke (packaged) | installers from CI, fresh-machine S1 | recorded checklist (§6) | per release |
+| L7 Two-machine LAN | host+viewer on separate physical machines, wired, real NIC | recorded run (§9.6) | 10 min+ |
 
 ## 3. Per-crate requirements
 
@@ -69,12 +70,21 @@ cargo run -p ssc-cli -- serve  --mock --port 47600
 cargo run -p ssc-cli -- connect --mock 127.0.0.1:47600 --seconds 30
 ```
 
-`bench` output schema (JSON lines, consumed by humans and CI summary):
+`bench` currently prints **human-readable lines** (there is no `--json` flag yet; adding one is
+part of the media benchmark work, TESTING §9). Actual v1.0 output shape:
 
-```json
-{"frames":1800,"fps":30.0,"p50_ms":71.2,"p95_ms":118.4,"bitrate_mbps":4.8,
- "audio_buf_ms":{"min":58,"max":96},"av_offset_ms":42,"dropped":3}
 ```
+bench 60s loopback (TLS): 1762 frames, 29.4 fps, 69.2 Mbit/s
+frame latency capture→receive: p50 28 ms, p95 53 ms (n=1762)
+audio: 3000 frames (50.0 fps), 96 kb/s, latency p50 0 ms, p95 1 ms
+A/V stream skew (audio ts − latest video ts): p50 43 ms, p95 76 ms
+viewer audio buffer: p50 400 ms, p95 400 ms, max 400 ms
+final PerfAdjust: quality 85, fps 30
+```
+
+(Shape from the 10-minute release `--mock` run; the buffer saturates at the 400 ms drop-oldest
+cap because `bench` decodes without a playback device — the app viewer measured 20 ms. Values
+illustrate the format, not a fresh measurement.)
 
 ## 5. Manual matrix (L5) — run per milestone and before every release
 
@@ -134,3 +144,79 @@ A task is done only when:
 3. Any required L5 checklist rows run and recorded (date + machine).
 4. `TASKS.md` box checked, `PROGRESS.md` updated (what, when, evidence link).
 5. No Accepted ADR violated; if conflict found, a Proposed ADR is opened instead.
+
+## 9. Media v2 benchmark suite (planned — gates M8/M9)
+
+> Nothing here exists yet. It is the measurement contract for SPEC §12 and ADR-017…ADR-023.
+> A media task cannot be ticked without a recorded run from a **release** build, on a named
+> machine, with the build profile and commit stated.
+
+### 9.1 Metrics and sources
+
+Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; the viewer adds
+`recv_ts, decode_start, decode_end, present_ts`. Derived metrics:
+
+| Metric | Definition | Reported as |
+|---|---|---|
+| Capture latency | handoff − capture request | p50/p95 |
+| Encode latency | encode_end − encode_start (incl. GPU fence wait) | p50/p95 |
+| Wire latency | recv_ts − send_ts (same clock offset applied) | p50/p95 |
+| Decode latency | decode_end − decode_start | p50/p95 |
+| Render latency | present_ts − decode_end (incl. queue wait) | p50/p95 |
+| End-to-end | present_ts − capture_ts, offset-corrected | p50/p95 |
+| FPS | presented frames / seconds | scalar |
+| Bitrate | video bytes × 8 / seconds; audio separately | Mbit/s / kb/s |
+| Packet loss | datagram seq gaps / sent (only after M9) | % + NACK/IDR count |
+| Jitter | inter-arrival variance of media datagrams | ms |
+| A/V offset | audio playout position vs video present time | p50/p95 |
+| CPU | process CPU time / wall time, and per-thread where useful | % |
+| GPU | media-engine and 3D utilization (PDH/NVML/sysfs, best effort) | % |
+| Copies | capture readbacks, uploads, decode→present copies | count/frame |
+
+### 9.2 Clock discipline (critical)
+
+- **Loopback (one machine):** `SystemTime` is a single clock — current bench numbers are valid.
+- **Two machines:** host and viewer clocks are unrelated. Estimate offset with Ping/Pong
+  min-RTT (Cristian) over a 5 s window; report one-way delay only when offset jitter is
+  bounded (≤ 5 ms); otherwise report RTT and mark e2e latency **unknown**. Never subtract raw
+  host timestamps from viewer timestamps across machines.
+- Audio/video presentation offset uses the viewer's own clock only (no cross-machine math).
+
+### 9.3 Copy-count instrumentation
+
+- Counters incremented by the actual paths: capture readback (`to_vec`/`Map`), upload
+  (`create_texture_from`/`copyExternalImageToTexture`), decode→present copy.
+- A tier claim (T1/T2, SPEC §12.3) requires counters at the claimed value for a full ≥60 s run.
+- Report: `copies{capture_readback, upload, present}/frame` per run; 0 for 60 s is the only
+  accepted evidence.
+
+### 9.4 Hardware fallback tests (automated where possible)
+
+| Test | Method | Pass |
+|---|---|---|
+| Encoder init failure | env/CLI force-fail each vendor | next tier selected, one notice, session alive |
+| Decoder init failure | same on viewer | codec renegotiation or host JPEG fallback |
+| Driver reset | disable/re-enable device mid-session (manual) | re-init or software fallback, session survives |
+| No HW at all | force software | SW H.264/JPEG path meets its own latency class |
+| Hybrid GPU | laptop with iGPU+dGPU (manual) | encode on capture adapter; cross-adapter copy counted |
+
+### 9.5 Hybrid-GPU matrix (manual, per M8/M9)
+
+Record: adapter used for capture, adapter used for encode, whether a cross-adapter copy
+occurred, resulting encode p95. A silent cross-adapter copy is a **failure** of HW-3.
+
+### 9.6 Two-machine LAN procedure (L7)
+
+1. Wired Gigabit switch, both machines idle otherwise; record NIC link speed.
+2. Host release build; viewer release build; same commit.
+3. 1080p30 for 10 minutes with a mix of static text, scrolling, and video playback.
+4. Collect: bench line output on viewer, host status file, CPU/GPU samples, offset jitter.
+5. Pass: SPEC §12.7 HW-6/HW-9 + 10-minute stability; record date, OS versions, hardware, commit.
+
+### 9.7 Reporting rules
+
+- State platform, OS build, GPU model/driver, build profile, commit, and whether the run was
+  loopback or two-machine.
+- "Hardware accelerated" requires the encoder name from a probe in the same run.
+- "Zero-copy"/tier claims follow §9.3 exactly; marketing wording is not evidence.
+- JPEG/TCP v1.0 numbers must remain reproducible after media changes (regression row).

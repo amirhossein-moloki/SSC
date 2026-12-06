@@ -195,7 +195,7 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ## ADR-016 — M3 transport dependencies (crypto helpers + async TLS stack)
 
-- **Status:** Proposed (2026-12-06) — required to start M3; no Accepted decision changes
+- **Status:** Accepted (2026-12-06; M3 gate passed — implemented and verified in `ssc-net`)
 - **Context:** `ARCHITECTURE.md` §10 budgets `tokio`, `tokio-rustls`, `rustls`, `rcgen` and
   `tracing*` for transport, but the M3 acceptance needs two helpers not listed there:
   SHA-256 for the certificate fingerprint (SPEC FR-H1) and PEM parsing of the stored cert
@@ -207,10 +207,218 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
   nonces (OS CSPRNG, already in the tree via rcgen); no hand-rolled RNG. No other new crates are
   introduced.
 - **Consequences:** Dependency surface stays within common rustls ecosystem crates; all are
-  already inspected/license-compatible (MIT/Apache-2.0). This ADR becomes Accepted at the M3
-  gate if no objection is raised.
+  already inspected/license-compatible (MIT/Apache-2.0). Accepted at the M3 gate (2026-12-06)
+  after the transport and fingerprint tests passed.
 
-## Proposed / open
+---
 
-_(none yet — agent appends `Proposed` ADRs here only when an Accepted decision is found to be
-unworkable, with context and the conflict clearly stated.)_
+## ADR-017 — Hardware-first video: H.264 with hardware encode/decode (supersedes ADR-004)
+
+- **Status:** Proposed (2026-12-06) — supersedes ADR-004 only after acceptance and the M8 gate
+- **Context:** v1.0 ships JPEG-per-frame. Measured on this machine: 26 Mbit/s (packaged smoke) to
+  69 Mbit/s (mock bench), encode 19–30 ms/frame at 1080p, CPU-only. This misses NFR-3
+  (2–8 Mbit/s) and wastes NIC/CPU headroom. The product goal is interactive remote control, where
+  H.264 low-latency hardware encode is the industry baseline.
+- **Decision:** Media v2 video codec is **H.264 baseline/main profile**, encoded and decoded by
+  hardware when available (NVENC, AMF, oneVPL, VideoToolbox, VA-API), with a software fallback
+  (OpenH264-class). JPEG remains the **default and fallback codec** until the M8/M9 gates pass;
+  at that point H.264 becomes the negotiated primary and JPEG remains selectable for peers that
+  do not support v2. HEVC and AV1 are explicitly out of the Media v2 scope (see Alternatives).
+- **Alternatives considered:**
+  - *HEVC/H.265* — better compression, but fragmented patent pools and uneven hardware decode
+    support on Linux/older viewers; rejected for the first accelerated version.
+  - *AV1* — hardware encode only on the newest GPUs and software SVT-AV1 is too heavy for the
+    existing CPU budget at 1080p30; rejected for v1.1, candidate later.
+  - *VP9* — browser-oriented, poor hardware encode coverage on Windows/Linux desktop GPUs.
+  - *Stay JPEG* — status quo only; does not meet NFR-3 and cannot use hardware.
+- **Performance implications:** target encode 2–5 ms/frame hardware, 4–10 Mbit/s at 1080p30,
+  no B-frames, GOP 1–2 s with IDR on join/recovery. Software fallback keeps the v1.0 latency
+  class. Resolution downscale before dropping quality below 50 (needs a GPU scaler in the
+  accelerated path).
+- **Security implications:** transport/Auth unchanged. Adds decoder attack surface → the decoder
+  path is fuzzed (TESTING §9) and still never receives plaintext (TLS inside QUIC per ADR-018).
+  No pixel/key logging changes.
+- **Cross-platform implications:** capability detection is per adapter, not per GPU name
+  (ADR-019/020). Hybrid-GPU laptops must encode on the capturing adapter to avoid a
+  cross-adapter copy that can be slower than software.
+- **Licensing implications:** H.264 is patent-encumbered; distribution is gated by ADR-022.
+  Dev/internal builds may use it before the gate.
+- **Migration strategy:** protocol v2 negotiates `codec` and capability bits (ADR-018). Sessions
+  between v1.0 peers keep JPEG over TCP unchanged. Rollback = force `codec=jpeg`; the JPEG
+  pipeline is never removed.
+
+## ADR-018 — Media transport v2: secured datagram media + capability negotiation (partially supersedes ADR-003)
+
+- **Status:** Proposed (2026-12-06) — ADR-003 remains Accepted for v1.0 and all v1 peers
+- **Context:** v1.0 multiplexes audio, video, control, and input on one TCP stream. TCP
+  head-of-line blocking means one stalled video segment delays audio and input (already flagged
+  in ADR-003 Consequences). Media v2 also needs a capability handshake (codecs, HW flags,
+  resolution) that v1 `Hello` does not carry.
+- **Decision:** `protocol_version 2` with two channels:
+  1. **Control channel:** the existing TLS 1.3 TCP connection on port 47600 — handshake,
+     pairing code, `InputBatch`, `PerfReport`/`PerfAdjust`, `Goodbye`. Unchanged security model
+     (ADR-005/016), so auth and lockout behavior is preserved.
+  2. **Media channel:** **QUIC (quinn)** with TLS 1.3, using the same self-signed certificate and
+     TOFU/pin fingerprint verification, carrying video and audio as unreliable datagrams
+     (application-level NACK/IDR-on-loss for video; redundancy/FEC for audio). QUIC is chosen
+     because it is the only widely supported Rust transport that keeps **TLS 1.3 mandatory**
+     (AGENTS §6) without hand-rolled crypto; DTLS 1.3 bindings are not mature enough for v1.1.
+  `Hello`/`HelloAck` gain a versioned `MediaCaps` extension (codec list, HW encode/decode flags,
+  max width/height, zero-copy tier) and the host selects an intersection. Media starts only
+  after `AuthResult{ok}`.
+- **Alternatives considered:**
+  - *Keep one TCP stream* — zero work, keeps HOL blocking; rejected as the long-term model.
+  - *Two TCP connections* — no help: each still HOL-blocks internally; video would still stall
+    audio only if shared.
+  - *UDP + DTLS 1.3* — matches the "TLS mandatory" rule but Rust DTLS 1.3 support is immature
+    and cert pinning would need a custom verifier for a second stack.
+  - *WebRTC/SRTP* — heavy stack (ICE/SDP), solves NAT traversal we do not need (ADR-002).
+- **Performance implications:** removes cross-media HOL blocking; adds a second handshake
+  (amortized once per session); datagram loss handling makes recovery explicit instead of
+  invisible TCP retransmit stalls.
+- **Security implications:** both channels must be TLS 1.3 with the same pinned fingerprint and
+  the same session authorization; media datagrams are accepted only after auth and only for the
+  authenticated peer address. Replay/injection protection comes from QUIC's TLS 1.3 record layer.
+  No plaintext mode, no fallback to plain UDP.
+- **Cross-platform implications:** QUIC/UDP firewall rules differ from TCP 47600 (one UDP port,
+  ephemeral); README/firewall guidance must be updated at implementation time.
+- **Licensing implications:** none beyond the existing rustls/quinn (MIT/Apache-2.0).
+- **Migration strategy:** peers negotiate v2 in `Hello`; v1 peers fall back to v1 TCP/JPEG.
+  Protocol bump follows AGENTS §8 (golden fixtures + round-trip tests in the same commit).
+  This ADR must be Accepted before any transport code is written.
+
+## ADR-019 — Capture adapters and GPU surface ownership
+
+- **Status:** Proposed (2026-12-06) — extends ADR-015; v1.0 WGC path retained as fallback
+- **Context:** v1.0 Windows capture uses `windows-capture` 1.5 (WGC) and copies every frame to
+  a CPU `Vec<u8>`. That copy makes GPU-resident encoding impossible. macOS/Linux backends are
+  compile-gated and unverified.
+- **Decision:** introduce a `CaptureSurface` abstraction that hands out platform surfaces:
+  - **Windows:** `IDXGIOutputDuplication` (Desktop Duplication) as the primary accelerated
+    source, yielding a `ID3D11Texture2D` in GPU memory; evaluate WGC interop (`IDirect3DSurface`
+    → `ID3D11Texture2D`) as an alternative; the existing WGC→CPU path stays as fallback for
+    protected/unsupported content and for v1 compatibility.
+  - **macOS:** ScreenCaptureKit `SCStream` delivering `CMSampleBuffer` with an
+    IOSurface-backed `CVPixelBuffer` (no readback for encode).
+  - **Linux:** PipeWire ScreenCast portal (`org.freedesktop.portal.ScreenCast`) with DMA-BUF
+    fds on Wayland/compositors that support it; X11 `XShm` CPU path as the verified fallback.
+  Encoders must consume the surface on the same adapter that produced it; a cross-adapter
+  copy is an explicit, measured fallback, never a silent one.
+- **Alternatives considered:** keep `windows-capture`/`scap` (no texture exposure), GStreamer
+  pipelines (large dependency and plugin surface), FFmpeg libavdevice (licensing/build weight).
+- **Performance implications:** removes the per-frame ~8 MB readback at 1080p on Windows and
+  macOS; enables T1/T2 zero-copy tiers (ADR-020).
+- **Security implications:** capture permission flows unchanged (macOS TCC, portal consent).
+  Surface handles must not cross the trust boundary; only encoded packets leave the process.
+- **Cross-platform implications:** three independent adapters; the public trait stays
+  OS-neutral. Wayland capture without the portal remains unsupported.
+- **Licensing implications:** WGC/DXGI/SCK/PipeWire are OS APIs, no new codec licensing.
+- **Migration strategy:** add `CaptureSurface` beside `CaptureSource`; `ssc-cli capture-test`
+  gains a `--surface` probe that reports the surface kind and copy count. JPEG path continues
+  to use the CPU `Frame` until M8 proves the accelerated path.
+
+## ADR-020 — GPU rendering and the near-zero-copy policy
+
+- **Status:** Proposed (2026-12-06)
+- **Context:** v1.0 renders JPEG through the WebView canvas (`createImageBitmap` + `drawImage`).
+  That path has no frame pacing, at least one full-frame upload per frame, and compositor-added
+  latency. "Zero-copy" is frequently claimed loosely; this ADR defines measurable tiers.
+- **Decision:**
+  - **Tier definitions** (copy counts are per frame, measured by instrumentation):
+    - **T0** — CPU readback + CPU decode + upload to renderer (v1.0 baseline).
+    - **T1** — GPU-resident encode input (no capture readback); decoded frame may still be
+      copied to the renderer.
+    - **T2** — GPU-resident decode→present (no readback, no CPU upload).
+  - **Renderer:** the video plane moves to a **wgpu** surface (single API over D3D12/Vulkan/
+    Metal) with per-OS zero-copy interop where the API allows it (D3D11/D3D12 shared textures,
+    IOSurface/Metal, DMA-BUF→Vulkan external memory). Platform-native swap chains remain the
+    fallback when interop is unavailable. The WebView keeps the application UI only.
+  - **Policy:** near-zero-copy is a requirement per platform tier, not a marketing claim.
+    README/SPEC may only state the tier that measurement proves on that platform.
+- **Alternatives considered:** WebView `<video>`/MSE (buffering, latency), canvas 2D (copies,
+  no pacing), three bespoke native renderers only (fastest, 3× maintenance), wgpu only (best
+  portability, weakest interop).
+- **Performance implications:** T2 removes the largest remaining CPU cost (YUV→RGB + upload)
+  and one to two frames of compositor delay.
+- **Security implications:** renderer must not bypass session state; decoded frames are never
+  logged. Shader/driver bugs are process-local (no new network surface).
+- **Cross-platform implications:** Windows and macOS can reach T2; Linux X11 realistically T1,
+  Wayland DMA-BUF T2 is research. Copy counts are documented per platform in ARCHITECTURE §13.
+- **Licensing implications:** wgpu (MIT/Apache-2.0) and OS APIs only; no codec licensing here.
+- **Migration strategy:** implement the renderer behind the existing viewer state machine;
+  keep the WebView canvas as the fallback renderer until the GPU path passes the M8/M9
+  benchmarks.
+
+## ADR-021 — Narrow `unsafe` FFI exception for vendor media SDKs
+
+- **Status:** Proposed (2026-12-06) — amends AGENTS §7 for one new crate only
+- **Context:** AGENTS §7 requires `#![forbid(unsafe_code)]` in all crates. NVENC, AMF, oneVPL
+  and VA-API are C APIs with no complete safe Rust wrapper; VideoToolbox/D3D interop also needs
+  FFI. (Note: ADR-010 is the dependency-budget rule; the unsafe ban lives in AGENTS §7 and the
+  crate attributes — this ADR targets the latter.)
+- **Decision:** keep `#![forbid(unsafe_code)]` everywhere except a new crate **`ssc-media-hw`**
+  (and its `windows`/`apple`/`linux` submodules, if split). Rules:
+  1. `unsafe` is allowed only in `*_sys.rs`-style modules that wrap one vendor API; every block
+     has a `// SAFETY:` comment stating the contract.
+  2. Public API of `ssc-media-hw` is safe Rust; no raw handles escape.
+  3. `ssc-core`, `ssc-net`, `ssc-capture`, `ssc-audio`, `ssc-input`, `ssc-cli`, and the Tauri
+     app stay `forbid(unsafe_code)`.
+  4. Prefer a maintained safe-wrapper crate when one exists; writing our own FFI requires a
+     review note in the task.
+  5. Memory-safety CI: Linux job runs the media tests under AddressSanitizer where the driver
+     allows it; FFI tests are feature-gated so CI without GPUs still compiles them.
+- **Alternatives considered:** no unsafe (rules out all vendor SDKs), external all-in-one
+  crates (still unsafe inside, but shifts the burden — acceptable where mature), C helper
+  subprocess (latency and packaging cost).
+- **Performance/security implications:** FFI boundary is the main memory-safety risk; the
+  module isolation and contracts keep it reviewable. No change to network security.
+- **Migration strategy:** crate lands empty in M8-T1; adapters are added one vendor at a time.
+
+## ADR-022 — H.264 licensing gate before distribution
+
+- **Status:** Proposed (2026-12-06) — decision required before any installer ships with H.264
+- **Context:** H.264/H.265 are covered by patent pools (MPEG LA / Access Advance / Via LA).
+  Shipping an encoder or decoder in a distributed binary can create royalty obligations. The
+  project currently ships JPEG only, which has no comparable pool.
+- **Decision:** no public installer includes H.264 code until a documented licensing position
+  exists. Options to evaluate (with legal input, not engineering guesswork):
+  1. **OS-provided codecs only** — use Media Foundation / VideoToolbox / VA-API and rely on the
+     platform vendor's licensing (still needs verification per OS and per jurisdiction).
+  2. **Cisco OpenH264 binary** — Cisco covers the binary it distributes; **self-built binaries
+     are not covered** and shipping one may create obligations.
+  3. **Commercial pool license** — cost/scale unknown for a free LAN app.
+  4. **Ship JPEG (+ AV1 later) publicly, H.264 only in self-built/dev builds** — safest
+     distribution posture; bandwidth target then depends on AV1 hardware reach.
+  The choice is recorded as this ADR's final status before M9 packaging.
+- **Security implications:** none.
+- **Migration strategy:** the codec negotiation (ADR-017/018) makes the shipped codec set a
+  build/feature decision, so the licensing outcome does not force an architecture change.
+
+## ADR-023 — Viewer presentation clock and A/V synchronization
+
+- **Status:** Proposed (2026-12-06)
+- **Context:** v1.0 has host-clock stream timestamps and a viewer jitter buffer, but video
+  renders on arrival while audio plays through cpal. Measured "A/V stream skew" is timestamp
+  skew, not presentation sync (PROGRESS In-flight note). With H.264 the decode/render pipeline
+  gets longer and a real presentation scheduler becomes necessary.
+- **Decision:** the viewer runs an **audio-master presentation clock**:
+  - Audio playout position is the reference; video frames are presented when their host
+    timestamp maps to that position (offset estimated once per session via the handshake).
+  - Drift correction: skip/hold at most 2 video frames per correction; audio rate nudged
+    ≤ 0.5% only if the buffer approaches its limits.
+  - Target presentation offset ≤ 40 ms (tighter than the 80 ms stream-skew budget), verified
+    by instrumentation; renderer timestamps recorded per frame.
+- **Alternatives considered:** video-master clock (audio glitches under video stalls), no
+  scheduler (status quo, acceptable only for JPEG-on-arrival), external sync (not available
+  on LAN-only desktop apps).
+- **Security implications:** none.
+- **Migration strategy:** scheduler lands behind a flag in M9; v1.0 behavior remains the
+  fallback if the clock estimate is unstable.
+
+---
+
+## Open decisions (summary)
+
+- ADR-017…ADR-023 are **Proposed**; none may be implemented before acceptance.
+- Cross-cutting gates before implementation: H.264 licensing (ADR-022), QUIC transport choice
+  (ADR-018), renderer strategy (ADR-020), and the `ssc-media-hw` unsafe exception (ADR-021).

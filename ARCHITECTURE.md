@@ -1,6 +1,8 @@
 # SSC — Technical Architecture
 
-> **Status:** v1.0 — aligned with `SPEC.md` v1.0 and `DECISIONS.md` ADR-001…ADR-012.
+> **Status:** v1.0 as-built (verified on Windows where `PROGRESS.md` records it) + **v1.1 target
+> media architecture** (§13–§14, gated by Proposed ADR-017…ADR-023). Sections §1–§12 describe
+> the shipped v1.0; nothing in §13 is implemented.
 > **Audience:** the implementing agent and any human maintainer.
 
 ---
@@ -12,8 +14,8 @@
 │                                            │        │                                            │
 │  ┌─────────┐   ┌──────────┐   ┌─────────┐  │  TCP   │  ┌─────────┐   ┌─────────┐   ┌──────────┐  │
 │  │ Capture │──▶│ Encoder  │──▶│ Session │──┼──TLS──▶│  │ Session │──▶│ Decoder │──▶│ Renderer │  │
-│  │ (video) │   │ (JPEG)   │   │ (net)   │  │ 47600  │  │ (net)   │   │ (JPEG)  │   │ (winit/  │  │
-│  └─────────┘   └──────────┘   │         │  │        │  │         │   └─────────┘   │  webview)│  │
+│  │ (video) │   │ (JPEG)   │   │ (net)   │  │ 47600  │  │ (net)   │   │ (JPEG)  │   │ (WebView │  │
+│  └─────────┘   └──────────┘   │         │  │        │  │         │   └─────────┘   │  canvas) │  │
 │  ┌─────────┐   ┌──────────┐   │         │  │        │  │         │   ┌─────────┐   └──────────┘  │
 │  │ Audio   │──▶│ Opus enc │──▶│         │  │        │  │         │──▶│ Audio   │                 │
 │  │ loopback│   └──────────┘   │         │◀─┼────────┼──│ Input   │   │ out     │                 │
@@ -23,6 +25,10 @@
 │                               └─────────┘  │        │                                            │
 └────────────────────────────────────────────┘        └────────────────────────────────────────────┘
 ```
+
+v1.0 media is JPEG-per-frame over one TLS/TCP stream; the WebView is both decoder and renderer
+(`winit` is not used). The v1.1 target separates control (TCP/TLS) from media (QUIC/TLS
+datagrams) and moves video to hardware codecs and a GPU surface (§13).
 
 Both roles run the **same binary** (`ssc-app`, Tauri 2). A headless CLI (`ssc-cli`) exposes the
 same core crates for testing and benchmarking.
@@ -108,8 +114,10 @@ One TCP connection per session, TLS 1.3 (rustls). All application messages are l
 
 ### Encoding and adaptation
 
-- Video: capture BGRA → JPEG (`jpeg-encoder`, quality 50–85). Quality and fps adapt from
-  `PerfReport`: high rtt or low render fps ⇒ lower quality first, then fps (floor 15).
+- Video (v1.0): capture BGRA → JPEG (`jpeg-encoder`, quality 50–85), BGRA consumed directly.
+  Quality and fps adapt from `PerfReport`: high rtt or low render fps ⇒ lower quality first,
+  then fps (floor 15). v1.1 replaces the codec behind the same stage boundary (ADR-017); the
+  transport never sees codec-specific types.
 - Audio: Opus 48 kHz, stereo, 96 kbps CBR, 20 ms frames, DTX off (loopback music).
 - Timing: every frame carries `capture_ts_us` + `frame_id`; the pipeline logs each hop so latency
   is measurable (see §8). Audio pacing is driven by the jitter buffer clock; video renders on arrival.
@@ -181,6 +189,24 @@ Exact per-OS paths via Tauri's path API; never hardcode.
 
 Any substitution must be recorded as a new ADR before merging.
 
+### 10.1 v1.1 candidate dependencies (NOT yet in the budget)
+
+Listed only so reviewers see the shape of ADR-017…ADR-023; none may be added until the
+corresponding ADR is Accepted:
+
+| Crate / binding | Use | Gate |
+|---|---|---|
+| `quinn` (QUIC) | media transport with TLS 1.3 | ADR-018 |
+| `wgpu` | GPU video surface / YUV shader | ADR-020 |
+| `windows` (Win32/DXGI/D3D11/D3D11VA) | capture surface, decode, present | ADR-019/020 |
+| `windows-capture` current version | WGC fallback (already in tree) | ADR-015 |
+| `nvenc`/`cudarc`, `amf` bindings, `onevpl`/`vpl` bindings | HW encode | ADR-017/021 |
+| `openh264` | software H.264 encode/decode | ADR-017/022 |
+| Objective-C bindings (`objc2-*`) | ScreenCaptureKit, VideoToolbox, Metal | ADR-019/020/021 |
+| VA-API bindings + PipeWire/portal crates | Linux capture/decode | ADR-019/020/021 |
+
+Each entry must state license, maintenance status, and whether a safe wrapper exists (ADR-021).
+
 ## 11. Failure and degradation matrix
 
 | Failure | Behavior |
@@ -192,6 +218,11 @@ Any substitution must be recorded as a new ADR before merging.
 | Host CPU saturation | lower quality → lower fps (floor 15) → drop audio? no; audio has priority over video quality |
 | Injection permission denied (mac) | surface actionable dialog on Host; input disabled until granted |
 | Malformed message | parser returns error → `Error(PROTOCOL)` → clean disconnect; no panic |
+| (v1.1) HW encoder probe/init fails | log capability, demote one tier, notify viewer once; session continues |
+| (v1.1) HW decoder init fails | request software codec via `MediaCaps` renegotiation; if impossible, host switches codec/JPEG |
+| (v1.1) Cross-adapter capture/encode | measured copy, or demote to software encode; logged explicitly, never silent |
+| (v1.1) Driver reset / device removed mid-session | encoder re-init on a new device; if that fails, software fallback + notice |
+| (v1.1) QUIC media channel blocked by firewall | control channel stays up; retry, then fall back to v1 TCP/JPEG with a notice |
 
 ## 12. Cross-cutting conventions
 
@@ -199,3 +230,164 @@ Any substitution must be recorded as a new ADR before merging.
 - All public protocol structs live in `ssc-core::protocol` with serde derives and golden tests.
 - Every crate has a README stub explaining its responsibility in ≤ 5 lines.
 - Code identifiers, comments, commits, and docs: **English** (ADR-012).
+
+---
+
+## 13. Target media architecture (v1.1 — designed, not implemented)
+
+> Gate: every subsection here depends on Proposed ADR-017…ADR-023. Nothing in §13 is verified
+> on any platform. Tier and copy claims are **targets** until `PROGRESS.md` records measurements.
+
+### 13.1 Layering
+
+```
+ssc-app (UI, session coordinator, role logic)
+  ├─ ssc-view      NEW: decode + present state machine, presentation clock
+  ├─ ssc-render    NEW: wgpu surface, YUV shaders, per-OS interop
+  ├─ ssc-net       EXTENDED: v2 handshake + MediaCaps, TCP control, QUIC media
+  ├─ ssc-media-hw  NEW (only crate allowed `unsafe`): vendor encoder/decoder bindings
+  ├─ ssc-capture   EXTENDED: CaptureSurface trait (GPU handles) beside CaptureSource (CPU)
+  ├─ ssc-audio     unchanged (Opus + jitter); playback feeds the presentation clock
+  └─ ssc-core      EXTENDED: protocol v2 structs, MediaCaps, codec ids
+```
+
+`ssc-media-hw` exposes only safe traits (`VideoEncoder`, `VideoDecoder`, `EncoderCaps`) defined
+in `ssc-core`/`ssc-media-hw`; raw handles never cross crate boundaries (ADR-021).
+
+### 13.2 Capture adapters (host)
+
+| OS | Primary (v1.1) | Surface | Fallback |
+|---|---|---|---|
+| Windows | `IDXGIOutputDuplication` → `ID3D11Texture2D` | D3D11 texture, same adapter as encoder | WGC→CPU (`windows-capture`, v1.0 path) |
+| macOS | ScreenCaptureKit `SCStream` | IOSurface-backed `CVPixelBuffer` | same API, CPU readback for software codec |
+| Linux | PipeWire ScreenCast portal (DMA-BUF) | DRM-PRIME fd → VA-API surface | X11 `XShm` CPU buffer → upload |
+
+Adapter rules: enumerate outputs with their adapter LUID; create encoder/decoder on that LUID;
+never silently cross adapters. `CaptureSurface` carries `{kind, width, height, adapter_id,
+frame_id, capture_ts_us}`.
+
+### 13.3 Encoder abstraction (host)
+
+```
+trait VideoEncoder {
+    fn caps() -> EncoderCaps;                  // codec, profile, max res, tier
+    fn encode(&mut self, surface: &Surface) -> Vec<Packet>; // IDR on demand
+}
+```
+
+- Probe order: NVENC → AMF → oneVPL → VideoToolbox → VA-API → software (OpenH264-class).
+- Probe = create session with real parameters + encode 1 synthetic frame + verify output; a
+  name match is not evidence (SPEC §12.2).
+- Parameters: H.264 baseline/main, no B-frames, low-latency 1-in-1-out, GOP 1–2 s, IDR on
+  join/loss, CBR or capped VBR 4–10 Mbit/s at 1080p, GPU scaler for downscaling.
+- The zero-copy requirement binds surface type to encoder input type; unsupported combinations
+  demote to a CPU upload (measured, logged).
+
+### 13.4 Decoder and presenter (viewer)
+
+- Decoders: D3D11VA, VideoToolbox, VA-API, software. Same probe discipline; caps exchanged.
+- Presenter (`ssc-render`): wgpu surface; imports decoded frames through per-OS interop:
+  - Windows: shared NT handle (`ID3D11Texture2D` → D3D12/Vulkan external memory where supported,
+    otherwise `ID3D11VideoProcessor` + DXGI swap chain).
+  - macOS: `CVMetalTextureCache` from `CVPixelBuffer` (zero copy).
+  - Linux: VA surface → DMA-BUF export → Vulkan external memory (Wayland); X11 path uploads
+    decoded RGBA (one copy).
+- YUV→RGB, range and BT.709 correction happen in the fragment shader (GPU), not on CPU.
+- Present on arrival (JPEG) or on the presentation clock (ADR-023).
+
+### 13.5 Transport (protocol v2)
+
+- Control: existing TLS 1.3 TCP, port 47600 — handshake (with `MediaCaps`), code auth, input,
+  perf messages, goodbye.
+- Media: QUIC/TLS 1.3, same certificate + pin verification, only after `AuthResult{ok}`:
+  video datagrams (NACK, IDR-on-loss), audio datagrams (redundancy/FEC), viewer feedback.
+- Protocol version bump per AGENTS §8: golden fixtures for v2 messages, v1 parsing retained,
+  `Hello` carries `protocol_version` and optional `MediaCaps` (v1 peers ignore/refuse media v2).
+- Firewall: one TCP and one UDP port; README updated at implementation time.
+
+### 13.6 Capability negotiation
+
+```
+Hello{v2, MediaCaps{codecs[], hw_encode[], hw_decode[], max_w, max_h, tier}}
+HelloAck{v2, MediaCaps}
+  → host picks: codec = first common, HW if both flagged, tier = min(both)
+  → any probe/init failure after negotiation: one-step demotion + PerfAdjust note
+```
+
+No configuration is chosen by GPU name; only by probed capability. If the intersection is empty
+(no common codec), the session degrades to v1 JPEG or fails with a readable error — never
+silently.
+
+### 13.7 A/V synchronization
+
+Audio playout position is the master clock (ADR-023). Video frames are presented when their
+host timestamp maps onto that position; offset estimated at session start, refined slowly.
+Drift correction skips/holds ≤ 2 frames; audio rate nudges ≤ 0.5% only near buffer limits.
+Stream skew (host timestamps) remains a separate, reported metric.
+
+### 13.8 Copy tiers and claims
+
+- Tier T0/T1/T2 are defined in SPEC §12.3. ARCHITECTURE and README may state only the tier
+  measured on that platform, with the date and hardware in `PROGRESS.md`.
+- Expected (to be proven): Windows T1 certain, T2 likely; macOS T1 certain, T2 likely;
+  Linux T1 on X11, T2 only if Wayland DMA-BUF import works on the target compositor.
+- Literal "zero-copy" is not a claim this project makes; copies are counted per frame and
+  exposed by the benchmark.
+
+### 13.9 Threading model (v1.1)
+
+- Capture callback thread → surface queue (depth 1, drop-oldest).
+- Encoder owns a GPU context on its own thread; never on tokio workers.
+- Decoder + presenter on the viewer render thread; audio callback is never blocked by video.
+- Vendor SDK calls are serialized per device; no FFI call from async tasks.
+
+### 13.10 Security invariants (unchanged)
+
+TLS 1.3 on both channels, pinning/TOFU, code auth before media, input gate, ReleaseAll,
+no pixel/key/code logging, no telemetry. Hardware acceleration never bypasses any of these.
+
+### 13.11 Open research items
+
+1. WGC texture interop from the current crate path (or replace with DD).
+2. QUIC datagram + cert pinning ergonomics with `quinn` (custom verifier).
+3. wgpu external-memory import maturity per backend; fallback cost.
+4. Wayland DMA-BUF import across compositors and NVIDIA.
+5. VideoToolbox low-latency tuning on Intel Macs (if supported at all).
+
+---
+
+## 14. Migration, compatibility, and doc/code consistency
+
+### 14.1 Phases
+
+- **Phase 0 (this update):** docs + Proposed ADRs only. No code.
+- **Phase 1 (M8):** Windows proof of concept — capability probe, DD/WGC surface, HW H.264
+  encode/decode, GPU present, copy instrumentation; JPEG fallback preserved; loopback bench.
+- **Phase 2 (M9):** macOS/Linux adapters, QUIC media, presentation clock, two-machine LAN,
+  licensing gate, packaging.
+- Any phase failing its gate stops there; v1.0 behavior remains the default.
+
+### 14.2 Compatibility
+
+| Peer A | Peer B | Result |
+|---|---|---|
+| v1.0 | v1.0 | JPEG/TCP, unchanged |
+| v1.1 | v1.0 | negotiate v1 for that session (JPEG/TCP) |
+| v1.1 | v1.1 | v2 media if capabilities intersect; else v1 |
+
+Protocol changes follow AGENTS §8 (version bump + fixtures + parsing retained).
+
+### 14.3 Rollback
+
+Every acceleration choice has a runtime override (env/CLI) to force the next tier down and a
+build-time feature to exclude a vendor path. JPEG is never removed.
+
+### 14.4 Known doc/code corrections made in this update
+
+1. Windows capture is **WGC via `windows-capture`** (ADR-015), not raw DXGI Desktop Duplication
+   — corrected in SPEC §7 and README.
+2. v1.0 renderer is the **WebView canvas**; `winit` was never used — corrected in §1.
+3. `bench` prints human-readable lines, not JSON — corrected in TESTING §4.
+4. NFR-3 (2–8 Mbit/s) is **not met** by v1.0 JPEG (26–69 Mbit/s measured) — SPEC NFR-3 now
+   records this and makes it a v1.1 acceptance criterion.
+5. ADR-016 remained `Proposed` after the M3 gate — now `Accepted` with its original date.

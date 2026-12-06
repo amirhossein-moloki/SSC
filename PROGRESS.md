@@ -10,12 +10,12 @@
 
 | Item | State |
 |---|---|
-| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked); M4 remote input verified on Windows (T1–T6; T7/T8 env-blocked); M5 system audio verified on Windows (T1, T4–T8; T2/T3 env-blocked); M6 product UI verified on Windows (T1–T6; T7 3-OS env-blocked) |
-| Current milestone | v1.0 sign-off — M7 Windows packaging verified locally; macOS/Linux installers are CI-only (environment-blocked here) |
-| Code in repo | Workspace, 8 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri Host/Viewer app (screens + `ssc://remote` frame route), TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust, FR-R1 reconnect (CLI + app), remote input pipeline, system-audio loopback + Opus + jitter + playback, product UI (start screen, host disconnect/block, settings persistence, tray, user-readable errors, viewer badge/fullscreen) |
+| Phase | v1.0 shipped and verified on Windows (M0–M7; env-blocked rows listed per milestone). **v1.1 media track: documentation + Proposed ADRs only — no code started** |
+| Current milestone | v1.0 sign-off complete for Windows; next track M8 (Media v2 Windows PoC) is **blocked on ADR-017–021 and 023 acceptance** plus GPU/OS test hardware; ADR-022 must be resolved before M9 packaging |
+| Code in repo | Unchanged since v1.0: workspace, 8 crates, wire protocol v1, Windows WGC capture, JPEG video, TLS/TCP transport, Tauri Host/Viewer, input pipeline, WASAPI/Opus audio |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` |
-| Active blocker | None for local dev; cross-OS CI requires a GitHub remote (user-owned) |
+| Active blocker | No GitHub remote (CI artifacts); no non-Windows machine; no multi-vendor GPU set; H.264 licensing unresolved |
 
 ## Milestone status
 
@@ -29,7 +29,8 @@
 | M5 | Audio loopback | 🟨 T1, T4–T8 ✅ (Windows); T2/T3 env-blocked | `ssc-audio` crate (WASAPI loopback, resample, Opus CBR 96k, jitter 60–120 ms, cpal playback) wired into CLI + app sessions with `AUDIO_UNAVAILABLE`; real loopback 279 frames/8 s; app↔CLI audio both directions; release bench A/V stream skew p50 45 ms; 15 audio tests; 74 workspace tests green |
 | M6 | Product UI | 🟨 T1–T6 ✅ (Windows); T7 3-OS env-blocked | Start screen, host disconnect/block + code rotation, viewer badge/fullscreen, settings persistence, tray menu, user-readable failure mapping; all paths exercised in the release app (`out/m6/*.png`, status logs) |
 | M7 | Packaging | 🟨 Windows ✅ (MSI+NSIS built, NSIS install smoke passed); mac/linux CI-only | Version 1.0.0, bundle config + icons, `bundle` CI job (msi/dmg/appimage), README (install/firewall/limitations), permission guidance strings; local `cargo tauri build` produced MSI 4.34 MiB + NSIS 2.99 MiB; installed-NSIS host → CLI viewer smoke 102 frames/4 s, clean uninstall |
-| M8 | Post-MVP backlog | ⬜ Not planned | — |
+| M8 | Media v2: validation + Windows PoC | ⬜ Planned (docs only) | ADR-017…023 Proposed; SPEC §12, ARCHITECTURE §13/14, TASKS M8-T1…T12 written. **No code.** Blocked on ADR acceptance + GPU hardware |
+| M9 | Media v2: cross-platform + LAN | ⬜ Planned | Task list written (M9-T1…T12); depends on M8 gate and mac/Linux hardware |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
 
@@ -37,19 +38,42 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 | File | State | Notes |
 |---|---|---|
-| SPEC.md | ✅ v1.0 | MVP = video + control + audio; LAN only |
-| ARCHITECTURE.md | ✅ v1.0 | Protocol, pipelines, failure matrix |
-| ROADMAP.md | ✅ v1.0 | M0–M7 MVP, M8 backlog |
-| TASKS.md | ✅ living | M0–M6 ticked (env-blocked rows noted); M7 queue next |
-| DECISIONS.md | ✅ living | ADR-001…ADR-012 Accepted; version pins recorded |
-| TESTING.md | ✅ v1.0 | Layers L1–L6, manual matrix |
+| SPEC.md | ✅ v1.0 + v1.1 addendum | v1.0 scope shipped; §12 hardware-first/zero-copy targets marked Target/Research |
+| ARCHITECTURE.md | ✅ v1.0 + target §13/14 | §1–§12 as-built; §13 target media architecture; §14 migration + doc corrections |
+| ROADMAP.md | ✅ v1.0 + M8/M9 | M0–M7 shipped; M8/M9 media track planned; backlog unscheduled |
+| TASKS.md | ✅ living | M0–M7 history; M8/M9 media tasks added unchecked; D11–D15 doc tasks |
+| DECISIONS.md | ✅ living | ADR-001…016 Accepted (016 status corrected at M3 gate); ADR-017…023 Proposed |
+| TESTING.md | ✅ v1.0 + §9 | L1–L7; media benchmark contract §9 (planned, no tests exist yet) |
 | PROGRESS.md | ✅ | This file |
-| AGENTS.md | ✅ v1.0 | Agent operating contract |
+| AGENTS.md | ✅ v1.0 + §12 | Media architecture principles added to the operating contract |
+
+## Media v2 (v1.1) — designed, not implemented
+
+| Item | Status | Where |
+|---|---|---|
+| H.264 HW encode/decode, JPEG fallback | Designed (Proposed ADR-017) | SPEC §12.4, ARCHITECTURE §13.3–13.4 |
+| QUIC/TLS media channel + capability negotiation | Designed (Proposed ADR-018) | ARCHITECTURE §13.5–13.6 |
+| DXGI DD / WGC interop capture surfaces | Designed, feasibility partially unproven | ADR-019, ARCHITECTURE §13.2 |
+| wgpu + native present, T0/T1/T2 tiers | Designed (Proposed ADR-020) | SPEC §12.3, ARCHITECTURE §13.8 |
+| `ssc-media-hw` unsafe isolation | Policy proposed (ADR-021) | ARCHITECTURE §13.1 |
+| H.264 licensing | **Unresolved** (ADR-022) | blocks public installers |
+| Presentation clock / A/V sync ≤ 40 ms | Designed (ADR-023) | ARCHITECTURE §13.7 |
+| macOS SCK/VideoToolbox/Metal | Designed only — **no hardware here** | M9-T1…T3 |
+| Linux PipeWire/VA-API | Designed only — **no hardware here** | M9-T4…T5 |
+
+Nothing in this table is verified. The only verified media facts remain the v1.0 JPEG/TCP numbers
+in the verification log.
 
 ## Blockers
 
 1. **No GitHub remote** — CI matrix (win/mac/linux) and M7 cross-OS installers cannot run yet.
    Requires the user to create/attach a remote repository. Local Windows verification continues.
+2. **Media v2 has no validation hardware** — no macOS or Linux machine, and the GPU vendor mix
+   on this Windows machine has not been inventoried. NVENC/AMF/oneVPL, VideoToolbox and VA-API
+   paths cannot be marked verified without real hardware (M8-T5/T6, M9-T1…T5).
+3. **H.264 licensing unresolved** (ADR-022) — blocks any public installer containing H.264.
+4. **Media v2 ADRs are Proposed** — ADR-017, 018, 019, 020, 021, 023 must be Accepted before
+   any M8 code; ADR-022 (H.264 licensing) must be resolved before M9 packaging.
 
 ## Verification log
 
@@ -97,6 +121,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M7-T1 | `cargo tauri build` (tauri-cli 2.13.0, WiX 3.14 + NSIS 3.13 auto-downloaded/verified): MSI `SSC_1.0.0_x64_en-US.msi` 4.34 MiB (per-machine), NSIS `SSC_1.0.0_x64-setup.exe` 2.99 MiB (per-user). Blockers fixed: moved `ui/node_modules` out of `frontendDist`; identifier `.app` suffix → `com.ssc.desktop`; NSIS `installMode: currentUser` | `apps/ssc-app: cargo tauri build --bundles msi,nsis`; `out/m7-bundle.log` | ✅ (Windows) |
 | 2026-12-06 | M7-T6 | Packaged smoke: silent NSIS install exit 0 into `%LOCALAPPDATA%\SSC`; installed `ssc-app.exe` hosted on 47624 (status `state=listening`) → release CLI viewer 102 frames in 4.0 s (25.5 fps, 26.1 Mbit/s, p50 28 / p95 38 ms) → uninstaller `/S` exit 0, install dir removed | `out/m7/status-installed.log`, CLI output | ✅ (Windows) |
 | 2026-12-06 | Perf note | Bench fps is build-profile dependent: debug build encodes ~270–355 ms/frame (mock bench ≈3 fps) while the release build does 29.9 fps / p50 21 ms / p95 25 ms / 56 Mbit/s on the same machine | `bench --seconds 5 --mock` (debug vs release) | ℹ️ |
+| 2026-12-06 | Docs v1.1 | Hardware-first/zero-copy media track documented: SPEC §12 targets, ARCHITECTURE §13/14, ADR-017…023 Proposed, ROADMAP M8/M9, TASKS M8/M9, TESTING §9. No code changed; nothing claimed as verified | file diff | ✅ (documentation only) |
 
 ## Environment notes (for future sessions)
 
@@ -121,8 +146,15 @@ recorded per milestone: M2-T4/T6, M3-T11 (two-machine LAN), M4-T7/T8, M5-T2/T3, 
 (mac/Linux), M7-T2/T3/T6 (mac/Linux installers + smoke). The CI workflow (check + `bundle`
 jobs) is committed but has never run — there is no GitHub remote yet.
 
-Next session: attach a GitHub remote, let CI build the mac/linux artifacts, then run the
-two-machine LAN checklist (TESTING §5) on real hardware.
+**Media v2 / v1.1 (2026-12-06):** documentation and Proposed ADRs only. No source code, no new
+dependencies, no protocol change. M8/M9 tasks are unchecked and must not start until ADR-017–021
+and 023 are Accepted and the GPU/hardware inventory is known. The v1.0 default remains JPEG/TCP;
+nothing in the media track changes shipped behavior.
+
+Next session (v1.0 track): attach a GitHub remote, let CI build the mac/linux artifacts, then
+run the two-machine LAN checklist (TESTING §5) on real hardware.
+Next session (v1.1 track): obtain ADR decisions (especially H.264 licensing, ADR-022) and
+record the GPU inventory of this machine (adapter, driver, vendor) before starting M8-T2.
 
 Note: the bundle identifier is now `com.ssc.desktop` (the old `com.ssc.app` conflicts with the
 macOS `.app` extension). App data lives in `%APPDATA%\com.ssc.desktop`; leftover `com.ssc.app`

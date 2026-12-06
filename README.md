@@ -47,7 +47,7 @@ refused for the rest of that hosting run). The tray icon offers Start/Stop.
 
 | Capability | Windows | macOS 13+ | Linux |
 |---|---|---|---|
-| Screen capture | DXGI Desktop Duplication | ScreenCaptureKit (Screen Recording permission) | X11; **Wayland unsupported** (error shown in-app) |
+| Screen capture | Windows Graphics Capture (WGC) via `windows-capture` | ScreenCaptureKit (Screen Recording permission) | X11; **Wayland unsupported** (error shown in-app) |
 | Input injection | `SendInput` | `CGEvent` (Accessibility permission) | XTest on X11; Wayland not supported |
 | System audio | WASAPI loopback (silent desktop = no packets) | Not in v1.0 — shows `AUDIO_UNAVAILABLE`, video continues | Pulse/PipeWire monitor source; missing monitor → clear error |
 | Extra permissions | None | Screen Recording, Accessibility | None on X11 |
@@ -56,6 +56,16 @@ Security: TLS 1.3 with a self-signed certificate and TOFU fingerprint pinning;
 the pairing code is per-session, memory-only, constant-time compared; the host
 locks a peer out after repeated wrong codes. Input injection runs only while a
 session is authenticated, and every teardown path releases all held keys/buttons.
+
+## Roadmap — hardware media (v1.1, not shipped)
+
+v1.0 encodes each frame as JPEG in software and sends it over TLS/TCP. A planned v1.1 track
+(hardware-first H.264 encode/decode, GPU-resident capture/encode, GPU rendering, secured
+datagram media transport, A/V presentation clock) is **designed and documented but not
+implemented or verified** — see `SPEC.md` §12 and `ARCHITECTURE.md` §13. Do not expect
+hardware acceleration, zero-copy tiers, or lower bandwidth from this build. No "zero-copy" or
+hardware-acceleration claim is made anywhere until a measurement exists in `PROGRESS.md`.
+H.264 distribution is additionally gated on a licensing decision (ADR-022).
 
 ## Build from source
 

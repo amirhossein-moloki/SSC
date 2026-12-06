@@ -1,10 +1,13 @@
 # SSC — Development Roadmap
 
-> **Status:** v1.0, 2026-12-06. Each milestone is a hard gate: the next one does not start until
-> its **Acceptance Criteria** are demonstrably met and `PROGRESS.md` is updated.
+> **Status:** v1.0 (2026-12-06) + **v1.1 media track** (2026-12-06, planned; gated by Proposed
+> ADR-017…ADR-023). v1.0 milestones M0–M7 are implemented as recorded in `PROGRESS.md`.
+> Each milestone is a hard gate: the next one does not start until its **Acceptance Criteria**
+> are demonstrably met and `PROGRESS.md` is updated.
 > Changes to milestones require an ADR (see `DECISIONS.md`).
 
-Milestone IDs: **M0 … M8**. MVP = M0–M7. Post-MVP = M8+.
+Milestone IDs: **M0 … M9**. MVP = M0–M7 (shipped). **Media v2 = M8–M9** (hardware-first,
+near-zero-copy; not started). Unscheduled work is listed at the end and needs its own milestone.
 
 ---
 
@@ -153,16 +156,75 @@ Milestone IDs: **M0 … M8**. MVP = M0–M7. Post-MVP = M8+.
 
 ---
 
-## M8 — Post-MVP backlog (v1.1+)
+## M8 — Media v2: architecture validation & Windows proof of concept
 
-Not in MVP. Each item needs its own ADR + milestone when scheduled.
+**Goal:** prove the hardware-first, near-zero-copy pipeline on Windows, end-to-end and measured,
+**without changing v1.0 defaults**. This is the gate for everything in SPEC §12.
+
+**Entry gate:** ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-023 Accepted (ADR-022 research
+started). If any remains Proposed, the milestone does not start.
+
+**Deliverables**
+- New crate `ssc-media-hw` (safe traits only; vendor FFI isolated per ADR-021).
+- `ssc-cli media-probe`: lists adapters, probed encoder/decoder capabilities, chosen tier; no
+  frame content, no secrets.
+- Windows capture surface (DXGI DD or verified WGC interop) → HW H.264 encode on the capture
+  adapter; JPEG CPU path retained.
+- Windows decode (D3D11VA) + GPU present (wgpu or DXGI swap chain) behind a feature flag.
+- Protocol v2 `MediaCaps` handshake on loopback only (feature-gated; v1 sessions unaffected).
+- Copy instrumentation: per-frame capture/upload/readback counters in `bench` output.
+
+**Acceptance Criteria**
+- [ ] On real hardware, `media-probe` reports the actual vendor encoder and the probe encodes a
+      frame; NVENC, AMF and oneVPL each verified on at least one machine (hardware list recorded).
+- [ ] Forced-failure flags exercise the chain HW → SW H.264 → JPEG, each step with a readable
+      notice and a continuing session.
+- [ ] 1080p30 H.264 loopback (release): bitrate p95 ≤ 10 Mbit/s, encode p95 ≤ 8 ms.
+- [ ] Copy counters show Tier T1 on Windows (zero capture readbacks) or document precisely why
+      not, with the measured copy path.
+- [ ] Existing v1.0 JPEG/TCP bench numbers do not regress (same machine, before/after).
+- [ ] `cargo fmt/clippy/test` green; ARCHITECTURE/SPEC/PROGRESS updated with measured tiers.
+
+**Risks:** GPU test hardware may not exist on this machine (record as blocker); licensing
+(ADR-022); hybrid-GPU laptops may force a measured cross-adapter copy. Mitigation: probe-first
+design; software fallback; feature flags.
+
+---
+
+## M9 — Media v2: cross-platform, LAN, and release gate
+
+**Goal:** carry the proven pipeline to macOS/Linux, replace the transport, verify A/V sync on a
+real LAN, and only then ship.
+
+**Deliverables**
+- macOS: ScreenCaptureKit capture, VideoToolbox encode/decode, Metal/wgpu present.
+- Linux: PipeWire portal + DMA-BUF and X11 VA-API path; Wayland status documented as research.
+- QUIC/TLS media channel with NACK/IDR-on-loss; TCP control unchanged.
+- Viewer presentation clock (ADR-023) replacing render-on-arrival for H.264.
+- Two-machine LAN benchmark harness and recorded results.
+
+**Acceptance Criteria**
+- [ ] macOS Tier T1 measured; T2 claimed only if Metal interop is verified on real hardware.
+- [ ] Linux X11 Tier T1 measured; Wayland capture/input status documented in README and in-app.
+- [ ] Two-machine wired LAN, 1080p30: e2e p95 ≤ 150 ms, 10-minute stability, no audio dropouts.
+- [ ] A/V presentation offset ≤ 40 ms on two machines; stream skew reported separately.
+- [ ] Fallback rows exercised: HW init failure, driver reset, cross-adapter, QUIC blocked
+      (falls back to v1 with a notice).
+- [ ] ADR-022 resolved before any public installer contains H.264; JPEG-only installer remains
+      valid otherwise.
+- [ ] Packaged smoke on each supported OS with the accelerated path and with `SSC_FORCE_SOFTWARE=1`.
+
+---
+
+## Unscheduled backlog (needs its own milestone + ADR)
 
 - Multi-monitor selection (SPEC Q3).
 - Clipboard sync (text first).
 - Microphone capture.
-- Better codec: delta frames / H.264 (bandwidth reduction).
+- HEVC / AV1 codecs (explicitly outside Media v2).
 - Internet access: document Tailscale path and/or WebRTC (ADR-002 follow-up).
 - Unattended access with persistent credentials.
+- HDR / 4K / 60 fps.
 
 ---
 

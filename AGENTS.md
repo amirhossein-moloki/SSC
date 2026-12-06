@@ -70,14 +70,15 @@ If step 2/3 fails, fix it before starting the next task. Do not accumulate red s
 |---|---|
 | Stack | Rust + Tauri 2; plain HTML+TS frontend (ADR-001) |
 | Network | LAN TCP only in MVP; no WebRTC/cloud/signaling (ADR-002) |
-| Transport | TLS 1.3 rustls, self-signed rcgen cert, pinning TOFU (ADR-003/005) |
-| Protocol | u32 len + u8 type + bincode; ids 1–13 as in ARCHITECTURE §4 (ADR-003) |
-| Video | JPEG per frame, adaptive quality 50–85, fps floor 15 (ADR-004) |
+| Transport | TLS 1.3 rustls, self-signed rcgen cert, pinning TOFU (ADR-003/005). ADR-018 (Proposed) splits media onto QUIC/TLS datagrams with the same pinning; control stays TCP/TLS. No plaintext mode is ever allowed |
+| Protocol | u32 len + u8 type + bincode; ids 1–13 as in ARCHITECTURE §4 (ADR-003). Protocol v2 (ADR-018, Proposed) adds `MediaCaps` and a media channel; version bump + fixtures per §8 |
+| Video | JPEG per frame, adaptive quality 50–85, fps floor 15 (ADR-004) **is the shipped v1.0 behavior**. ADR-017 (Proposed) makes hardware H.264 the v1.1 primary with JPEG as the permanent fallback |
 | Auth | Per-session 6-digit code, constant-time compare, lockout 30s/5min (ADR-005) |
 | Audio | System loopback only; Opus 48k stereo 96kbps, 20ms frames (ADR-006) |
 | Input | Normalized absolute coords [0,1], ≤120 Hz coalescing, ReleaseAll on teardown (ADR-008) |
 | Observability | tracing + `ssc-cli bench` instrumentation; keep it working (ADR-009) |
-| Dependencies | ARCHITECTURE §10 is the budget; new/substituted dep ⇒ Proposed ADR (ADR-010) |
+| Dependencies | ARCHITECTURE §10 is the budget; new/substituted dep ⇒ Proposed ADR (ADR-010). The v1.1 candidates in §10.1 are NOT approved until their ADR is Accepted |
+| Unsafe | `#![forbid(unsafe_code)]` in all crates (this file §7). ADR-021 (Proposed) would isolate vendor media FFI in one new crate; until accepted, the ban stands unchanged |
 | Language | Everything in repo is English (ADR-012) |
 
 ## 6. Security invariants (non-negotiable)
@@ -140,3 +141,35 @@ At the end of every session:
 
 **First action of a new session:** read §1 files, then `PROGRESS.md` `## In-flight`, then resume
 the next unblocked task. Do not re-plan the whole project; the roadmap is agreed.
+
+## 12. Media architecture principles (v1.1 track — binding once ADRs are Accepted)
+
+These principles are product requirements, not optional optimizations. They apply to all
+future media work and must be preserved in code, tests, and docs:
+
+1. **Hardware first.** Detect encoder/decoder capability at runtime by probing actual APIs
+   (NVENC, AMF, oneVPL, VideoToolbox, VA-API) — never by GPU name or model list. Use hardware
+   when the probe succeeds, on the same adapter that produced the captured surface.
+2. **Fallback always.** Every accelerated choice has a defined demotion path (another vendor →
+   software codec → JPEG → v1 TCP). An acceleration failure never fails a session. Forced-failure
+   switches (env/CLI) must exist so the chain is testable.
+3. **Prefer fewer copies, claim only what is measured.** Define tiers T0/T1/T2 (SPEC §12.3);
+   a tier claim requires copy counters at the claimed value for a full recorded run. Never write
+   "zero-copy" without the tier, platform, date, and hardware.
+4. **GPU rendering for video.** The WebView owns application UI; the video plane belongs to a
+   GPU surface (wgpu with per-OS interop; native swap chain fallback). Do not regress to
+   `drawImage`-per-frame for the accelerated path.
+5. **One product, per-OS adapters.** Shared crates and protocol; capture/codec/render adapters
+   may (and should) use native APIs per OS. Do not force an identical internal implementation
+   at the cost of hardware capability.
+6. **Transport carries codecs, not vice versa.** Codec negotiation happens in the handshake
+   (`MediaCaps`); the transport never depends on a codec type. Keep TLS 1.3 mandatory on every
+   media path — no plaintext, no unauthenticated media, no telemetry.
+7. **Measurement is the definition of done.** Every media task cites TESTING §9 metrics
+   (encode/decode/render latency, copies, fallback behavior) with platform + build profile.
+   "It compiles" is never evidence of acceleration.
+8. **Docs and code must match.** When implementation diverges from SPEC/ARCHITECTURE (API names,
+   capture path, measured NFR status), fix the doc in the same task. Do not advertise planned
+   capabilities in README or installer text.
+9. **History is traceable.** Superseding an Accepted ADR requires a new Proposed ADR; do not
+   rewrite old decisions. JPEG and the software path stay in the tree as long as v1 peers exist.

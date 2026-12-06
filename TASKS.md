@@ -20,6 +20,11 @@
 - [x] D8 `AGENTS.md` — agent operating instructions
 - [x] D9 Add `README.md` stub + `.gitignore` (M0)
 - [x] D10 Record version pins in `DECISIONS.md` (M0)
+- [x] D11 SPEC v1.1 media addendum (hardware-first, zero-copy tiers, §12)
+- [x] D12 ARCHITECTURE §13 target media architecture + §14 migration/corrections
+- [x] D13 ADR-017…ADR-023 Proposed (codec, transport, capture, render, unsafe, licensing, sync)
+- [x] D14 ROADMAP M8/M9 media track + unscheduled backlog split
+- [x] D15 TASKS/TESTING/PROGRESS/README/AGENTS aligned with the media track
 
 ---
 
@@ -272,11 +277,91 @@
     102 frames in 4 s (25.5 fps, 26.1 Mbit/s, p95 38 ms) → uninstaller `/S` exit 0, files removed.
     macOS/Linux rows environment-blocked (CI-only).
 
-## Post-MVP (do not start without ADR)
+## M8 — Media v2: validation & Windows PoC (planned — do not start before ADRs are Accepted)
+
+> Entry gate: ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-023 Accepted. No task here may
+> begin while they are Proposed. Hardware-specific rows are expected to be **environment-blocked**
+> on a machine without the missing GPU/OS; record that instead of ticking.
+
+- [ ] M8-T1 Accept/reject ADR-017…ADR-023 (decision + legal input for ADR-022)
+  - Acceptance: every ADR has a final status; rejected ones have a recorded alternative chosen.
+- [ ] M8-T2 `ssc-media-hw` crate skeleton: safe `VideoEncoder`/`VideoDecoder`/caps traits
+  - Deps: M8-T1. Acceptance: crate builds on all 3 OSes; `forbid(unsafe_code)` stays in every
+    other crate; empty backends return `Unsupported`; unit test covers trait dispatch.
+- [ ] M8-T3 `ssc-cli media-probe`: adapters + probed encode/decode caps + chosen tier
+  - Deps: M8-T2. Acceptance: prints adapter name/LUID, encoder name after a 1-frame probe,
+    tier; never prints pixels/codes; mock-backend unit test; no panics on zero adapters.
+- [ ] M8-T4 Windows capture surface adapter (DXGI Desktop Duplication; WGC interop spike)
+  - Deps: M8-T1/T2. Acceptance: delivers `ID3D11Texture2D` with correct dimensions and adapter
+    LUID; `capture-test --surface` reports kind; failure falls back to v1 WGC→CPU path.
+- [ ] M8-T5 Windows H.264 hardware encode (NVENC first) on the capture adapter
+  - Deps: M8-T4. Acceptance: 1080p30 synthetic + real desktop encode; encode p95 ≤ 8 ms;
+    encoder name reported in bench; forced-init-failure demotes cleanly.
+- [ ] M8-T6 AMF and oneVPL backends (probe + encode)
+  - Deps: M8-T5. Acceptance: each verified on real AMD/Intel hardware or marked env-blocked
+    with the exact probe error recorded in `PROGRESS.md`.
+- [ ] M8-T7 Windows decode (D3D11VA) + GPU present (wgpu or DXGI swap chain)
+  - Deps: M8-T5. Acceptance: 1080p30 H.264 decoded and presented in the app; frame pacing
+    measured; copy counters show whether T2 is reached.
+- [ ] M8-T8 Copy instrumentation: capture readbacks, uploads, decode→present copies
+  - Deps: M8-T4/T5/T7. Acceptance: `bench` prints per-frame counts; a measured zero-readback
+    claim is possible only when the counter is 0 for a full run (tier evidence).
+- [ ] M8-T9 Protocol v2 `MediaCaps` handshake (feature-gated, loopback only)
+  - Deps: M8-T1. Acceptance: golden fixtures + round-trip tests; v1 peers unaffected; mismatch
+    demotion tested (host without HW ↔ viewer with HW, and vice versa).
+- [ ] M8-T10 App integration: HW → SW → JPEG fallback chain with user-readable notices
+  - Deps: M8-T5/T7/T9. Acceptance: env kill-switches force each tier; status file exposes
+    codec/tier; session never fails due to acceleration.
+- [ ] M8-T11 Regression: v1.0 JPEG/TCP bench unchanged on this machine
+  - Deps: M8-T10. Acceptance: before/after numbers recorded; no fps/latency regression > 10%.
+- [ ] M8-T12 M8 gate evidence: tiers, numbers, hardware list in `PROGRESS.md`
+  - Deps: all above. Acceptance: SPEC §12.7 HW-1…HW-10 each marked Verified or Target with
+    date/hardware; no unverified box ticked.
+
+## M9 — Media v2: cross-platform, LAN, release gate (planned)
+
+- [ ] M9-T1 macOS ScreenCaptureKit capture surface (IOSurface `CVPixelBuffer`)
+  - Deps: M8 gate. Acceptance: measured on real macOS 13+ hardware; permission-denied path
+    actionable; env-blocked otherwise.
+- [ ] M9-T2 macOS VideoToolbox encode/decode
+  - Deps: M9-T1. Acceptance: hardware encode/decode verified; encode p95 ≤ 8 ms; fallback to
+    software verified.
+- [ ] M9-T3 macOS GPU present (Metal path; wgpu interop) + tier measurement
+  - Deps: M9-T2. Acceptance: T1 measured; T2 claimed only with zero-copy import verified.
+- [ ] M9-T4 Linux PipeWire ScreenCast portal capture (DMA-BUF) — research spike
+  - Deps: M8 gate. Acceptance: portal handshake + DMA-BUF frame on at least one compositor, or
+    a documented "not feasible in v1.1" decision with evidence.
+- [ ] M9-T5 Linux X11 capture + VA-API encode/decode (T1)
+  - Deps: M8-T5 (VA-API backend). Acceptance: measured T1 (one upload, zero readback); vendor
+    matrix recorded (Mesa/NVIDIA proprietary).
+- [ ] M9-T6 QUIC media channel (TLS 1.3, pinned cert, post-auth only)
+  - Deps: ADR-018 Accepted, M8-T9. Acceptance: loopback video/audio over QUIC with handshake
+    pin verification tests; v1 fallback when UDP blocked.
+- [ ] M9-T7 Loss handling: NACK + IDR-on-loss; audio redundancy/FEC
+  - Deps: M9-T6. Acceptance: simulated loss (netem/clumsy) → recovery within 100 ms; no audio
+    glitch beyond concealment; counters in bench.
+- [ ] M9-T8 Viewer presentation clock and A/V sync (ADR-023)
+  - Deps: M9-T6. Acceptance: presentation offset ≤ 40 ms on loopback; drift correction bounded
+    to 2 frames; v1 render-on-arrival preserved as fallback.
+- [ ] M9-T9 Two-machine LAN benchmark harness + recorded run
+  - Deps: M9-T6/T8. Acceptance: wired LAN, 1080p30, e2e p95 ≤ 150 ms, 10 min stable; machine
+    and network recorded in `PROGRESS.md`.
+- [ ] M9-T10 Fallback matrix: HW init fail, driver reset, cross-adapter, QUIC blocked
+  - Deps: M9-T1…T8. Acceptance: each row produces one readable notice and a live session; no
+    crash; results recorded per OS.
+- [ ] M9-T11 Licensing gate implementation (feature-gate H.264; JPEG-only installer option)
+  - Deps: ADR-022 final. Acceptance: installer contents match the decision; README states the
+    shipped codec set.
+- [ ] M9-T12 Packaged smoke per OS (accelerated and `SSC_FORCE_SOFTWARE=1`)
+  - Deps: all above. Acceptance: install → session → uninstall, both modes, per OS.
+
+## Post-M9 backlog (do not start without a milestone + ADR)
 
 - [ ] P1 Multi-monitor selection
 - [ ] P2 Clipboard sync (text)
 - [ ] P3 Microphone capture
-- [ ] P4 Delta/H.264 video
+- [ ] P4 ~~Delta/H.264 video~~ — **scheduled as M8+M9** (ADR-017); keep ID, do not reopen here
 - [ ] P5 Internet access decision (Tailscale doc vs WebRTC)
 - [ ] P6 Unattended access
+- [ ] P7 HEVC / AV1 codecs
+- [ ] P8 HDR / 4K / 60 fps
