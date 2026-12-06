@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use ssc_capture::mock::MockCapture;
 use ssc_capture::{CaptureError, CaptureSource, Frame};
-use ssc_core::protocol::{Goodbye, Message, Ping, Pong, VideoFrame};
+use ssc_core::protocol::{
+    AudioFrame, ErrorCode, ErrorMsg, Goodbye, Message, Ping, Pong, VideoFrame,
+};
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
@@ -29,8 +31,20 @@ pub struct ServeConfig {
     pub mock: bool,
     /// Simulate input injection (log only; never moves the real cursor)
     pub mock_input: bool,
+    /// Disable system-audio capture
+    pub no_audio: bool,
+    /// Send a synthetic tone instead of capturing the system output
+    pub mock_audio: bool,
     pub data_dir: std::path::PathBuf,
     pub once: bool,
+}
+
+/// System-audio behaviour chosen by the host CLI/app.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioMode {
+    Off,
+    Real,
+    Mock,
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +52,7 @@ pub(crate) struct StreamSettings {
     pub fps: u32,
     pub mock: bool,
     pub mock_input: bool,
+    pub audio: AudioMode,
 }
 
 pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -65,6 +80,13 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                 fps: cfg.fps,
                 mock: cfg.mock,
                 mock_input: cfg.mock_input,
+                audio: if cfg.no_audio {
+                    AudioMode::Off
+                } else if cfg.mock_audio {
+                    AudioMode::Mock
+                } else {
+                    AudioMode::Real
+                },
             },
             &mut lockout,
         )
@@ -120,7 +142,38 @@ pub(crate) async fn accept_one_session(
         "viewer authenticated"
     );
 
-    stream_video(stream, source, first, settings.fps, settings.mock_input).await
+    let audio_mode = if viewer.wants_audio {
+        settings.audio
+    } else {
+        AudioMode::Off
+    };
+    let mut audio = None;
+    if audio_mode != AudioMode::Off {
+        match ssc_audio::start_session_audio(audio_mode == AudioMode::Mock) {
+            Ok(handle) => {
+                println!("[host] system audio: {}", handle.device);
+                audio = Some(handle);
+            }
+            Err(e) => {
+                println!("[host] audio unavailable: {e} (video continues)");
+                let message = Message::Error(ErrorMsg {
+                    code: ErrorCode::AudioUnavailable,
+                    message: e.to_string(),
+                });
+                let _ = write_message(&mut stream, &message).await;
+            }
+        }
+    }
+
+    stream_video(
+        stream,
+        source,
+        first,
+        settings.fps,
+        settings.mock_input,
+        audio,
+    )
+    .await
 }
 
 /// Blocks on the capture thread until the session ends.
@@ -167,6 +220,7 @@ async fn stream_video(
     first: Frame,
     target_fps: u32,
     mock_input: bool,
+    mut audio: Option<ssc_audio::AudioHandle>,
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let fps = u16::try_from(target_fps).unwrap_or(30).clamp(1, 240);
     let (monitor_w, monitor_h) = (first.width, first.height);
@@ -233,6 +287,8 @@ async fn stream_video(
     let mut frame_id = 0u64;
     let mut input_batches = 0u64;
     let mut input_events = 0u64;
+    let mut audio_frames = 0u64;
+    let mut audio_bytes = 0u64;
     let mut end_reason = String::from("host closed the session");
 
     'session: loop {
@@ -341,6 +397,29 @@ async fn stream_video(
                     break 'session;
                 }
             }
+            item = async {
+                match audio.as_mut() {
+                    Some(handle) => handle.rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(item) = item else {
+                    // Capture ended (device lost or error); video continues.
+                    audio = None;
+                    continue;
+                };
+                audio_frames += 1;
+                audio_bytes += item.bytes.len() as u64;
+                let message = Message::AudioFrame(AudioFrame {
+                    seq: item.seq,
+                    ts_us: item.capture_ts_us,
+                    opus: item.bytes,
+                });
+                if write_message(&mut writer, &message).await.is_err() {
+                    end_reason = String::from("write failed (viewer disconnected)");
+                    break 'session;
+                }
+            }
             _ = watchdog.tick() => {
                 match session.tick(Instant::now()) {
                     WatchdogAction::Dead => {
@@ -385,6 +464,7 @@ async fn stream_video(
             println!("[host] input released (ReleaseAll on teardown)");
         }
     }
+    drop(audio);
 
     let secs = started.elapsed().as_secs_f64();
     Ok(Summary {
@@ -393,6 +473,8 @@ async fn stream_video(
         bytes,
         input_batches,
         input_events,
+        audio_frames,
+        audio_bytes,
         reason: end_reason,
     }
     .to_string())
@@ -429,6 +511,8 @@ struct Summary {
     bytes: u64,
     input_batches: u64,
     input_events: u64,
+    audio_frames: u64,
+    audio_bytes: u64,
     reason: String,
 }
 
@@ -446,8 +530,18 @@ impl std::fmt::Display for Summary {
         };
         write!(
             f,
-            "{} — {:.1} s, {} frames ({fps:.1} fps), {mbit:.1} Mbit/s, {} input batch(es) / {} event(s)",
-            self.reason, self.secs, self.frames, self.input_batches, self.input_events
+            "{} — {:.1} s, {} frames ({fps:.1} fps), {mbit:.1} Mbit/s, {} input batch(es) / {} event(s), {} audio frame(s) / {:.0} kb/s",
+            self.reason,
+            self.secs,
+            self.frames,
+            self.input_batches,
+            self.input_events,
+            self.audio_frames,
+            if self.secs > 0.0 {
+                self.audio_bytes as f64 * 8.0 / self.secs / 1000.0
+            } else {
+                0.0
+            }
         )
     }
 }

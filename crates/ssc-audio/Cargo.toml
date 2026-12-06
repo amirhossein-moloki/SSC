@@ -6,3 +6,11 @@ license.workspace = true
 description = "SSC system-audio loopback pipeline"
 
 [dependencies]
+audiopus = "0.2"
+cpal = "0.15"
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["sync", "rt", "time", "macros"] }
+tracing = { version = "0.1" }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.15"

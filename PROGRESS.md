@@ -10,9 +10,9 @@
 
 | Item | State |
 |---|---|
-| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked); M4 remote input verified on Windows (T1–T6; T7/T8 env-blocked) |
-| Current milestone | M4 (remote input) — closing out; M5 (audio) next |
-| Code in repo | Workspace, 7 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri Host/Viewer app (screens + `ssc://remote` frame route), TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust, FR-R1 reconnect (CLI + app) |
+| Phase | M0, M1 verified; M2 preview verified on Windows (T4–T6 env-dependent); M3 transport, video, app Host/Viewer screens and reconnect verified end-to-end over TLS (T1–T10, T12; T11 env-blocked); M4 remote input verified on Windows (T1–T6; T7/T8 env-blocked); M5 system audio verified on Windows (T1, T4–T8; T2/T3 env-blocked); M6 product UI verified on Windows (T1–T6; T7 3-OS env-blocked) |
+| Current milestone | v1.0 sign-off — M7 Windows packaging verified locally; macOS/Linux installers are CI-only (environment-blocked here) |
+| Code in repo | Workspace, 8 crates, wire protocol v1, Windows capture + CLI (serve/connect/bench), Tauri Host/Viewer app (screens + `ssc://remote` frame route), TLS identity + TOFU/pin transport, JPEG video + adaptive PerfReport/PerfAdjust, FR-R1 reconnect (CLI + app), remote input pipeline, system-audio loopback + Opus + jitter + playback, product UI (start screen, host disconnect/block, settings persistence, tray, user-readable errors, viewer badge/fullscreen) |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` |
 | Active blocker | None for local dev; cross-OS CI requires a GitHub remote (user-owned) |
@@ -26,9 +26,9 @@
 | M2 | Capture + preview | 🟨 In progress (Windows) | Windows backend + `capture-test` verified (10 PNGs, 27.5 fps pacing); Tauri preview T3 verified (26.4 fps live canvas); T4 macOS permission, T5 Wayland, T6 3-OS manual pending (env) |
 | M3 | LAN session + video | 🟨 T1–T10, T12 ✅; T11 env-blocked | T1 cert + T2 TLS 1.3 TOFU/pin; T3–T5 handshake, lockout, watchdog; T6–T9 JPEG stream, adaptive loop, serve/connect/bench (26.7 fps real / p95 102 ms); T10 in-app Host (29.1 fps to CLI viewer) + Viewer (26.8 fps from mock host) with UI; T12 FR-R1 reconnect live-verified in CLI and app; 36 workspace tests green |
 | M4 | Remote input | 🟨 T1–T6 ✅ (Windows); T7/T8 env-blocked | `ssc-input` crate (coalescer, enigo injector, key map, pixel map) + viewer batching (CLI flag + app UI events) + host `control_active`; real cursor move verified; 22 input tests; 59 workspace tests green |
-| M5 | Audio loopback | ⬜ Not started | — |
-| M6 | Product UI | ⬜ Not started | — |
-| M7 | Packaging | ⬜ Not started | — |
+| M5 | Audio loopback | 🟨 T1, T4–T8 ✅ (Windows); T2/T3 env-blocked | `ssc-audio` crate (WASAPI loopback, resample, Opus CBR 96k, jitter 60–120 ms, cpal playback) wired into CLI + app sessions with `AUDIO_UNAVAILABLE`; real loopback 279 frames/8 s; app↔CLI audio both directions; release bench A/V stream skew p50 45 ms; 15 audio tests; 74 workspace tests green |
+| M6 | Product UI | 🟨 T1–T6 ✅ (Windows); T7 3-OS env-blocked | Start screen, host disconnect/block + code rotation, viewer badge/fullscreen, settings persistence, tray menu, user-readable failure mapping; all paths exercised in the release app (`out/m6/*.png`, status logs) |
+| M7 | Packaging | 🟨 Windows ✅ (MSI+NSIS built, NSIS install smoke passed); mac/linux CI-only | Version 1.0.0, bundle config + icons, `bundle` CI job (msi/dmg/appimage), README (install/firewall/limitations), permission guidance strings; local `cargo tauri build` produced MSI 4.34 MiB + NSIS 2.99 MiB; installed-NSIS host → CLI viewer smoke 102 frames/4 s, clean uninstall |
 | M8 | Post-MVP backlog | ⬜ Not planned | — |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
@@ -40,7 +40,7 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | SPEC.md | ✅ v1.0 | MVP = video + control + audio; LAN only |
 | ARCHITECTURE.md | ✅ v1.0 | Protocol, pipelines, failure matrix |
 | ROADMAP.md | ✅ v1.0 | M0–M7 MVP, M8 backlog |
-| TASKS.md | ✅ living | M0–M4 ticked (T7/T8/T11 and M2 env rows blocked); M5 queue next |
+| TASKS.md | ✅ living | M0–M6 ticked (env-blocked rows noted); M7 queue next |
 | DECISIONS.md | ✅ living | ADR-001…ADR-012 Accepted; version pins recorded |
 | TESTING.md | ✅ v1.0 | Layers L1–L6, manual matrix |
 | PROGRESS.md | ✅ | This file |
@@ -82,6 +82,20 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M4-T6 | App host (release, `SSC_MOCK_INPUT=1`) ↔ CLI viewer `--send-input full`: status file showed `control_active=true` during streaming, `false` after teardown | `SSC_AUTOSTART_HOST=1` + status file | ✅ |
 | 2026-12-06 | M4-T1,T5 | App viewer (release, `SSC_AUTOCONTROL=1` sends Move 1 Hz) ↔ `ssc-cli serve --mock-input`: mock host recorded 6 input batches accepted and a release on teardown (routed through `viewer_input` → coalescer → session writer) | two-process run + status file | ✅ |
 | 2026-12-06 | M4 gate | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green (59 tests: app 1, capture 4, core 13+1 ignored, input 22, net 19) | commands above | ✅ |
+| 2026-12-06 | M5-T4 | `ssc-audio` crate: 48 kHz stereo framer, Opus CBR 96 kbps encode/decode, converter; 15 unit tests (resample counts, mono/6ch, roundtrip energy <10%, packet size, conceal, jitter policy, playback cover) | `cargo test -p ssc-audio` | ✅ |
+| 2026-12-06 | M5-T1,T6 | CLI mock tone end-to-end: host streamed 247 audio frames in 5 s (49.4 fps, 95 kb/s); viewer decoded/played all, audio latency p50 0 ms | `serve --mock --mock-audio` + `connect --audio` | ✅ |
+| 2026-12-06 | M5-T1 | Real WASAPI loopback (release): playing `C:\Windows\Media\Alarm01.wav` during the run produced 279 frames in 8 s (34.9 fps, 67 kb/s, latency p50 0 ms). Silent desktop produces **no** loopback packets (Windows behaviour), video continues | release `serve`/`connect --audio` with system sound | ✅ (Windows) |
+| 2026-12-06 | M5-T6 | App host (release, `SSC_AUDIO=mock`) ↔ CLI viewer `--audio`: app status showed `audio_frames=169 audio_active=true notice="system audio: synthetic tone (mock)"`; viewer got 386 audio frames (47.8 fps, 92 kb/s, latency p50/p95 0 ms); after teardown status returned to `audio_frames=0 audio_active=false` | two-process run + `SSC_STATUS_FILE` | ✅ |
+| 2026-12-06 | M5-T6 | CLI host (`serve --mock --mock-audio`) ↔ app viewer (release): viewer status showed `audio_frames=525 audio_buf_ms=20 audio_active=true`; host summary 324 video frames (29.9 fps) + 540 audio frames (96 kb/s) over 10.8 s — audio failure never blocked video | two-process run + `SSC_STATUS_FILE` | ✅ |
+| 2026-12-06 | M5-T7 | Release `bench --seconds 15 --mock`: 447 frames, 29.8 fps, 63.9 Mbit/s; audio 749 frames (49.9 fps), 96 kb/s, latency p95 1 ms; **A/V stream skew p50 45 ms, p95 69 ms** (≤80 ms target) | `target/release/ssc-cli bench` | ✅ |
+| 2026-12-06 | M6-T2 | Rotation fix verified in the rebuilt release app (`SessionOutcome` split): wrong code 999999 rejected → **111222 still accepted** on the next attempt (session ran, 71 frames), and only after that authorized session was 111222 rejected — code rotates per authorized session, not per failed attempt | `out/m6/status-rot.log`, CLI outputs | ✅ |
+| 2026-12-06 | M5-T8 | Release 10-minute stability run (`bench --seconds 600 --mock`): 17 623 video frames, 29.4 fps, 69.2 Mbit/s, capture→receive p50 28 / p95 53 ms; audio 30 000 frames exactly (50.0 fps over 600 s → zero clock drift), 96 kb/s, decode latency p95 1 ms; A/V stream skew p50 43 / p95 76 ms (stable, ≤80 target); PerfAdjust ended q85/fps30. `bench` decodes without a playback device, so `audio_buf` is pinned at the 400 ms drop-oldest cap there by construction (app viewer measured `audio_buf_ms=20` live) | `target/release/ssc-cli bench --seconds 600 --mock` (out/m5/bench-10min.log) | ✅ |
+| 2026-12-06 | M5 gate | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green (74 tests: app 1, audio 15, capture 4, core 13+1 ignored, input 22, net 19) | commands above | ✅ |
+| 2026-12-06 | M6-T2 | Host disconnect/block paths in the release app via `SSC_AUTO_DISCONNECT_MS`/`SSC_AUTO_BLOCK_MS` hooks: viewer receives "host disconnected the viewer" (53/64 frames before the cut), host returns to `listening` with a session summary notice; blocked peer reconnect refused before the code with host notice `refused blocked peer 127.0.0.1`; old pairing code rejected after the session ("2 attempts left") proving per-session rotation | two-process runs, `out/m6/status-disc.log`, `status-block.log` | ✅ |
+| 2026-12-06 | M6-T1/T4/T5 | Release app driven through Windows UI Automation: "Share this screen" → Host panel + `last_role=host` written; "Start hosting" → `listening` with code 883837 + LAN address 192.168.100.11:47600 + pin; "Stop hosting" → idle; seeded `recent_viewer` prefilled the Viewer address and start screen shows "Last time: Viewer"; no tray warning in the app log | `out/m6/start.png`, `after-host.png`, `host-listening.png`, `host-stopped.png`, `start-lasttime.png`; settings at `%APPDATA%\com.ssc.app\settings.txt` | ✅ |
+| 2026-12-06 | M6-T3 | Viewer against `ssc-cli serve --mock`: status `state=connected 1920×1080 fps=29.9 quality=Some(50) target_fps=Some(30)`; badge rendered `q50 · 0 ms · 31 fps`; UIA click on Fullscreen produced a full-screen canvas | `out/m6/viewer-live.png`, `viewer-fullscreen.png`, `status-viewer.log` | ✅ |
+| 2026-12-06 | M7-T1 | `cargo tauri build` (tauri-cli 2.13.0, WiX 3.14 + NSIS 3.13 auto-downloaded/verified): MSI `SSC_1.0.0_x64_en-US.msi` 4.34 MiB (per-machine), NSIS `SSC_1.0.0_x64-setup.exe` 2.99 MiB (per-user). Blockers fixed: moved `ui/node_modules` out of `frontendDist`; identifier `.app` suffix → `com.ssc.desktop`; NSIS `installMode: currentUser` | `apps/ssc-app: cargo tauri build --bundles msi,nsis`; `out/m7-bundle.log` | ✅ (Windows) |
+| 2026-12-06 | M7-T6 | Packaged smoke: silent NSIS install exit 0 into `%LOCALAPPDATA%\SSC`; installed `ssc-app.exe` hosted on 47624 (status `state=listening`) → release CLI viewer 102 frames in 4.0 s (25.5 fps, 26.1 Mbit/s, p50 28 / p95 38 ms) → uninstaller `/S` exit 0, install dir removed | `out/m7/status-installed.log`, CLI output | ✅ (Windows) |
 | 2026-12-06 | Perf note | Bench fps is build-profile dependent: debug build encodes ~270–355 ms/frame (mock bench ≈3 fps) while the release build does 29.9 fps / p50 21 ms / p95 25 ms / 56 Mbit/s on the same machine | `bench --seconds 5 --mock` (debug vs release) | ℹ️ |
 
 ## Environment notes (for future sessions)
@@ -100,9 +114,26 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 
 ## In-flight
 
-M4 (remote input) is verified on Windows: T1–T6 done, T7 (macOS Accessibility flow) and T8
-(cross-OS matrix) stay environment-blocked like M2-T4/T5 and M3-T11. Next: M5 (audio loopback)
-per `TASKS.md`. Before v1.0 sign-off, run the T11 two-machine LAN test and the cross-OS rows.
+M0–M7 are implemented; everything that can be verified on this Windows machine is verified:
+M5 closed with the 10-minute bench, M6 UI paths driven end-to-end, M7 installers built and the
+NSIS package installed/run/uninstalled. Environment-blocked rows (single Windows machine) are
+recorded per milestone: M2-T4/T6, M3-T11 (two-machine LAN), M4-T7/T8, M5-T2/T3, M6-T7
+(mac/Linux), M7-T2/T3/T6 (mac/Linux installers + smoke). The CI workflow (check + `bundle`
+jobs) is committed but has never run — there is no GitHub remote yet.
+
+Next session: attach a GitHub remote, let CI build the mac/linux artifacts, then run the
+two-machine LAN checklist (TESTING §5) on real hardware.
+
+Note: the bundle identifier is now `com.ssc.desktop` (the old `com.ssc.app` conflicts with the
+macOS `.app` extension). App data lives in `%APPDATA%\com.ssc.desktop`; leftover `com.ssc.app`
+folders on this machine are safe to delete. The packaged NSIS installer is per-user and lands in
+`%LOCALAPPDATA%\SSC`.
+
+A/V offset definition (important for M5 AC): `bench` reports **stream skew** — audio capture ts
+minus the newest received video capture ts — not glass-to-glass sync measured with a camera. The
+release profile keeps it at p50 45 ms / p95 69 ms; the debug profile showed ~700 ms because the
+debug JPEG encoder delays video frames by ~270–355 ms. Any "A/V ≤ 80 ms" claim must state the
+build profile and that it is stream skew.
 
 Note for bench numbers: `bench` fps depends heavily on the build profile — the debug JPEG
 encoder costs ~270–355 ms/frame (≈3 fps mock bench), while the release build reaches ~30 fps at

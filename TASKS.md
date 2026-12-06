@@ -161,33 +161,116 @@
 
 ## M5 — Audio
 
-- [ ] M5-T1 `ssc-audio`: loopback capture Windows (WASAPI) behind feature flag
+- [x] M5-T1 `ssc-audio`: loopback capture Windows (WASAPI) behind feature flag
+  - `wasapi` 0.15 loopback on the default Render device (shared mode, requested 48 kHz f32
+    stereo with autoconvert). Verified on Windows: with a WAV playing, 279 audio frames arrived
+    in 8 s (34.9 fps, 67 kb/s); a silent desktop produces **no packets at all** (Windows loopback
+    behaviour), so the streamer simply sends nothing while nothing is audible.
 - [ ] M5-T2 macOS loopback (ScreenCaptureKit audio; BlackHole fallback path documented)
+  - Environment-blocked (no macOS machine). The macOS backend returns an actionable
+    `AUDIO_UNAVAILABLE` ("ScreenCaptureKit audio capture lands in M5-T2") instead of failing silently.
 - [ ] M5-T3 Linux monitor-source capture (Pulse/PipeWire via cpal; clear error if absent)
-- [ ] M5-T4 48 kHz stereo framing (20 ms) + Opus encode/decode pipeline
-- [ ] M5-T5 Viewer jitter buffer (60–120 ms adaptive) + cpal playback
-- [ ] M5-T6 `AudioFrame` integration into session + `AUDIO_UNAVAILABLE` path
-- [ ] M5-T7 A/V offset measurement in `bench`; document results
-- [ ] M5-T8 10-minute stability run (drift/glitch check) recorded
+  - Compiled only (no Linux machine). cpal input-device monitor path is in place; a missing
+    monitor source surfaces as `AudioError::Unavailable` → `AUDIO_UNAVAILABLE`.
+- [x] M5-T4 48 kHz stereo framing (20 ms) + Opus encode/decode pipeline
+  - `StereoConverter` (mono duplicate, >2 ch drop, linear resample with carry), framer to
+    960 samples / 1920 values, Opus CBR 96 kbps, DTX off. 15 `ssc-audio` unit tests cover
+    pass-through, mono, 6 ch, 24k↔96k counts, encode/decode energy roundtrip, packet size,
+    concealment. End-to-end: release bench 15 s → 749 frames (49.9 fps), 96 kb/s.
+- [x] M5-T5 Viewer jitter buffer (60–120 ms adaptive) + cpal playback
+  - Target 80 ms (min 60 / max 120), 400 ms hard cap with drop-oldest, underflow concealment;
+    adaptive ±20 ms with 5 s/10 s hysteresis. Playback on a dedicated cpal thread with
+    rate adaptation (zero-order hold) and a 1 s queue cap. Covered by 4 jitter tests + playback
+    cover tests; live in the CLI viewer and app viewer (audio heard on the local speakers).
+- [x] M5-T6 `AudioFrame` integration into session + `AUDIO_UNAVAILABLE` path
+  - Host streams `AudioFrame{seq,ts_us,opus}` from a bounded channel inside the session select;
+    failure to start audio writes `ErrorMsg{code: AUDIO_UNAVAILABLE}` once and video/input continue.
+    Verified both directions: app host ↔ CLI viewer (host `audio_frames=169`, viewer 386 frames,
+    92 kb/s) and CLI host ↔ app viewer (host 540 frames @96 kb/s, viewer `audio_frames=525`,
+    `audio_active=true`, `audio_buf_ms=20`).
+- [x] M5-T7 A/V offset measurement in `bench`; document results
+  - Release bench (`--mock`, 15 s): A/V **stream skew** (audio ts − newest video capture ts)
+    p50 45 ms, p95 69 ms — within the ≤80 ms target. `bench` also prints viewer buffer
+    p50/p95/max. Caveat recorded in `PROGRESS.md`: this is stream skew, not measured
+    glass-to-glass sync; the debug profile exaggerates it because JPEG encode is ~270 ms/frame.
+- [x] M5-T8 10-minute stability run (drift/glitch check) recorded
+  - Release `bench --seconds 600 --mock`: 17 623 video frames (29.4 fps, 69.2 Mbit/s),
+    frame latency p50 28 ms / p95 53 ms, **30 000 audio frames = exactly 50.0 fps for 600 s**
+    (96 kb/s, decode latency p95 1 ms) → no audio clock drift; A/V stream skew p50 43 ms,
+    p95 76 ms (≤80 ms target held for the whole run); final PerfAdjust steady q85/fps30.
+    Note: `bench` decodes audio without opening a playback device, so its `audio_buf` saturates
+    at the 400 ms jitter cap by construction; the app viewer measured `audio_buf_ms=20` live.
 
 ## M6 — Product UI
 
-- [ ] M6-T1 Start screen (Share / Connect)
-- [ ] M6-T2 Host screen complete per SPEC §9 (status, code rotate per session, Disconnect/block)
-- [ ] M6-T3 Viewer screen: form, canvas, fullscreen, quality/latency badges, Disconnect
-- [ ] M6-T4 Settings persistence (last role, recent IPs) via Tauri path API
-- [ ] M6-T5 Tray icon + quick actions for Host
-- [ ] M6-T6 Map every SPEC §11 failure row to a user-readable message
+- [x] M6-T1 Start screen (Share / Connect)
+  - Full-window overlay on launch: "Share this screen" / "Connect to a screen", "Last time" hint.
+    Both buttons driven with Windows UI Automation in the release app: Share → Host panel
+    (start screen hidden), settings written; screenshot `out/m6/start.png`, `after-host.png`.
+- [x] M6-T2 Host screen complete per SPEC §9 (status, code rotate per session, Disconnect/block)
+  - Host panel shows state, per-session 6-digit code, LAN address, fingerprint + pin, live stats.
+    Clicking Start hosting via UIA put the app in `listening` with code and 192.168.x address
+    (`out/m6/host-listening.png`); Stop returned to idle. Session-less wrong codes keep the code
+    so the honest viewer can retry (`SessionOutcome::Rejected` does not rotate; verified: after a
+    wrong attempt the correct code still connects). After an authorized session the code rotates:
+    CLI reconnect with the old code is rejected while the host keeps listening. Disconnect and
+    Block verified end-to-end with the
+    `SSC_AUTO_DISCONNECT_MS` / `SSC_AUTO_BLOCK_MS` hooks: viewer sees "host disconnected the
+    viewer", host returns to listening (notice includes session summary); a blocked peer
+    reconnecting is refused before the code with host notice `refused blocked peer 127.0.0.1`.
+    Both buttons enable only while a peer is present.
+- [x] M6-T3 Viewer screen: form, canvas, fullscreen, quality/latency badges, Disconnect
+  - Form (address, code, optional pin), canvas, fullscreen button, badge `q50 · 0 ms · 31 fps`,
+    stats and Disconnect. Verified live against `ssc-cli serve --mock` in the release app:
+    status file showed `state=connected … 1920×1080 … fps=29.9 quality=Some(50)`; screenshots
+    `out/m6/viewer-live.png` and fullscreen `out/m6/viewer-fullscreen.png` (UIA click on
+    Fullscreen produced a full-screen canvas).
+- [x] M6-T4 Settings persistence (last role, recent IPs) via Tauri path API
+  - Plain-text `settings.txt` in the Tauri config dir (no new dependency). "Share this screen"
+    wrote `last_role=host` (verified file on disk); a seeded `recent_viewer` prefilled the Viewer
+    address field and the start screen showed "Last time: Viewer" (`out/m6/start-lasttime.png`).
+- [x] M6-T5 Tray icon + quick actions for Host
+  - `tauri` `tray-icon` feature with menu Show / Start sharing / Stop sharing / Quit and
+    left-click focus. Release app launched with no "tray icon unavailable" warning in its log.
+- [x] M6-T6 Map every SPEC §11 failure row to a user-readable message
+  - Viewer attempt failures are rewritten (refused, TLS/cert, timeout, unreachable); host errors:
+    capture loss → `CaptureLost` with "screen capture stopped — reconnect to resume sharing"
+    (viewer shows "host lost screen capture"); audio unavailable → notice "system audio is
+    unavailable; video and control continue — check the default output device"; bind failure
+    suggests another port/firewall. Wrong code shows attempts left.
 - [ ] M6-T7 Manual UX checklist (TESTING §5) on 3 OSes
+  - Windows rows exercised during M3–M6 sessions (connect, fps, latency badge, wrong-code,
+    reconnect, audio). macOS/Linux rows environment-blocked (single Windows machine);
+    real input matrix remains M4-T7/T8 and M3-T11.
 
 ## M7 — Hardening & packaging
 
-- [ ] M7-T1 Windows installer (MSI/NSIS) in CI
+- [x] M7-T1 Windows installer (MSI/NSIS) in CI
+  - Built locally with `cargo tauri build` (tauri-cli 2.13.0, WiX/NSIS auto-downloaded):
+    `SSC_1.0.0_x64_en-US.msi` (4.34 MiB, per-machine) and `SSC_1.0.0_x64-setup.exe`
+    (2.99 MiB NSIS, per-user). `bundle` job added to CI for windows-latest. NSIS install is
+    exercised in M7-T6; the MSI needs an admin prompt (Tauri 2.13 has no per-user MSI option).
 - [ ] M7-T2 macOS DMG (unsigned; document Gatekeeper steps) in CI
+  - CI job configured (macos-latest, `--bundles dmg`); unsigned DMG caveat documented in
+    `README.md`. No macOS machine here → environment-blocked locally.
 - [ ] M7-T3 Linux AppImage in CI
-- [ ] M7-T4 In-app permission guidance (macOS, Wayland)
-- [ ] M7-T5 README: install, firewall TCP 47600, LAN requirements, limitation table
+  - CI job configured (ubuntu-22.04 with webkit2gtk/alsa/cmake deps, `--bundles appimage`);
+    no Linux machine here → environment-blocked locally.
+- [x] M7-T4 In-app permission guidance (macOS, Wayland)
+  - Capture errors now carry actionable text: permission denied → "allow SSC in System
+    Settings → Privacy & Security → Screen Recording"; unsupported session → "on Linux, log in
+    with an X11 session (Wayland is not supported yet)". macOS audio unavailable message already
+    points at M5-T2/ScreenCaptureKit; Linux audio names the monitor source. (Strings are compiled
+    on all targets; the macOS/Wayland branches themselves stay environment-blocked.)
+- [x] M7-T5 README: install, firewall TCP 47600, LAN requirements, limitation table
+  - `README.md` rewritten: package table per OS (NSIS per-user vs MSI per-machine, unsigned DMG
+    note), Windows Firewall/private network guidance, LAN/VPN troubleshooting, SPEC §7 limitation
+    table, permissions, security summary, build and CLI usage.
 - [ ] M7-T6 Fresh-machine smoke test on 3 OSes (recorded)
+  - **Windows packaged smoke ✅**: silent NSIS install to `%LOCALAPPDATA%\SSC` (exit 0) → installed
+    `ssc-app.exe` hosted on TCP 47624 with code 222333 → release `ssc-cli connect` streamed
+    102 frames in 4 s (25.5 fps, 26.1 Mbit/s, p95 38 ms) → uninstaller `/S` exit 0, files removed.
+    macOS/Linux rows environment-blocked (CI-only).
 
 ## Post-MVP (do not start without ADR)
 

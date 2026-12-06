@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "SSC",
-  "version": "0.1.0",
-  "identifier": "com.ssc.app",
+  "version": "1.0.0",
+  "identifier": "com.ssc.desktop",
   "build": {
     "frontendDist": "ui"
   },
@@ -22,7 +22,35 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all"
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32.png",
+      "icons/128.png",
+      "icons/256.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "publisher": "SSC",
+    "copyright": "© 2026 SSC contributors",
+    "category": "Productivity",
+    "shortDescription": "LAN screen sharing with remote control and system audio",
+    "longDescription": "SSC shares a screen across a LAN with TLS-encrypted video, remote control, and system audio. No account and no cloud service.",
+    "windows": {
+      "wix": {
+        "language": "en-US"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0"
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
   }
 }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ssc_audio::{AudioDecoder, JitterBuffer, Playback};
 use ssc_core::protocol::{
     Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport, Ping, Pong,
 };
@@ -38,6 +39,7 @@ pub struct ConnectConfig {
     pub save_frames: Option<PathBuf>,
     pub fingerprint: Option<String>,
     pub send_input: Option<SendInput>,
+    pub audio: bool,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +51,14 @@ pub struct ViewerStats {
     pub adjusted_quality: Option<u8>,
     pub adjusted_fps: Option<u16>,
     pub reconnects: u32,
+    pub audio_frames: u64,
+    pub audio_bytes: u64,
+    pub audio_latencies_ms: Vec<f64>,
+    /// Audio capture timestamp minus the newest video capture timestamp, when
+    /// the audio frame arrives (stream skew, not end-to-end A/V sync).
+    pub av_skew_ms: Vec<f64>,
+    /// `audio_buf_ms` samples from the 1 s perf reports (buffer stability).
+    pub audio_buf_samples_ms: Vec<f64>,
 }
 
 impl ViewerStats {
@@ -73,17 +83,68 @@ impl ViewerStats {
     /// Latency percentiles in milliseconds over all received frames.
     #[must_use]
     pub fn percentiles(&self) -> (f64, f64) {
-        if self.latencies_ms.is_empty() {
-            return (0.0, 0.0);
-        }
-        let mut sorted = self.latencies_ms.clone();
-        sorted.sort_by(f64::total_cmp);
-        let pick = |q: f64| {
-            let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
-            sorted[idx]
-        };
-        (pick(0.5), pick(0.95))
+        percentiles_of(&self.latencies_ms)
     }
+
+    #[must_use]
+    pub fn audio_fps(&self) -> f64 {
+        if self.secs > 0.0 {
+            self.audio_frames as f64 / self.secs
+        } else {
+            0.0
+        }
+    }
+
+    #[must_use]
+    pub fn audio_kbit(&self) -> f64 {
+        if self.secs > 0.0 {
+            self.audio_bytes as f64 * 8.0 / self.secs / 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    #[must_use]
+    pub fn audio_percentiles(&self) -> (f64, f64) {
+        percentiles_of(&self.audio_latencies_ms)
+    }
+
+    #[must_use]
+    pub fn av_skew_percentiles(&self) -> Option<(f64, f64)> {
+        if self.av_skew_ms.is_empty() {
+            None
+        } else {
+            Some(percentiles_of(&self.av_skew_ms))
+        }
+    }
+
+    /// Buffer depth p50, p95 and max in milliseconds over the perf reports.
+    #[must_use]
+    pub fn audio_buf_percentiles(&self) -> Option<(f64, f64, f64)> {
+        if self.audio_buf_samples_ms.is_empty() {
+            return None;
+        }
+        let (p50, p95) = percentiles_of(&self.audio_buf_samples_ms);
+        let max = self
+            .audio_buf_samples_ms
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        Some((p50, p95, max))
+    }
+}
+
+fn percentiles_of(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let pick = |q: f64| {
+        let idx = ((sorted.len() - 1) as f64 * q).round() as usize;
+        sorted[idx]
+    };
+    (pick(0.5), pick(0.95))
 }
 
 pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -94,6 +155,7 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
         cfg.save_frames.as_deref(),
         cfg.fingerprint.as_deref(),
         cfg.send_input,
+        cfg.audio.then_some(true),
     )
     .await?;
     let (p50, p95) = stats.percentiles();
@@ -109,6 +171,17 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
         "frame latency (capture→receive): p50 {p50:.0} ms, p95 {p95:.0} ms (n={})",
         stats.frames
     );
+    if stats.audio_frames > 0 {
+        let (a50, a95) = stats.audio_percentiles();
+        println!(
+            "audio: {} frames ({:.1} fps), {:.0} kb/s, latency p50 {a50:.0} ms, p95 {a95:.0} ms",
+            stats.audio_frames,
+            stats.audio_fps(),
+            stats.audio_kbit()
+        );
+    } else {
+        println!("audio: no frames received");
+    }
     Ok(())
 }
 
@@ -119,6 +192,8 @@ pub async fn run(
     save_frames: Option<&Path>,
     fingerprint: Option<&str>,
     send_input: Option<SendInput>,
+    // Some(play) requests audio; `play` also opens a local output device.
+    audio: Option<bool>,
 ) -> Result<ViewerStats, Box<dyn std::error::Error>> {
     if seconds == 0 {
         return Err(io::Error::other("--seconds must be at least 1").into());
@@ -156,6 +231,7 @@ pub async fn run(
             deadline,
             save_frames,
             send_input,
+            audio,
             &mut stats,
             reconnected,
             &mut backoff,
@@ -232,6 +308,7 @@ async fn session_attempt(
     deadline: Instant,
     save_frames: Option<&Path>,
     send_input: Option<SendInput>,
+    audio: Option<bool>,
     stats: &mut ViewerStats,
     reconnected: bool,
     backoff: &mut Backoff,
@@ -241,11 +318,19 @@ async fn session_attempt(
         Err(e) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
     };
     let mut stream = stream;
-    let host =
-        match viewer_handshake(&mut stream, current_platform(), false, code, fingerprint).await {
-            Ok(host) => host,
-            Err(e) => return classify_handshake(e),
-        };
+    let wants_audio = audio.is_some();
+    let host = match viewer_handshake(
+        &mut stream,
+        current_platform(),
+        wants_audio,
+        code,
+        fingerprint,
+    )
+    .await
+    {
+        Ok(host) => host,
+        Err(e) => return classify_handshake(e),
+    };
     backoff.reset();
     let trust = if fingerprint.is_some() {
         "pinned"
@@ -274,8 +359,55 @@ async fn session_attempt(
         }
     }
 
+    let audio_sink = match audio {
+        Some(play) => match AudioDecoder::new() {
+            Ok(decoder) => {
+                let playback = if play {
+                    match Playback::start() {
+                        Ok(p) => {
+                            println!("audio output: {}", p.device);
+                            Some(p)
+                        }
+                        Err(e) => {
+                            println!("audio playback unavailable: {e} (frames are measured only)");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                Some(AudioSink {
+                    decoder,
+                    jitter: JitterBuffer::new(),
+                    playback,
+                    last_video_ts_us: None,
+                })
+            }
+            Err(e) => {
+                println!("opus decoder unavailable: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+
     let (reader, mut writer) = tokio::io::split(stream);
-    receive_loop(reader, &mut writer, deadline, save_frames, stats).await
+    receive_loop(
+        reader,
+        &mut writer,
+        deadline,
+        save_frames,
+        stats,
+        audio_sink,
+    )
+    .await
+}
+
+struct AudioSink {
+    decoder: AudioDecoder,
+    jitter: JitterBuffer,
+    playback: Option<Playback>,
+    last_video_ts_us: Option<u64>,
 }
 
 /// Exercises the input path end-to-end: `Move` only moves the pointer (safe
@@ -351,6 +483,7 @@ async fn receive_loop(
     deadline: Instant,
     save_frames: Option<&Path>,
     stats: &mut ViewerStats,
+    mut audio: Option<AudioSink>,
 ) -> AttemptEnd {
     let deadline_timer = tokio::time::sleep_until(deadline.into());
     tokio::pin!(deadline_timer);
@@ -358,6 +491,8 @@ async fn receive_loop(
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut report_timer = tokio::time::interval(Duration::from_secs(1));
     report_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut audio_timer = tokio::time::interval(Duration::from_millis(20));
+    audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     // Owned reader task: timer-driven select arms must not cancel a mid-frame read.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -395,11 +530,40 @@ async fn receive_loop(
                         window_frames += 1;
                         stats.bytes += frame.jpeg.len() as u64;
                         stats.latencies_ms.push(now.saturating_sub(frame.capture_ts_us) as f64 / 1000.0);
+                        if let Some(sink) = audio.as_mut() {
+                            sink.last_video_ts_us = Some(frame.capture_ts_us);
+                        }
                         if let Some(dir) = save_frames {
                             if let Err(e) =
                                 std::fs::write(dir.join(format!("frame_{:06}.jpg", frame.frame_id)), &frame.jpeg)
                             {
                                 break 'session AttemptEnd::Fatal(format!("cannot save frame: {e}"));
+                            }
+                        }
+                    }
+                    Message::AudioFrame(frame) => {
+                        stats.audio_frames += 1;
+                        stats.audio_bytes += frame.opus.len() as u64;
+                        stats.audio_latencies_ms.push(
+                            ssc_capture::now_us().saturating_sub(frame.ts_us) as f64 / 1000.0,
+                        );
+                        if let Some(sink) = audio.as_mut() {
+                            if let Some(video_ts) = sink.last_video_ts_us {
+                                let skew_us =
+                                    frame.ts_us as i64 - video_ts as i64;
+                                if skew_us.unsigned_abs() <= 5_000_000 {
+                                    stats.av_skew_ms.push(skew_us as f64 / 1000.0);
+                                }
+                            }
+                            match sink.decoder.decode(&frame.opus) {
+                                Ok(pcm) => sink.jitter.push(pcm),
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "audio decode failed; concealing");
+                                    if let Ok(pcm) = sink.decoder.conceal() {
+                                        sink.jitter.push(pcm);
+                                    }
+                                    sink.jitter.concealed += 1;
+                                }
                             }
                         }
                     }
@@ -448,14 +612,32 @@ async fn receive_loop(
                     let render_fps = window_frames as f32 / window as f32;
                     window_frames = 0;
                     window_started = Instant::now();
+                    let audio_buf_ms = audio
+                        .as_ref()
+                        .map(|sink| {
+                            sink.playback
+                                .as_ref()
+                                .map_or(sink.jitter.depth_ms(), |p| p.buffered_ms())
+                        })
+                        .unwrap_or(0);
+                    stats.audio_buf_samples_ms.push(f64::from(audio_buf_ms));
                     let report = PerfReport {
                         rtt_ms,
                         render_fps,
                         dropped_frames: 0,
-                        audio_buf_ms: 0,
+                        audio_buf_ms,
                     };
                     if let Err(e) = write_message(writer, &Message::PerfReport(report)).await {
                         break 'session AttemptEnd::Dropped(format!("write failed: {e}"));
+                    }
+                }
+            }
+            _ = audio_timer.tick() => {
+                if let Some(sink) = audio.as_mut() {
+                    if let Some(pcm) = sink.jitter.pop(Instant::now()) {
+                        if let Some(playback) = &sink.playback {
+                            playback.push(&pcm);
+                        }
                     }
                 }
             }

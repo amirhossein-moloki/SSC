@@ -161,8 +161,35 @@ function selectRole(role) {
     panelHost.classList.toggle("active", role === "host");
     panelViewer.classList.toggle("active", role === "viewer");
 }
-tabHost.addEventListener("click", () => selectRole("host"));
-tabViewer.addEventListener("click", () => selectRole("viewer"));
+tabHost.addEventListener("click", () => {
+    selectRole("host");
+    saveSettings("host");
+});
+tabViewer.addEventListener("click", () => {
+    selectRole("viewer");
+    saveSettings("viewer");
+});
+const startScreen = document.querySelector("#start-screen");
+const startHostBtn = document.querySelector("#start-host");
+const startViewerBtn = document.querySelector("#start-viewer");
+const startLastEl = document.querySelector("#start-last");
+function saveSettings(role) {
+    const addr = viewerAddr.value.trim();
+    void invoke("settings_save", {
+        lastRole: role,
+        recentViewer: addr.length > 0 ? addr : null,
+    }).catch(() => undefined);
+}
+function enterRole(role) {
+    startScreen.classList.add("hidden");
+    selectRole(role);
+    saveSettings(role);
+    if (role === "viewer") {
+        viewerAddr.focus();
+    }
+}
+startHostBtn.addEventListener("click", () => enterRole("host"));
+startViewerBtn.addEventListener("click", () => enterRole("viewer"));
 function setState(el, state) {
     el.textContent = state;
     el.dataset.state = state;
@@ -180,6 +207,8 @@ function setNotice(el, text) {
 const hostPort = document.querySelector("#host-port");
 const hostStartBtn = document.querySelector("#host-start");
 const hostStopBtn = document.querySelector("#host-stop");
+const hostDisconnectBtn = document.querySelector("#host-disconnect");
+const hostBlockBtn = document.querySelector("#host-block");
 const hostStateEl = document.querySelector("#host-state");
 const hostPeerEl = document.querySelector("#host-peer");
 const hostCodeEl = document.querySelector("#host-code");
@@ -190,10 +219,15 @@ const hostFpsEl = document.querySelector("#host-fps");
 const hostQualityEl = document.querySelector("#host-quality");
 const hostTargetEl = document.querySelector("#host-target");
 const hostControlEl = document.querySelector("#host-control");
+const hostAudioFramesEl = document.querySelector("#host-audio-frames");
+const hostAudioEl = document.querySelector("#host-audio");
 const hostNoticeEl = document.querySelector("#host-notice");
 const hostErrorEl = document.querySelector("#host-error");
 let hostTimer;
 function renderHost(snapshot) {
+    if (snapshot.running) {
+        startScreen.classList.add("hidden");
+    }
     setState(hostStateEl, snapshot.running ? snapshot.state : "idle");
     setText(hostPeerEl, snapshot.peer ? `peer ${snapshot.peer}` : "");
     setText(hostCodeEl, snapshot.running ? snapshot.code : "–");
@@ -209,10 +243,14 @@ function renderHost(snapshot) {
     setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
     setText(hostTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
     setText(hostControlEl, snapshot.running ? (snapshot.control_active ? "REMOTE CONTROL ACTIVE" : "idle") : "–");
+    setText(hostAudioFramesEl, String(snapshot.audio_frames));
+    setText(hostAudioEl, snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
     hostStartBtn.disabled = snapshot.running;
     hostStopBtn.disabled = !snapshot.running;
+    hostDisconnectBtn.disabled = snapshot.peer === null;
+    hostBlockBtn.disabled = snapshot.peer === null;
     hostPort.disabled = snapshot.running;
     if (snapshot.running && hostTimer === undefined) {
         hostTimer = window.setInterval(() => void pollHost(), 500);
@@ -251,6 +289,26 @@ hostStopBtn.addEventListener("click", async () => {
         setNotice(hostErrorEl, String(e));
     }
 });
+hostDisconnectBtn.addEventListener("click", async () => {
+    hostDisconnectBtn.disabled = true;
+    try {
+        await invoke("host_disconnect");
+    }
+    catch (e) {
+        setNotice(hostErrorEl, String(e));
+    }
+});
+hostBlockBtn.addEventListener("click", async () => {
+    try {
+        const blocked = await invoke("host_block");
+        if (blocked === null) {
+            setNotice(hostErrorEl, "No connected viewer to block");
+        }
+    }
+    catch (e) {
+        setNotice(hostErrorEl, String(e));
+    }
+});
 // --- Viewer
 const viewerAddr = document.querySelector("#viewer-addr");
 const viewerCode = document.querySelector("#viewer-code");
@@ -269,6 +327,10 @@ const viewerRttEl = document.querySelector("#viewer-rtt");
 const viewerReconnectsEl = document.querySelector("#viewer-reconnects");
 const viewerQualityEl = document.querySelector("#viewer-quality");
 const viewerTargetEl = document.querySelector("#viewer-target");
+const viewerAudioFramesEl = document.querySelector("#viewer-audio-frames");
+const viewerAudioBufEl = document.querySelector("#viewer-audio-buf");
+const viewerFullscreenBtn = document.querySelector("#viewer-fullscreen");
+const viewerBadgeEl = document.querySelector("#viewer-badge");
 const viewerNoticeEl = document.querySelector("#viewer-notice");
 const viewerErrorEl = document.querySelector("#viewer-error");
 let viewerTimer;
@@ -399,6 +461,9 @@ function startRemotePump() {
     void pullRemote(remoteGeneration);
 }
 function renderViewer(snapshot) {
+    if (snapshot.running) {
+        startScreen.classList.add("hidden");
+    }
     setState(viewerStateEl, snapshot.running ? snapshot.state : "idle");
     setText(viewerPeerEl, snapshot.host_fingerprint ? `host ${snapshot.host_fingerprint.slice(0, 16)}…` : snapshot.addr);
     setText(viewerSizeEl, snapshot.width > 0 ? `${snapshot.width}×${snapshot.height}` : "–");
@@ -408,6 +473,17 @@ function renderViewer(snapshot) {
     setText(viewerReconnectsEl, String(snapshot.reconnects));
     setText(viewerQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
     setText(viewerTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setText(viewerAudioFramesEl, String(snapshot.audio_frames));
+    setText(viewerAudioBufEl, snapshot.audio_active ? `${snapshot.audio_buf_ms.toFixed(0)} ms` : "off");
+    if (snapshot.running) {
+        const quality = snapshot.quality !== null ? `q${snapshot.quality}` : "q–";
+        const rtt = snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–";
+        viewerBadgeEl.textContent = `${quality} · ${rtt} · ${snapshot.fps.toFixed(0)} fps`;
+        viewerBadgeEl.style.display = "inline-block";
+    }
+    else {
+        viewerBadgeEl.style.display = "none";
+    }
     setNotice(viewerNoticeEl, snapshot.notice);
     setNotice(viewerErrorEl, snapshot.last_error);
     viewerConnectBtn.disabled = snapshot.running;
@@ -440,6 +516,7 @@ async function pollViewer() {
 viewerConnectBtn.addEventListener("click", async () => {
     viewerConnectBtn.disabled = true;
     setNotice(viewerErrorEl, null);
+    saveSettings("viewer");
     try {
         const snapshot = await invoke("viewer_connect", {
             addr: viewerAddr.value.trim(),
@@ -463,6 +540,34 @@ viewerDisconnectBtn.addEventListener("click", async () => {
         setNotice(viewerErrorEl, String(e));
     }
 });
+viewerFullscreenBtn.addEventListener("click", async () => {
+    try {
+        if (document.fullscreenElement) {
+            await document.exitFullscreen();
+        }
+        else {
+            await remoteCanvas.requestFullscreen();
+        }
+    }
+    catch (e) {
+        setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
+    }
+});
+void (async () => {
+    try {
+        const settings = await invoke("settings_load");
+        if (settings.recent_viewer) {
+            viewerAddr.value = settings.recent_viewer;
+        }
+        if (settings.last_role) {
+            const role = settings.last_role === "host" ? "Host" : "Viewer";
+            startLastEl.textContent = `Last time: ${role}`;
+        }
+    }
+    catch {
+        // First launch: defaults are fine.
+    }
+})();
 void pollHost();
 void pollViewer();
 stopBtn.addEventListener("click", async () => {

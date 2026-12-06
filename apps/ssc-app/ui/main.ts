@@ -189,6 +189,8 @@ interface HostSnapshot {
   quality: number | null;
   target_fps: number | null;
   control_active: boolean;
+  audio_frames: number;
+  audio_active: boolean;
 }
 
 interface ViewerSnapshot {
@@ -204,6 +206,9 @@ interface ViewerSnapshot {
   reconnects: number;
   quality: number | null;
   target_fps: number | null;
+  audio_frames: number;
+  audio_buf_ms: number;
+  audio_active: boolean;
   last_error: string | null;
   notice: string | null;
 }
@@ -219,8 +224,44 @@ function selectRole(role: "host" | "viewer"): void {
   panelHost.classList.toggle("active", role === "host");
   panelViewer.classList.toggle("active", role === "viewer");
 }
-tabHost.addEventListener("click", () => selectRole("host"));
-tabViewer.addEventListener("click", () => selectRole("viewer"));
+tabHost.addEventListener("click", () => {
+  selectRole("host");
+  saveSettings("host");
+});
+tabViewer.addEventListener("click", () => {
+  selectRole("viewer");
+  saveSettings("viewer");
+});
+
+interface Settings {
+  last_role: string | null;
+  recent_viewer: string | null;
+}
+
+const startScreen = document.querySelector<HTMLElement>("#start-screen")!;
+const startHostBtn = document.querySelector<HTMLButtonElement>("#start-host")!;
+const startViewerBtn = document.querySelector<HTMLButtonElement>("#start-viewer")!;
+const startLastEl = document.querySelector<HTMLElement>("#start-last")!;
+
+function saveSettings(role: string): void {
+  const addr = viewerAddr.value.trim();
+  void invoke("settings_save", {
+    lastRole: role,
+    recentViewer: addr.length > 0 ? addr : null,
+  }).catch(() => undefined);
+}
+
+function enterRole(role: "host" | "viewer"): void {
+  startScreen.classList.add("hidden");
+  selectRole(role);
+  saveSettings(role);
+  if (role === "viewer") {
+    viewerAddr.focus();
+  }
+}
+
+startHostBtn.addEventListener("click", () => enterRole("host"));
+startViewerBtn.addEventListener("click", () => enterRole("viewer"));
 
 function setState(el: HTMLElement, state: string): void {
   el.textContent = state;
@@ -243,6 +284,8 @@ function setNotice(el: HTMLElement, text: string | null): void {
 const hostPort = document.querySelector<HTMLInputElement>("#host-port")!;
 const hostStartBtn = document.querySelector<HTMLButtonElement>("#host-start")!;
 const hostStopBtn = document.querySelector<HTMLButtonElement>("#host-stop")!;
+const hostDisconnectBtn = document.querySelector<HTMLButtonElement>("#host-disconnect")!;
+const hostBlockBtn = document.querySelector<HTMLButtonElement>("#host-block")!;
 const hostStateEl = document.querySelector<HTMLElement>("#host-state")!;
 const hostPeerEl = document.querySelector<HTMLElement>("#host-peer")!;
 const hostCodeEl = document.querySelector<HTMLElement>("#host-code")!;
@@ -253,12 +296,17 @@ const hostFpsEl = document.querySelector<HTMLElement>("#host-fps")!;
 const hostQualityEl = document.querySelector<HTMLElement>("#host-quality")!;
 const hostTargetEl = document.querySelector<HTMLElement>("#host-target")!;
 const hostControlEl = document.querySelector<HTMLElement>("#host-control")!;
+const hostAudioFramesEl = document.querySelector<HTMLElement>("#host-audio-frames")!;
+const hostAudioEl = document.querySelector<HTMLElement>("#host-audio")!;
 const hostNoticeEl = document.querySelector<HTMLDivElement>("#host-notice")!;
 const hostErrorEl = document.querySelector<HTMLDivElement>("#host-error")!;
 
 let hostTimer: number | undefined;
 
 function renderHost(snapshot: HostSnapshot): void {
+  if (snapshot.running) {
+    startScreen.classList.add("hidden");
+  }
   setState(hostStateEl, snapshot.running ? snapshot.state : "idle");
   setText(hostPeerEl, snapshot.peer ? `peer ${snapshot.peer}` : "");
   setText(hostCodeEl, snapshot.running ? snapshot.code : "–");
@@ -274,10 +322,14 @@ function renderHost(snapshot: HostSnapshot): void {
   setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
   setText(hostTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
   setText(hostControlEl, snapshot.running ? (snapshot.control_active ? "REMOTE CONTROL ACTIVE" : "idle") : "–");
+  setText(hostAudioFramesEl, String(snapshot.audio_frames));
+  setText(hostAudioEl, snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
   setNotice(hostNoticeEl, snapshot.notice);
   setNotice(hostErrorEl, snapshot.last_error);
   hostStartBtn.disabled = snapshot.running;
   hostStopBtn.disabled = !snapshot.running;
+  hostDisconnectBtn.disabled = snapshot.peer === null;
+  hostBlockBtn.disabled = snapshot.peer === null;
   hostPort.disabled = snapshot.running;
   if (snapshot.running && hostTimer === undefined) {
     hostTimer = window.setInterval(() => void pollHost(), 500);
@@ -296,8 +348,7 @@ async function pollHost(): Promise<void> {
   }
 }
 
-hostStartBtn.addEventListener("click", async () => {
-  hostStartBtn.disabled = true;
+hostStartBtn.addEventListener("click", async () => {  hostStartBtn.disabled = true;
   setNotice(hostErrorEl, null);
   const port = Number.parseInt(hostPort.value, 10);
   try {
@@ -312,6 +363,26 @@ hostStopBtn.addEventListener("click", async () => {
   hostStopBtn.disabled = true;
   try {
     await invoke("host_stop");
+  } catch (e) {
+    setNotice(hostErrorEl, String(e));
+  }
+});
+
+hostDisconnectBtn.addEventListener("click", async () => {
+  hostDisconnectBtn.disabled = true;
+  try {
+    await invoke("host_disconnect");
+  } catch (e) {
+    setNotice(hostErrorEl, String(e));
+  }
+});
+
+hostBlockBtn.addEventListener("click", async () => {
+  try {
+    const blocked = await invoke<string | null>("host_block");
+    if (blocked === null) {
+      setNotice(hostErrorEl, "No connected viewer to block");
+    }
   } catch (e) {
     setNotice(hostErrorEl, String(e));
   }
@@ -336,6 +407,10 @@ const viewerRttEl = document.querySelector<HTMLElement>("#viewer-rtt")!;
 const viewerReconnectsEl = document.querySelector<HTMLElement>("#viewer-reconnects")!;
 const viewerQualityEl = document.querySelector<HTMLElement>("#viewer-quality")!;
 const viewerTargetEl = document.querySelector<HTMLElement>("#viewer-target")!;
+const viewerAudioFramesEl = document.querySelector<HTMLElement>("#viewer-audio-frames")!;
+const viewerAudioBufEl = document.querySelector<HTMLElement>("#viewer-audio-buf")!;
+const viewerFullscreenBtn = document.querySelector<HTMLButtonElement>("#viewer-fullscreen")!;
+const viewerBadgeEl = document.querySelector<HTMLElement>("#viewer-badge")!;
 const viewerNoticeEl = document.querySelector<HTMLDivElement>("#viewer-notice")!;
 const viewerErrorEl = document.querySelector<HTMLDivElement>("#viewer-error")!;
 
@@ -488,6 +563,9 @@ function startRemotePump(): void {
 }
 
 function renderViewer(snapshot: ViewerSnapshot): void {
+  if (snapshot.running) {
+    startScreen.classList.add("hidden");
+  }
   setState(viewerStateEl, snapshot.running ? snapshot.state : "idle");
   setText(viewerPeerEl, snapshot.host_fingerprint ? `host ${snapshot.host_fingerprint.slice(0, 16)}…` : snapshot.addr);
   setText(
@@ -500,6 +578,16 @@ function renderViewer(snapshot: ViewerSnapshot): void {
   setText(viewerReconnectsEl, String(snapshot.reconnects));
   setText(viewerQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
   setText(viewerTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+  setText(viewerAudioFramesEl, String(snapshot.audio_frames));
+  setText(viewerAudioBufEl, snapshot.audio_active ? `${snapshot.audio_buf_ms.toFixed(0)} ms` : "off");
+  if (snapshot.running) {
+    const quality = snapshot.quality !== null ? `q${snapshot.quality}` : "q–";
+    const rtt = snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–";
+    viewerBadgeEl.textContent = `${quality} · ${rtt} · ${snapshot.fps.toFixed(0)} fps`;
+    viewerBadgeEl.style.display = "inline-block";
+  } else {
+    viewerBadgeEl.style.display = "none";
+  }
   setNotice(viewerNoticeEl, snapshot.notice);
   setNotice(viewerErrorEl, snapshot.last_error);
   viewerConnectBtn.disabled = snapshot.running;
@@ -532,6 +620,7 @@ async function pollViewer(): Promise<void> {
 viewerConnectBtn.addEventListener("click", async () => {
   viewerConnectBtn.disabled = true;
   setNotice(viewerErrorEl, null);
+  saveSettings("viewer");
   try {
     const snapshot = await invoke<ViewerSnapshot>("viewer_connect", {
       addr: viewerAddr.value.trim(),
@@ -554,6 +643,33 @@ viewerDisconnectBtn.addEventListener("click", async () => {
     setNotice(viewerErrorEl, String(e));
   }
 });
+
+viewerFullscreenBtn.addEventListener("click", async () => {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else {
+      await remoteCanvas.requestFullscreen();
+    }
+  } catch (e) {
+    setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
+  }
+});
+
+void (async () => {
+  try {
+    const settings = await invoke<Settings>("settings_load");
+    if (settings.recent_viewer) {
+      viewerAddr.value = settings.recent_viewer;
+    }
+    if (settings.last_role) {
+      const role = settings.last_role === "host" ? "Host" : "Viewer";
+      startLastEl.textContent = `Last time: ${role}`;
+    }
+  } catch {
+    // First launch: defaults are fine.
+  }
+})();
 
 void pollHost();
 void pollViewer();

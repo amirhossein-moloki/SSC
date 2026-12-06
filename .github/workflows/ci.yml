@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   check:
@@ -25,3 +26,45 @@ jobs:
         run: cargo test --workspace
       - name: Build
         run: cargo build --workspace
+
+  # M7: installable builds per OS. macOS DMG is unsigned (see README).
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi
+            artifact: msi
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            artifact: dmg
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage
+            artifact: appimage
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux system dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libasound2-dev cmake
+      - name: Install tauri-cli
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Generate icon set
+        run: cargo tauri icon apps/ssc-app/icons/icon.png -o apps/ssc-app/icons
+      - name: Bundle installer
+        run: cargo tauri build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ssc-${{ matrix.os }}-${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/bundle/**

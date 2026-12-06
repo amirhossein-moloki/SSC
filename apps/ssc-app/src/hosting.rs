@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ssc_capture::{CaptureError, CaptureSource, Frame};
-use ssc_core::protocol::{Goodbye, Message, PerfAdjust, Ping, Pong, VideoFrame};
+use ssc_core::protocol::{
+    AudioFrame, ErrorCode, ErrorMsg, Goodbye, Message, PerfAdjust, Ping, Pong, VideoFrame,
+};
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
@@ -45,10 +47,17 @@ pub struct HostSnapshot {
     pub target_fps: Option<u16>,
     /// True while an authenticated viewer has injected input (M4-T6).
     pub control_active: bool,
+    /// Encoded system-audio frames sent this session (M5-T6).
+    pub audio_frames: u64,
+    pub audio_active: bool,
 }
 
 pub struct HostShared {
     pub stop: AtomicBool,
+    /// Set by the UI to end the current viewer session (hosting continues).
+    pub abort_session: AtomicBool,
+    /// Peers refused for the lifetime of this hosting run (M6-T2 "block").
+    pub blocked: Mutex<Vec<std::net::IpAddr>>,
     pub status: Mutex<HostSnapshot>,
 }
 
@@ -56,8 +65,37 @@ impl HostShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             stop: AtomicBool::new(false),
+            abort_session: AtomicBool::new(false),
+            blocked: Mutex::new(Vec::new()),
             status: Mutex::new(HostSnapshot::default()),
         })
+    }
+
+    /// Ends the current viewer session; the listener keeps running (M6-T2).
+    pub fn disconnect_viewer(&self) {
+        self.abort_session.store(true, Ordering::SeqCst);
+    }
+
+    /// Refuses the connected peer's IP for this hosting run and drops it.
+    pub fn block_current_peer(&self) -> Option<String> {
+        let peer = self
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peer
+            .clone()?;
+        let (host, _) = peer.rsplit_once(':')?;
+        let ip: std::net::IpAddr = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .ok()?;
+        self.blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ip);
+        self.disconnect_viewer();
+        Some(ip.to_string())
     }
 }
 
@@ -83,6 +121,13 @@ pub fn start(
     }
     let identity = load_or_create(&ssc_net::cert::identity_dir(data_dir))
         .map_err(|e| format!("host identity: {e}"))?;
+    shared.stop.store(false, Ordering::SeqCst);
+    shared.abort_session.store(false, Ordering::SeqCst);
+    shared
+        .blocked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     let fingerprint =
         cert_fingerprint_hex(&identity.cert_pem).map_err(|e| format!("host identity: {e}"))?;
     let code = match code {
@@ -152,6 +197,7 @@ async fn run_host(
     code: String,
     port: u16,
 ) {
+    let mut code = code;
     let tls_config = match tls::server_config(&identity) {
         Ok(config) => config,
         Err(e) => {
@@ -169,7 +215,9 @@ async fn run_host(
             update(&shared, |s| {
                 s.running = false;
                 s.state = "error".into();
-                s.last_error = Some(format!("bind port {port}: {e}"));
+                s.last_error = Some(format!(
+                    "cannot listen on port {port} — choose another port or allow SSC through the firewall ({e})"
+                ));
             });
             return;
         }
@@ -201,11 +249,26 @@ async fn run_host(
             s.peer = Some(peer.to_string());
             s.notice = None;
         });
+        if shared
+            .blocked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&peer.ip())
+        {
+            update(&shared, |s| {
+                s.state = "listening".into();
+                s.peer = None;
+                s.notice = Some(format!("refused blocked peer {}", peer.ip()));
+            });
+            continue;
+        }
 
+        shared.abort_session.store(false, Ordering::SeqCst);
         let outcome = session(stream, peer, &code, &mut lockout, &shared).await;
-        let (notice, error) = match outcome {
-            Ok(summary) => (Some(summary), None),
-            Err(e) => (None, Some(e)),
+        let (notice, error, authorized) = match outcome {
+            Ok(SessionOutcome::AuthorizedSession(summary)) => (Some(summary), None, true),
+            Ok(SessionOutcome::Rejected(notice)) => (Some(notice), None, false),
+            Err(e) => (None, Some(e), false),
         };
         update(&shared, |s| {
             s.state = "listening".into();
@@ -217,7 +280,17 @@ async fn run_host(
             s.quality = None;
             s.target_fps = None;
             s.control_active = false;
+            s.audio_frames = 0;
+            s.audio_active = false;
         });
+        // A fresh code per authorized session (SPEC §9); a session-less
+        // rejection keeps the current code so the honest viewer can retry.
+        if authorized {
+            if let Ok(next) = generate_pairing_code() {
+                code = next.clone();
+                update(&shared, |s| s.code = next);
+            }
+        }
     }
 
     update(&shared, |s| {
@@ -227,13 +300,19 @@ async fn run_host(
     });
 }
 
+/// One accepted connection: only an authenticated session rotates the pairing code.
+enum SessionOutcome {
+    AuthorizedSession(String),
+    Rejected(String),
+}
+
 async fn session(
     stream: tls::HostStream,
     peer: std::net::SocketAddr,
     code: &str,
     lockout: &mut Lockout,
     shared: &Arc<HostShared>,
-) -> Result<String, String> {
+) -> Result<SessionOutcome, String> {
     let captured = tokio::task::spawn_blocking(
         || -> Result<(Box<dyn CaptureSource>, Frame), CaptureError> {
             let mut source = ssc_capture::primary(STREAM_FPS)?;
@@ -272,7 +351,7 @@ async fn session(
                 _ => None,
             };
             if let Some(notice) = notice {
-                return Ok(notice);
+                return Ok(SessionOutcome::Rejected(notice));
             }
             return Err(format!("handshake failed: {e}"));
         }
@@ -292,7 +371,54 @@ async fn session(
     });
 
     let input = build_injector(first.width, first.height, shared);
-    stream_video(stream, source, first, input, shared).await
+    let audio = if viewer.wants_audio {
+        start_audio(shared, &mut stream).await
+    } else {
+        None
+    };
+    stream_video(stream, source, first, input, audio, shared)
+        .await
+        .map(SessionOutcome::AuthorizedSession)
+}
+
+/// `SSC_AUDIO=off|mock` overrides the real loopback backend for scripted tests.
+fn audio_mode() -> Result<bool /*mock*/, String> {
+    match std::env::var("SSC_AUDIO").unwrap_or_default().as_str() {
+        "off" | "0" => Err("disabled".into()),
+        "mock" | "tone" => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+async fn start_audio(
+    shared: &Arc<HostShared>,
+    stream: &mut tls::HostStream,
+) -> Option<ssc_audio::AudioHandle> {
+    match audio_mode() {
+        Err(_) => None,
+        Ok(mock) => match ssc_audio::start_session_audio(mock) {
+            Ok(handle) => {
+                update(shared, |s| {
+                    s.audio_active = true;
+                    s.notice = Some(format!("system audio: {}", handle.device));
+                });
+                Some(handle)
+            }
+            Err(e) => {
+                update(shared, |s| {
+                    s.notice = Some(format!(
+                        "system audio is unavailable; video and control continue — check the default output device ({e})"
+                    ));
+                });
+                let message = Message::Error(ErrorMsg {
+                    code: ErrorCode::AudioUnavailable,
+                    message: e.to_string(),
+                });
+                let _ = write_message(stream, &message).await;
+                None
+            }
+        },
+    }
 }
 
 /// Creates the injection thread for an authenticated session. `SSC_MOCK_INPUT=1`
@@ -338,9 +464,10 @@ async fn stream_video(
     source: Box<dyn CaptureSource>,
     first: Frame,
     mut input: Option<InjectorHandle>,
+    mut audio: Option<ssc_audio::AudioHandle>,
     shared: &Arc<HostShared>,
 ) -> Result<String, String> {
-    let (latest, stop_capture, capture_thread) = spawn_capture(source, first);
+    let capture = spawn_capture(source, first);
     let (reader, mut writer) = tokio::io::split(stream);
     let mut session = Session::authenticated(Instant::now());
     let mut adapt = AdaptiveEncoder::new(u16::try_from(STREAM_FPS).unwrap_or(30));
@@ -388,6 +515,7 @@ async fn stream_video(
     let mut frame_id = 0u64;
     let mut window_frames = 0u64;
     let mut window_started = started;
+    let mut audio_frames = 0u64;
     let mut end_reason = String::from("host closed the session");
 
     'session: loop {
@@ -452,12 +580,12 @@ async fn stream_video(
                 }
             }
             _ = video_timer.tick() => {
-                let maybe = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let maybe = capture.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let Some(frame) = maybe else { continue; };
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _))) =
                     frame_tx.try_send((frame, adapt.quality()))
                 {
-                    *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                    *capture.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                 }
             }
             encoded = encoded_rx.recv() => {
@@ -487,9 +615,48 @@ async fn stream_video(
                     break 'session;
                 }
             }
+            item = async {
+                match audio.as_mut() {
+                    Some(handle) => handle.rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(item) = item else {
+                    audio = None;
+                    update(shared, |s| s.audio_active = false);
+                    continue;
+                };
+                audio_frames += 1;
+                update(shared, |s| s.audio_frames = audio_frames);
+                let message = Message::AudioFrame(AudioFrame {
+                    seq: item.seq,
+                    ts_us: item.capture_ts_us,
+                    opus: item.bytes,
+                });
+                if write_message(&mut writer, &message).await.is_err() {
+                    end_reason = String::from("write failed (viewer disconnected)");
+                    break 'session;
+                }
+            }
             _ = watchdog.tick() => {
                 if shared.stop.load(Ordering::SeqCst) {
                     end_reason = String::from("host stopped");
+                    break 'session;
+                }
+                if shared.abort_session.swap(false, Ordering::SeqCst) {
+                    end_reason = String::from("host disconnected the viewer");
+                    break 'session;
+                }
+                if capture.dead.load(Ordering::SeqCst) {
+                    let _ = write_message(
+                        &mut writer,
+                        &Message::Error(ErrorMsg {
+                            code: ErrorCode::CaptureLost,
+                            message: "screen capture stopped — reconnect to resume sharing".into(),
+                        }),
+                    )
+                    .await;
+                    end_reason = String::from("capture lost");
                     break 'session;
                 }
                 let window = window_started.elapsed().as_secs_f64();
@@ -534,15 +701,19 @@ async fn stream_video(
     drop(frame_tx);
     drop(encoded_rx);
     encoder_task.abort();
-    stop_capture.store(true, Ordering::Relaxed);
-    if capture_thread.join().is_err() {
+    capture.stop.store(true, Ordering::Relaxed);
+    if capture.thread.join().is_err() {
         tracing::warn!("capture thread panicked");
     }
     if let Some(mut injector) = input.take() {
         // Teardown releases every held key/button (ADR-008).
         injector.close();
     }
-    update(shared, |s| s.control_active = false);
+    drop(audio);
+    update(shared, |s| {
+        s.control_active = false;
+        s.audio_active = false;
+    });
     let secs = started.elapsed().as_secs_f64();
     Ok(format!(
         "{end_reason} — {secs:.1} s, {frames} frames ({:.1} fps)",
@@ -574,18 +745,20 @@ struct Encoded {
     jpeg: Vec<u8>,
 }
 
-fn spawn_capture(
-    source: Box<dyn CaptureSource>,
-    first: Frame,
-) -> (
-    Arc<Mutex<Option<Frame>>>,
-    Arc<AtomicBool>,
-    thread::JoinHandle<()>,
-) {
+struct CaptureHandle {
+    latest: Arc<Mutex<Option<Frame>>>,
+    stop: Arc<AtomicBool>,
+    dead: Arc<AtomicBool>,
+    thread: thread::JoinHandle<()>,
+}
+
+fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle {
     let latest = Arc::new(Mutex::new(Some(first)));
     let stop = Arc::new(AtomicBool::new(false));
+    let dead = Arc::new(AtomicBool::new(false));
     let slot = Arc::clone(&latest);
     let flag = Arc::clone(&stop);
+    let failed = Arc::clone(&dead);
     let handle = thread::spawn(move || {
         let mut source = source;
         loop {
@@ -594,12 +767,36 @@ fn spawn_capture(
             }
             match source.next_frame() {
                 Ok(frame) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame),
-                Err(_) => break,
+                Err(_) => {
+                    // ARCHITECTURE §11: retry 3x at 500 ms, then declare the
+                    // capture lost so the session tells the viewer.
+                    let mut recovered = false;
+                    for _ in 0..3 {
+                        if flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(500));
+                        if let Ok(frame) = source.next_frame() {
+                            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                            recovered = true;
+                            break;
+                        }
+                    }
+                    if !recovered {
+                        failed.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
             }
         }
         source.stop();
     });
-    (latest, stop, handle)
+    CaptureHandle {
+        latest,
+        stop,
+        dead,
+        thread: handle,
+    }
 }
 
 /// Creates the shared host state container (one per app process).

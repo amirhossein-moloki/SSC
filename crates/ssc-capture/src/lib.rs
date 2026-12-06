@@ -65,9 +65,15 @@ impl Frame {
 /// Capture failures. All are recoverable values; the session decides policy.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
-    #[error("screen capture is not supported on this platform or session")]
+    #[error(
+        "screen capture is not supported on this platform or session — on Linux, log in with \
+         an X11 session (Wayland is not supported yet)"
+    )]
     NotSupported,
-    #[error("screen capture permission was not granted")]
+    #[error(
+        "screen recording permission was not granted — allow SSC in System Settings → \
+         Privacy & Security → Screen Recording, then start sharing again"
+    )]
     PermissionDenied,
     #[error("capture stream is closed")]
     Closed,

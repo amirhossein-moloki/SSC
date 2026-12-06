@@ -10,8 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ssc_audio::{AudioDecoder, JitterBuffer, Playback};
 use ssc_core::protocol::{
-    Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport, Ping, Pong,
+    ErrorCode, Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport,
+    Ping, Pong,
 };
 use ssc_input::Coalescer;
 use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
@@ -38,6 +40,10 @@ pub struct ViewerSnapshot {
     pub reconnects: u32,
     pub last_error: Option<String>,
     pub notice: Option<String>,
+    /// Host system-audio frames rendered this session (M5).
+    pub audio_frames: u64,
+    pub audio_buf_ms: u32,
+    pub audio_active: bool,
 }
 
 pub struct ViewerShared {
@@ -278,6 +284,7 @@ async fn run(shared: Arc<ViewerShared>, addr: String, code: String, fingerprint:
             }
             AttemptEnd::Fatal(message) => return finish_error(&shared, message),
             AttemptEnd::Dropped(reason) => {
+                let reason = friendly_attempt_reason(&reason);
                 let wait = match backoff.next_wait(Instant::now()) {
                     Ok(wait) => wait,
                     Err(give_up) => {
@@ -306,6 +313,7 @@ fn finish(shared: &ViewerShared, notice: &str) {
         s.state = "stopped".into();
         s.notice = Some(notice.to_owned());
         s.last_error = None;
+        s.audio_active = false;
     });
 }
 
@@ -314,6 +322,7 @@ fn finish_error(shared: &ViewerShared, message: String) {
         s.running = false;
         s.state = "error".into();
         s.last_error = Some(message);
+        s.audio_active = false;
     });
 }
 
@@ -348,11 +357,12 @@ async fn attempt(
         Err(e) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
     };
     let mut stream = stream;
-    let host = match viewer_handshake(&mut stream, current_platform(), false, code, expected).await
-    {
-        Ok(host) => host,
-        Err(e) => return classify_handshake(e),
-    };
+    let audio_on = !matches!(std::env::var("SSC_AUDIO").as_deref(), Ok("off") | Ok("0"));
+    let host =
+        match viewer_handshake(&mut stream, current_platform(), audio_on, code, expected).await {
+            Ok(host) => host,
+            Err(e) => return classify_handshake(e),
+        };
     backoff.reset();
     update(shared, |s| {
         s.state = "connected".into();
@@ -370,6 +380,12 @@ async fn attempt(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .frames;
+    let mut audio = if audio_on {
+        build_viewer_audio(shared)
+    } else {
+        None
+    };
+    update(shared, |s| s.audio_active = audio.is_some());
 
     let (reader, mut writer) = tokio::io::split(stream);
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputBatch>();
@@ -392,6 +408,8 @@ async fn attempt(
     report_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut audio_timer = tokio::time::interval(Duration::from_millis(20));
+    audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut frames = 0u64;
     let mut window_frames = 0u64;
@@ -423,6 +441,20 @@ async fn attempt(
                             Some(frame.jpeg);
                         shared.seq.fetch_add(1, Ordering::SeqCst);
                     }
+                    Message::AudioFrame(frame) => {
+                        if let Some(sink) = audio.as_mut() {
+                            match sink.decoder.decode(&frame.opus) {
+                                Ok(pcm) => sink.jitter.push(pcm),
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "audio decode failed; concealing");
+                                    if let Ok(pcm) = sink.decoder.conceal() {
+                                        sink.jitter.push(pcm);
+                                    }
+                                }
+                            }
+                            update(shared, |s| s.audio_frames += 1);
+                        }
+                    }
                     Message::Ping(ping) => {
                         if write_message(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
                             .await
@@ -444,7 +476,15 @@ async fn attempt(
                         break 'session AttemptEnd::HostLeft(goodbye.reason);
                     }
                     Message::Error(err) => {
-                        break 'session AttemptEnd::Fatal(format!("host error: {}", err.message));
+                        let message = if err.code == ErrorCode::CaptureLost {
+                            format!(
+                                "host lost screen capture ({}); ask the host to restart sharing",
+                                err.message
+                            )
+                        } else {
+                            format!("host error: {}", err.message)
+                        };
+                        break 'session AttemptEnd::Fatal(message);
                     }
                     _ => {}
                 }
@@ -470,12 +510,23 @@ async fn attempt(
                         s.rtt_ms = rtt_ms;
                         s.width = width;
                         s.height = height;
+                        s.audio_buf_ms = audio
+                            .as_ref()
+                            .map_or(0, |sink| {
+                                sink.playback
+                                    .as_ref()
+                                    .map_or(sink.jitter.depth_ms(), |p| p.buffered_ms())
+                            });
                     });
                     let report = PerfReport {
                         rtt_ms,
                         render_fps,
                         dropped_frames: 0,
-                        audio_buf_ms: 0,
+                        audio_buf_ms: audio.as_ref().map_or(0, |sink| {
+                            sink.playback
+                                .as_ref()
+                                .map_or(sink.jitter.depth_ms(), |p| p.buffered_ms())
+                        }),
                     };
                     if write_message(&mut writer, &Message::PerfReport(report))
                         .await
@@ -490,6 +541,15 @@ async fn attempt(
                     break 'session AttemptEnd::Stop;
                 }
             }
+            _ = audio_timer.tick() => {
+                if let Some(sink) = audio.as_mut() {
+                    if let Some(pcm) = sink.jitter.pop(Instant::now()) {
+                        if let Some(playback) = &sink.playback {
+                            playback.push(&pcm);
+                        }
+                    }
+                }
+            }
             Some(batch) = input_rx.recv() => {
                 if write_message(&mut writer, &Message::InputBatch(batch))
                     .await
@@ -502,6 +562,8 @@ async fn attempt(
     };
 
     *shared.input.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    drop(audio);
+    update(shared, |s| s.audio_active = false);
     // Teardown always tells the host to release held input (ADR-008).
     let _ = write_message(
         &mut writer,
@@ -526,6 +588,55 @@ async fn attempt(
     drop(rx);
     reader_task.abort();
     outcome
+}
+
+struct ViewerAudio {
+    decoder: AudioDecoder,
+    jitter: JitterBuffer,
+    playback: Option<Playback>,
+}
+
+fn build_viewer_audio(shared: &ViewerShared) -> Option<ViewerAudio> {
+    let decoder = match AudioDecoder::new() {
+        Ok(decoder) => decoder,
+        Err(e) => {
+            update(shared, |s| {
+                s.notice = Some(format!("audio decoder unavailable: {e}"))
+            });
+            return None;
+        }
+    };
+    let playback = match Playback::start() {
+        Ok(playback) => Some(playback),
+        Err(e) => {
+            update(shared, |s| {
+                s.notice = Some(format!("audio playback unavailable: {e} (video continues)"))
+            });
+            None
+        }
+    };
+    Some(ViewerAudio {
+        decoder,
+        jitter: JitterBuffer::new(),
+        playback,
+    })
+}
+
+/// Turns the common transport failures into a message with a next step
+/// (M6-T6). Unknown reasons keep the technical text; they are rare.
+fn friendly_attempt_reason(reason: &str) -> String {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("refused") {
+        "the host is not accepting connections — check it is still sharing and the address/port are correct".into()
+    } else if lower.contains("certificate") || lower.contains("tls") {
+        "secure handshake failed — the address may not be an SSC host".into()
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "connection timed out — check both devices are on the same network and the firewall allows SSC".into()
+    } else if lower.contains("unreachable") || lower.contains("no route") {
+        "host unreachable — check both devices are on the same network".into()
+    } else {
+        reason.to_owned()
+    }
 }
 
 fn classify_handshake(e: SessionError) -> AttemptEnd {

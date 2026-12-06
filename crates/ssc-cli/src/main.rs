@@ -65,6 +65,12 @@ enum Cmd {
         /// Simulate input injection (log only; never moves the real cursor)
         #[arg(long)]
         mock_input: bool,
+        /// Disable system-audio capture
+        #[arg(long)]
+        no_audio: bool,
+        /// Stream a synthetic tone instead of capturing the system output
+        #[arg(long)]
+        mock_audio: bool,
         /// Directory for the self-signed identity (cert.pem/key.pem)
         #[arg(long, default_value = "./out/ssc-host")]
         data_dir: PathBuf,
@@ -90,6 +96,9 @@ enum Cmd {
         /// only, safe on a real host; `full` = click/key/text, mock hosts only)
         #[arg(long, value_enum)]
         send_input: Option<viewer::SendInput>,
+        /// Request and play host system audio
+        #[arg(long)]
+        audio: bool,
     },
     /// Loopback host+viewer benchmark over TLS (p50/p95 latency, fps, bitrate)
     Bench {
@@ -131,6 +140,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fps,
             mock,
             mock_input,
+            no_audio,
+            mock_audio,
             data_dir,
             once,
         } => {
@@ -141,6 +152,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fps,
                 mock,
                 mock_input,
+                no_audio,
+                mock_audio,
                 data_dir,
                 once,
             })
@@ -153,6 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             save_frames,
             fingerprint,
             send_input,
+            audio,
         } => {
             viewer::connect(viewer::ConnectConfig {
                 addr,
@@ -161,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 save_frames,
                 fingerprint,
                 send_input,
+                audio,
             })
             .await
         }

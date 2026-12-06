@@ -167,6 +167,74 @@ fn host_stop(state: tauri::State<'_, Arc<hosting::HostShared>>) {
 }
 
 #[tauri::command]
+fn host_disconnect(state: tauri::State<'_, Arc<hosting::HostShared>>) {
+    state.disconnect_viewer();
+}
+
+/// Drops the current viewer and refuses that peer IP until hosting stops.
+#[tauri::command]
+fn host_block(state: tauri::State<'_, Arc<hosting::HostShared>>) -> Option<String> {
+    state.block_current_peer()
+}
+
+/// Last role and last viewer address (M6-T4). Plain text, two keys, so no
+/// extra serialization dependency is needed.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+struct Settings {
+    last_role: Option<String>,
+    recent_viewer: Option<String>,
+}
+
+fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("settings.txt"))
+}
+
+#[tauri::command]
+fn settings_load(app: tauri::AppHandle) -> Settings {
+    let Ok(path) = settings_path(&app) else {
+        return Settings::default();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Settings::default();
+    };
+    let mut settings = Settings::default();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("last_role=") {
+            if value == "host" || value == "viewer" {
+                settings.last_role = Some(value.to_owned());
+            }
+        } else if let Some(value) = line.strip_prefix("recent_viewer=") {
+            if !value.is_empty() {
+                settings.recent_viewer = Some(value.to_owned());
+            }
+        }
+    }
+    settings
+}
+
+#[tauri::command]
+fn settings_save(
+    app: tauri::AppHandle,
+    last_role: Option<String>,
+    recent_viewer: Option<String>,
+) -> Result<(), String> {
+    let path = settings_path(&app)?;
+    let mut body = String::new();
+    if let Some(role) = last_role.filter(|r| r == "host" || r == "viewer") {
+        body.push_str(&format!("last_role={role}\n"));
+    }
+    if let Some(addr) = recent_viewer {
+        let addr: String = addr.trim().chars().take(80).collect();
+        if !addr.is_empty() {
+            body.push_str(&format!("recent_viewer={addr}\n"));
+        }
+    }
+    std::fs::write(&path, body).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn host_status(state: tauri::State<'_, Arc<hosting::HostShared>>) -> hosting::HostSnapshot {
     state
         .status
@@ -211,6 +279,66 @@ fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing
 /// Debug/automation hook (`SSC_STATUS_FILE`): mirrors the session snapshots to
 /// a text file so headless smoke tests can observe the UI state. Never includes
 /// the pairing code (security invariant).
+/// Tray icon with host quick actions (M6-T5).
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::MenuBuilder;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let menu = MenuBuilder::new(app)
+        .text("show", "Show window")
+        .separator()
+        .text("start", "Start sharing")
+        .text("stop", "Stop sharing")
+        .separator()
+        .text("quit", "Quit SSC")
+        .build()?;
+    let Some(icon) = app.default_window_icon().cloned() else {
+        return Ok(());
+    };
+    let _tray = TrayIconBuilder::with_id("ssc-tray")
+        .icon(icon)
+        .tooltip("SSC")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+            "start" => {
+                let state = app.state::<Arc<hosting::HostShared>>();
+                if let Ok(dir) = app.path().app_data_dir() {
+                    let _ = hosting::start(&dir, HOST_PORT, None, Arc::clone(state.inner()));
+                }
+            }
+            "stop" => {
+                app.state::<Arc<hosting::HostShared>>()
+                    .stop
+                    .store(true, Ordering::SeqCst);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn spawn_status_writer(app: &tauri::AppHandle) {
     let Ok(path) = std::env::var("SSC_STATUS_FILE") else {
         return;
@@ -229,8 +357,8 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let body = format!(
-            "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} notice={:?} error={:?}\n\
-             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} notice={:?} error={:?}\n",
+            "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
+             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n",
             host.running,
             host.state,
             host.port,
@@ -240,6 +368,8 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             host.quality,
             host.target_fps,
             host.control_active,
+            host.audio_frames,
+            host.audio_active,
             host.notice,
             host.last_error,
             viewer.running,
@@ -254,6 +384,9 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.target_fps,
             viewer.reconnects,
             viewer.host_fingerprint,
+            viewer.audio_frames,
+            viewer.audio_buf_ms,
+            viewer.audio_active,
             viewer.notice,
             viewer.last_error,
         );
@@ -366,7 +499,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread::sleep(std::time::Duration::from_millis(1000));
                 });
             }
+            // Debug hooks for the host "Disconnect viewer" / "Block peer"
+            // buttons (M6-T2): wait until streaming, then act once.
+            let host_hook = app.state::<Arc<hosting::HostShared>>().inner().clone();
+            let hook_ms = std::env::var("SSC_AUTO_BLOCK_MS")
+                .or_else(|_| std::env::var("SSC_AUTO_DISCONNECT_MS"))
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(ms) = hook_ms {
+                let block = std::env::var("SSC_AUTO_BLOCK_MS").is_ok();
+                thread::spawn(move || {
+                    let deadline = Instant::now() + std::time::Duration::from_secs(120);
+                    while Instant::now() < deadline {
+                        let streaming = host_hook
+                            .status
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .state
+                            == "streaming";
+                        if streaming {
+                            break;
+                        }
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    thread::sleep(std::time::Duration::from_millis(ms));
+                    if block {
+                        let _ = host_hook.block_current_peer();
+                    } else {
+                        host_hook.disconnect_viewer();
+                    }
+                });
+            }
             spawn_status_writer(app.handle());
+            if let Err(e) = setup_tray(app) {
+                tracing::warn!(error = %e, "tray icon unavailable");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -375,7 +542,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             preview_stats,
             host_start,
             host_stop,
+            host_disconnect,
+            host_block,
             host_status,
+            settings_load,
+            settings_save,
             viewer_connect,
             viewer_disconnect,
             viewer_input,
