@@ -55,6 +55,8 @@ pub struct EncodedPacket {
 }
 
 pub use capability::probe_h264_encoder;
+#[cfg(windows)]
+pub use capability::{probe_h264_decoder, DecodeCaps};
 
 #[cfg(windows)]
 pub use platform::NvencEncoder;

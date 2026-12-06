@@ -20,6 +20,15 @@ fn nvenc_probe_initializes_and_encodes() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "requires a GPU with D3D11VA H.264 decode"]
+fn d3d11va_reports_h264_nv12() {
+    let caps = ssc_media_hw::probe_h264_decoder().expect("decode caps");
+    assert!(caps.h264_d3d11va, "driver lists no H.264 D3D11VA profile");
+    assert!(caps.h264_nv12_output, "driver rejects NV12 for H.264");
+}
+
+#[cfg(windows)]
+#[test]
 fn forced_failure_is_reported_not_panicked() {
     std::env::set_var("SSC_FORCE_NO_HW", "1");
     let err = ssc_media_hw::probe_h264_encoder(1280, 720, 30, 4000).unwrap_err();

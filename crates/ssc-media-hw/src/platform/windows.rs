@@ -13,8 +13,21 @@ use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+
+/// DXVA2 "H.264 VLD, no FGT" profile GUID (documented, stable).
+const DXVA2_MODE_H264_E: windows::core::GUID =
+    windows::core::GUID::from_u128(0x1b81be68_a0c7_11d3_b984_00c04f2e73c5);
+
+/// What the driver reports for H.264 decode on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeCaps {
+    pub h264_d3d11va: bool,
+    pub h264_nv12_output: bool,
+}
 
 // SAFETY contract for this module: the extern declarations mirror
 // native/ssc_nvenc.c exactly; every call site below carries a SAFETY comment.
@@ -237,6 +250,38 @@ fn synth_nv12(width: u32, height: u32, seed: u8) -> Vec<u8> {
         *px = 128;
     }
     frame
+}
+
+pub(crate) fn probe_decode() -> Result<DecodeCaps, MediaError> {
+    let device = create_d3d11_device()?;
+    let video: ID3D11VideoDevice = device
+        .cast()
+        .map_err(|e| MediaError::Unavailable(format!("ID3D11VideoDevice: {e}")))?;
+    // SAFETY: profile enumeration is bounded and index-checked by the driver.
+    #[allow(unsafe_code)]
+    let count = unsafe { video.GetVideoDecoderProfileCount() };
+    let mut h264 = false;
+    for index in 0..count.min(64) {
+        // SAFETY: index < count from the driver's own enumeration.
+        #[allow(unsafe_code)]
+        let profile = unsafe { video.GetVideoDecoderProfile(index) };
+        if profile.is_ok_and(|p| p == DXVA2_MODE_H264_E) {
+            h264 = true;
+            break;
+        }
+    }
+    let nv12 = if h264 {
+        // SAFETY: the queried profile is the H.264 GUID the driver just listed.
+        #[allow(unsafe_code)]
+        let ok = unsafe { video.CheckVideoDecoderFormat(&DXVA2_MODE_H264_E, DXGI_FORMAT_NV12) };
+        ok.map(|v| v.as_bool()).unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(DecodeCaps {
+        h264_d3d11va: h264,
+        h264_nv12_output: nv12,
+    })
 }
 
 pub(crate) fn probe(

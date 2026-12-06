@@ -35,6 +35,13 @@ pub fn run(
         "probe frame  : {} bytes (encodes a synthetic frame on the capturing adapter)",
         report.first_packet_len
     );
+    match ssc_media_hw::probe_h264_decoder() {
+        Ok(caps) => println!(
+            "decode caps  : D3D11VA H.264 profile={} NV12-format={} (driver-reported; no access unit decoded yet)",
+            caps.h264_d3d11va, caps.h264_nv12_output
+        ),
+        Err(e) => println!("decode caps  : unavailable ({e})"),
+    }
 
     #[cfg(windows)]
     {

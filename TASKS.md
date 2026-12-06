@@ -313,6 +313,8 @@
 - [ ] M8-T7 Windows decode (D3D11VA) + GPU present (wgpu or DXGI swap chain)
   - Deps: M8-T5. Acceptance: 1080p30 H.264 decoded and presented in the app; frame pacing
     measured; copy counters show whether T2 is reached.
+  - **Status: PARTIAL (2026-12-06)** — driver-reported D3D11VA H.264 profile + NV12 output
+    verified; actual decode of an access unit and presentation not implemented.
 - [ ] M8-T8 Copy instrumentation: capture readbacks, uploads, decode→present copies
   - Deps: M8-T4/T5/T7. Acceptance: `bench` prints per-frame counts; a measured zero-readback
     claim is possible only when the counter is 0 for a full run (tier evidence).

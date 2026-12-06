@@ -41,6 +41,18 @@ pub fn probe_h264_encoder(
     }
 }
 
+#[cfg(windows)]
+pub use crate::platform::windows::DecodeCaps;
+
+/// Driver-reported D3D11VA decode capability for H.264 on the same D3D11
+/// device family used for encode. This checks the decoder profiles and the
+/// NV12 output format the driver accepts; it does not yet decode an access
+/// unit (that lands with the viewer render path).
+#[cfg(windows)]
+pub fn probe_h264_decoder() -> Result<DecodeCaps, MediaError> {
+    crate::platform::windows::probe_decode()
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeReport {
     pub info: crate::H264EncoderInfo,

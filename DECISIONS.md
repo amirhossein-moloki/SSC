@@ -216,8 +216,9 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 - **Status:** Proposed (2026-12-06) — supersedes ADR-004 only after acceptance and the M8 gate.
   Encode leg has evidence as of 2026-12-06 (NVENC 1080p30 encode p50 3.0 / p95 3.5 ms, Main
-  profile, ffmpeg-clean bitstream on RTX 3050); hardware **decode**, GPU presentation and the
-  viewer/encoder streaming integration are still unproven, so the ADR stays Proposed.
+  profile, ffmpeg-clean bitstream on RTX 3050); the driver also reports D3D11VA H.264 with NV12
+  output, but no access unit has been decoded or presented and the viewer/encoder streaming
+  integration is absent, so the ADR stays Proposed.
 - **Context:** v1.0 ships JPEG-per-frame. Measured on this machine: 26 Mbit/s (packaged smoke) to
   69 Mbit/s (mock bench), encode 19–30 ms/frame at 1080p, CPU-only. This misses NFR-3
   (2–8 Mbit/s) and wastes NIC/CPU headroom. The product goal is interactive remote control, where
