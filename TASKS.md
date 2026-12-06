@@ -305,8 +305,10 @@
   - Deps: M8-T4. Acceptance: 1080p30 synthetic + real desktop encode; encode p95 ≤ 8 ms;
     encoder name reported in bench; forced-init-failure demotes cleanly.
   - **Status: PARTIAL (2026-12-06)** — synthetic 1080p30 NVENC: p50 3.05 / p95 5.70 ms,
-    ffmpeg-clean Main profile, forced failure works; capture-surface input not implemented, so
-    real-desktop encode and the capture-adapter guarantee are unverified.
+    ffmpeg-clean Main profile, forced failure works. Real desktop via `ssc-cli media-capture`
+    (WGC frames → CPU NV12 → NVENC, release build): 439 frames/8 s, encode p50 5.03 / p95
+    6.71 ms (≤8 ms met), ffmpeg-clean dump. Capture-surface (D3D11 texture) input is still not
+    implemented, so the "on the capture adapter" guarantee remains unverified.
 - [ ] M8-T6 AMF and oneVPL backends (probe + encode)
   - Deps: M8-T5. Acceptance: each verified on real AMD/Intel hardware or marked env-blocked
     with the exact probe error recorded in `PROGRESS.md`.

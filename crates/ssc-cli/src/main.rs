@@ -128,6 +128,18 @@ enum Cmd {
         #[arg(long)]
         dump: Option<PathBuf>,
     },
+    /// Capture the primary monitor and encode it with the hardware encoder
+    MediaCapture {
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long, default_value_t = 6000)]
+        kbps: u32,
+        /// Write the Annex-B bitstream here (validate with an external decoder)
+        #[arg(long)]
+        dump: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -207,6 +219,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             frames,
             dump,
         } => media::run(width, height, fps, kbps, frames, dump.as_deref()),
+        Cmd::MediaCapture {
+            seconds,
+            fps,
+            kbps,
+            dump,
+        } => media::capture_encode(seconds, fps, kbps, dump.as_deref()),
     }
 }
 

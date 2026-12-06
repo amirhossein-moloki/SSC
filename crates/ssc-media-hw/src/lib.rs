@@ -12,6 +12,7 @@
 use thiserror::Error;
 
 pub mod capability;
+pub mod nv12;
 
 #[cfg(windows)]
 mod platform;

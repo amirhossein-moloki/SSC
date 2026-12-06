@@ -194,6 +194,8 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 - Hardware test commands (GPU machine only):
   `cargo test -p ssc-media-hw -- --include-ignored` (session init + 1-frame encode),
   `ssc-cli media-probe --width 1920 --height 1080 --frames 120 --dump out/media/probe.h264`,
+  `ssc-cli media-capture --seconds 8 --fps 30 --kbps 6000 --dump out/m8-capture.h264`
+  (live primary-monitor WGC frames through CPU NV12 + NVENC; prints convert/encode p50/p95),
   then validate the dump with an external decoder (ffmpeg `-f h264 -i probe.h264 -f null -`;
   ffmpeg is a validator only, never a product dependency).
 - Forced fallback: `SSC_FORCE_NO_HW=1 ssc-cli media-probe` must exit non-zero with a readable
