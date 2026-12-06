@@ -39,6 +39,8 @@ pub struct ServeConfig {
     pub once: bool,
     /// Exchange v2 media capabilities (`--media-h264`; both peers must opt in)
     pub media_h264: bool,
+    /// Report CPU-only host capabilities even when an encoder is present
+    pub media_no_hw: bool,
 }
 
 /// System-audio behaviour chosen by the host CLI/app.
@@ -56,6 +58,7 @@ pub(crate) struct StreamSettings {
     pub mock_input: bool,
     pub audio: AudioMode,
     pub media_h264: bool,
+    pub media_no_hw: bool,
 }
 
 pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -91,6 +94,7 @@ pub async fn serve(cfg: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
                     AudioMode::Real
                 },
                 media_h264: cfg.media_h264,
+                media_no_hw: cfg.media_no_hw || crate::media::force_no_hw(),
             },
             &mut lockout,
         )
@@ -147,15 +151,24 @@ pub(crate) async fn accept_one_session(
     );
 
     if settings.media_h264 {
-        let caps = crate::media::host_caps(first.width, first.height, settings.fps);
+        let caps = crate::media::host_caps_with(
+            first.width,
+            first.height,
+            settings.fps,
+            settings.media_no_hw,
+        );
         let (viewer_caps, selected) = host_media_handshake(&mut stream, &caps).await?;
         println!(
-            "[host] media: viewer offered {:?}, selected {:?} {}x{} tier {:?} ({})",
+            "[host] media: host hw_encode={} viewer codecs={:?}, selected {:?} {}x{} @ {} fps {:?} tier {:?} audio={} ({})",
+            caps.hw_encode,
             viewer_caps.codecs,
             selected.codec,
             selected.width,
             selected.height,
+            selected.fps,
+            selected.h264_profile,
             selected.copy_tier,
+            selected.audio,
             selected.reason
         );
         println!("[host] note: video still streams JPEG in this build (H.264 transport pending)");

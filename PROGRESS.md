@@ -6,13 +6,13 @@
 
 ---
 
-## Snapshot — 2026-12-06 (session 3)
+## Snapshot — 2026-12-06 (session 4)
 
 | Item | State |
 |---|---|
-| Phase | v1.0 shipped on Windows. M8: NVENC H.264 **encode** verified on real hardware, including a measured **Tier T1** DXGI-duplication → NVENC texture path; `MediaCaps`/`MediaSelect` negotiated live in `serve/connect --media-h264` (loopback). **No H.264 streaming end-to-end, no hardware decode/present, no QUIC yet** |
-| Current milestone | M8 — T1/T2/T3/T4/T5/T8/T9/T11 done or partial with evidence; T7 (decode+present), T10 (app fallback), T6 (AMF/oneVPL) blocked by transport decision and hardware; gate T12 partial |
-| Code in repo | v1.0 crates + `ssc-media-hw` (NVENC shim, DD capture, adapter/decode probes, ADR-021) + `ssc-cli media-probe`/`media-capture --surface` + `serve/connect --media-h264`; JPEG/TCP remains the default and only streaming path |
+| Phase | v1.0 shipped on Windows. M8: NVENC H.264 **encode** verified incl. measured **Tier T1**; heterogeneous capability schema v3 (profiles/formats/fps/audio/feature mask), per-leg JPEG fallback, authenticated reselection (ids 16/17), and a 4-combo CPU-only/HW loopback matrix. **No H.264 wire transport (live sessions negotiate JPEG by design), no hardware decode/present, no QUIC yet** |
+| Current milestone | M8 — T1/T2/T3/T4/T5/T8/T9/T13/T14/T15 done or partial with evidence; T7 (decode+present), T10 (app fallback), T6 (AMF/oneVPL), T16 (wire H.264) blocked by transport decision and hardware; gate T12 partial |
+| Code in repo | v1.0 crates + `ssc-media-hw` (NVENC shim, DD capture, adapter/decode probes, ADR-021) + media schema 3 with reselection + `ssc-cli media-probe`/`media-capture --surface`/`media-matrix` + `serve/connect --media-h264 --no-hw/--no-decode`; JPEG/TCP remains the default and only streaming path |
 | CI | Workflow committed; remote run pending (no GitHub remote yet) |
 | Git | Initialized (local), commits on `main` (latest: media T1 + negotiation + gate docs) |
 | Active blocker | No GitHub remote; no macOS/Linux machine; no AMD/Intel GPU; H.264 licensing unresolved; H.264 media transport needs ADR-018 acceptance (or an interim-carriage ADR) |
@@ -28,7 +28,7 @@
 | M5 | Audio loopback | 🟨 T1, T4–T8 ✅ (Windows); T2/T3 env-blocked | `ssc-audio` crate (WASAPI loopback, resample, Opus CBR 96k, jitter 60–120 ms, cpal playback) wired into CLI + app sessions with `AUDIO_UNAVAILABLE`; real loopback 279 frames/8 s; app↔CLI audio both directions; release bench A/V stream skew p50 45 ms; 15 audio tests; 74 workspace tests green |
 | M6 | Product UI | 🟨 T1–T6 ✅ (Windows); T7 3-OS env-blocked | Start screen, host disconnect/block + code rotation, viewer badge/fullscreen, settings persistence, tray menu, user-readable failure mapping; all paths exercised in the release app (`out/m6/*.png`, status logs) |
 | M7 | Packaging | 🟨 Windows ✅ (MSI+NSIS built, NSIS install smoke passed); mac/linux CI-only | Version 1.0.0, bundle config + icons, `bundle` CI job (msi/dmg/appimage), README (install/firewall/limitations), permission guidance strings; local `cargo tauri build` produced MSI 4.34 MiB + NSIS 2.99 MiB; installed-NSIS host → CLI viewer smoke 102 frames/4 s, clean uninstall |
-| M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC encode verified (T0 WGC→CPU p95 6.71 ms; **T1 DD texture p95 5.87 ms, 0 readbacks/0 uploads over 65 s**, ffmpeg-clean); adapter+decode probes; MediaCaps negotiation wired (`--media-h264`, demotion tested); ADR-021/019 Accepted. **Missing:** H.264 transport, hardware decode+present, QUIC, app fallback chain, AMF/oneVPL (env) |
+| M8 | Media v2: validation + Windows PoC | 🟨 In progress | NVENC encode verified (T0 WGC→CPU p95 6.71 ms; **T1 DD texture p95 5.87 ms, 0 readbacks/0 uploads over 65 s**, ffmpeg-clean); adapter+decode probes; media schema 3 negotiation + reselection + 4-combo loopback matrix (T13–T15); ADR-021/019/024 Accepted. **Missing:** H.264 wire transport (T16), hardware decode+present, QUIC, app fallback chain, AMF/oneVPL (env) |
 | M9 | Media v2: cross-platform + LAN | ⬜ Planned (env-blocked) | Task list written (M9-T1…T12); no macOS/Linux hardware, no AMD/Intel GPU |
 
 Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · ⛔ Blocked (see §Blockers)
@@ -54,7 +54,9 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | H.264 HW decode + GPU present | 🟨 Decode capability verified; decoding/present not implemented | `media-probe` reports `D3D11VA H.264 profile=true NV12-format=true` (driver-reported, same device); no access unit decoded, no wgpu present |
 | End-to-end H.264 streaming (host→viewer) | ⬜ Not implemented | Viewer still canvas/JPEG; no `VideoFrame` codec field yet |
 | JPEG/software fallback | ✅ v1.0 path unchanged | default; `bench` regression still required (M8-T11) |
-| Capability negotiation (`MediaCaps`) | ✅ Types + `negotiate()` + fixtures/tests + live opt-in exchange | `ssc-net::session::{host,viewer}_media_handshake`; `ssc-cli serve/connect --media-h264`; loopback H264 select + forced JPEG demotion verified 2026-12-06 |
+| Capability negotiation (schema 3) | ✅ Role-specific caps (codec/profile/pixel format/fps/audio/features/tier), per-leg intersection, JPEG always legal | `ssc-core::protocol::negotiate`; `FEATURE_H264_WIRE` gate (clear in this build ⇒ live sessions select JPEG with reason); 10-pair simulated vendor matrix + degradation tests; `serve/connect --media-h264 --no-hw/--no-decode` |
+| Mid-session reselection | ✅ Versioned + authenticated mechanism | `MediaSwitch` (16) / `MediaSwitchAck` (17), `selection_is_allowed`; `ssc-net` host/viewer switch fns; duplex tests accept/reject/stale-schema; not yet triggered by a real accelerated stream |
+| CPU-only endpoints | ✅ First-class via JPEG; measured | `media-matrix` 4/4 combos over loopback TLS; release bench 22–26 fps, 33–38 Mbit/s, p95 ≈105 ms, 38 s CPU/20 s (i5-11400, loaded); soak pending |
 | QUIC/TLS media channel | ⬜ Not implemented | ADR-018 Proposed; no UDP path exists |
 | DXGI DD / WGC interop capture surfaces | ✅ Windows DD → `ID3D11Texture2D` (T1) | `ssc-media-hw::DesktopDuplicator` + `NvencEncoder::with_device/encode_texture`; `media-capture --surface`; WGC/CPU fallback |
 | Copy tiers T0/T1/T2 | 🟨 T1 measured on Windows (65 s, 0/0); T2 pending decoder/presenter | `media-capture` copy lines; TESTING §9.3 |
@@ -80,7 +82,11 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
    stream is still JPEG. Moving H.264 access units requires ADR-018 (QUIC datagrams) or a
    recorded interim TCP-carriage decision plus a protocol version/fixture change (AGENTS §8).
    Exact next step: accept ADR-018 or write a Proposed ADR for interim `VideoPayload` carriage,
-   then wire host encode → viewer decode → present (M8-T7/T10).
+   then wire host encode → viewer decode → present (M8-T7/T10). Until then `FEATURE_H264_WIRE`
+   stays clear and live sessions negotiate JPEG (ADR-024 honesty rule).
+6. **Physical heterogeneous matrix + CPU-only soak** - vendor pairs and HW↔CPU-only on real
+   machines (SPEC §12.9 HX-2/HX-3), driver reset, and a 60-120 min RSS soak remain unrun
+   (TESTING §10.2). The loopback matrix proves the logic only and is labelled simulated.
 
 ## Verification log
 
@@ -141,6 +147,10 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M8-T5 (real desktop) | `ssc-cli media-capture` feeds live WGC primary-monitor frames through BGRA→NV12 (BT.709 limited range) + NVENC. Release build: **439 frames in 8.0 s (54.8 fps, unpaced), 1920x1080**, 3.71 Mbit/s at the 6000 kbps CBR target (mostly static desktop → **not** an NFR-3 bitrate claim), convert p50 4.46 / p95 5.63 ms, encode p50 5.03 / **p95 6.71 ms** (within the ≤8 ms acceptance). 3.71 MB Annex-B dump decoded by external ffmpeg with zero errors (439 frames, `h264 (Main) yuv420p 1920x1080`). Frames still arrive via CPU readback (Tier T0); capture-surface (D3D11 texture) input remains unimplemented, so the capture-adapter guarantee is unverified | `target/release/ssc-cli media-capture --seconds 8 --fps 30 --kbps 6000 --dump out/m8-capture.h264`; ffmpeg `-i m8-capture.h264 -f null -` | 🟨 (real-desktop encode verified; surface input pending) |
 | 2026-12-06 | M8 tests | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green (82 tests + 3 ignored: GPU NVENC probe, D3D11VA cap, fixture regeneration); includes NV12 conversion unit tests (limited-range black/neutral chroma, odd-dimension crop, short-buffer rejection) | commands above | ✅ |
 
+| 2026-12-06 | M8-T13 (schema 3) | Media capabilities v3 (ADR-024): role-specific `MediaCaps` now carries H.264 profiles, pixel formats, max fps, audio caps and a feature mask; `negotiate` intersects each leg independently and demotes to JPEG/lower fps/no audio without failing. `FEATURE_H264_WIRE` is clear in this build, so live sessions now honestly select **JPEG** with reason "H.264 wire transport unavailable"; H.264 selection is covered by simulated caps. Fixtures regenerated for ids 14/15; new fixtures and duplex tests for ids 16/17. Core: 10-pair vendor matrix (disjoint profiles demote), degradation and reselection-guard tests. Fixture test asserts byte stability; 19 core tests green | `cargo test -p ssc-core`; `cargo test -p ssc-net` | ✅ (logic + fixtures; transport not claimed) |
+| 2026-12-06 | M8-T14 (reselection) | `MediaSwitch`/`MediaSwitchAck` (ids 16/17) + `selection_is_allowed`: a switch may lower fps/dimensions/tier but never raise or invent a leg, and must match `MEDIA_PROTOCOL_VERSION`. Duplex tests: encoder-loss switch accepted and applied only after ack; stale schema and over-claiming switch rejected with reasons. Mechanism is authenticated by the post-auth TLS session | `cargo test -p ssc-net media_switch` | ✅ (mechanism; no real accelerated stream yet to trigger it) |
+| 2026-12-06 | M8-T15 (CPU-only matrix) | `ssc-cli media-matrix`: HW→HW, HW→CPU-only, CPU-only→HW, CPU-only→CPU-only over loopback TLS (mock capture) — **4/4 sessions established, streamed frames, and matched the independently computed `negotiate` result**; every combo selected JPEG with a reason distinguishing "not offered by both peers" (CPU-only leg) from "wire transport unavailable" (HW/HW). Capability overrides: `--no-hw`/`SSC_FORCE_NO_HW`, `--no-decode`/`SSC_FORCE_NO_DECODE`. Release CPU-only bench (JPEG path): 20 s → 527/440 frames (26.3/22.0 fps), 38.4/32.8 Mbit/s, p95 104/105 ms, **38.06 s process CPU per 20 s wall** (~1.9 cores of i5-11400, loaded machine); PerfAdjust dropped quality/fps under congestion. **Simulated capability tests, not physical vendor validation**; RSS soak pending | `cargo run -p ssc-cli -- media-matrix --seconds 3`; `ssc-cli bench --seconds 20 --mock`; PowerShell `TotalProcessorTime` | 🟨 (matrix + CPU cost; physical pairs and soak remain) |
+
 ## Environment notes (for future sessions)
 
 - **OS:** Windows 10.0.28000 x64; Git Bash shell; 94 GB free at setup time.
@@ -172,6 +182,15 @@ transport (T12/ADR-018), app fallback chain (T10), AMF/oneVPL (no hardware), mac
 hardware). Next steps: D3D11VA decode + wgpu present (T7), wire `MediaCaps` into the CLI handshake,
 then the app fallback chain; keep JPEG/TCP as the default until the H.264 path is end-to-end.
 The v1.0 default remains JPEG/TCP; nothing shipped changed behavior.
+
+**Media v2 heterogeneity addendum (2026-12-06, session 4):** implemented media schema v3 with
+role-specific caps (profiles, pixel formats, fps, audio, feature mask), per-leg negotiation and
+JPEG fallback, authenticated `MediaSwitch` reselection, CPU-only simulation switches, the
+`media-matrix` loopback command, and the ADR-024 + SPEC §12.9 + TESTING §10 documentation.
+All gates green. Live sessions still negotiate JPEG by design (`FEATURE_H264_WIRE` clear) until
+the wire transport decision; no physical second-vendor or CPU-only-to-HW machine was available,
+so those rows stay labelled simulated. Next: M8-T16 (transport) if ADR-018 or an interim
+carriage ADR is accepted; otherwise M8-T7 decode+present remains the hardware next step.
 
 Next session (v1.0 track): attach a GitHub remote, let CI build the mac/linux artifacts, then
 run the two-machine LAN checklist (TESTING §5) on real hardware.

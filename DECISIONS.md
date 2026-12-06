@@ -432,8 +432,86 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ---
 
+## ADR-024 — Heterogeneous endpoint capabilities, per-leg negotiation, and authenticated reselection
+
+- **Status:** Accepted (2026-12-06) — media schema v3 implemented (protocol ids 14/15 extended,
+  16/17 added), negotiation/fallback/reselection covered by tests and a loopback matrix; the
+  H.264 wire leg itself remains gated by ADR-018.
+- **Context:** Hosts and viewers may be any mix of NVIDIA/AMD/Intel/integrated GPUs, machines
+  with only an encoder or only a decoder, or CPU-only systems. Media v2's first schema assumed
+  the same codec on both legs, ignored H.264 profile/level, pixel format, fps and audio
+  differences, and had no runtime reselection path. The product must never fail a secure
+  connection because a codec or hardware backend is missing (addendum 2026-12-06).
+- **Decision:**
+  - `MediaCaps` (schema v3) is role-specific: a host reports what it can **encode/capture**, a
+    viewer what it can **decode/render**. Fields: codecs, H.264 profiles, pixel formats, fps
+    cap, resolution cap, `hw_encode`/`hw_decode`, Opus audio support, a feature mask, and the
+    measured copy tier. No field implies anything about the peer.
+  - `negotiate` computes each leg independently and never fails: codec needs a common entry
+    **and** the `FEATURE_H264_WIRE` bit on both peers; profile is the highest common one;
+    pixel format picks NV12 before BGRA; fps/dimensions are the per-leg minima; audio is on
+    only when both sides support it; copy tier is the lower measured value. Any missing leg
+    demotes that leg to JPEG (video-only if audio is missing) with a machine-readable reason.
+  - A peer must not set `FEATURE_H264_WIRE` unless it can actually carry access units in that
+    build. The current binary cannot, so real sessions negotiate JPEG; the H.264 selection
+    logic is exercised with simulated caps and is honest about the missing transport.
+  - Runtime reselection: `MediaSwitch` (id 16) / `MediaSwitchAck` (id 17). The host may
+    re-announce a selection after encoder loss; the viewer validates version and
+    `selection_is_allowed` (may lower, never raise a negotiated leg) and acks; the host applies
+    only on `accepted`. The exchange rides the authenticated TLS session, so it is
+    authenticated by construction and versioned by `MEDIA_PROTOCOL_VERSION`.
+  - CPU-only is a first-class configuration: JPEG capture/encode (existing v1.0 path), real
+    decode probes skipped or failed ⇒ JPEG-only caps, adaptive quality/fps continues to apply,
+    and no buffering change is introduced by the media handshake.
+- **Alternatives considered:** a single shared capability set (wrong for asymmetric links); a
+  mandatory H.264 baseline (breaks CPU-only viewers and licensing gate ADR-022); GPU-name
+  allow-lists (rejected by AGENTS §12.1); runtime switch without ack (viewer could get frames
+  it cannot decode); separate per-leg messages (no benefit over role-specific caps).
+- **Compatibility:** control protocol stays v1; ids 14–17 exist only in the opt-in media
+  extension and v1 peers never send them. Media schema moves 2→3; both peers send their own
+  schema version and the host's `MediaSelect` is always an intersection, so a future schema can
+  accept or reject peers explicitly instead of failing the session. Golden fixtures for
+  ids 14–17 are regenerated in the same change (AGENTS §8).
+- **Security implications:** capabilities contain no secrets; switches are accepted only on an
+  authenticated session and only within the previously announced intersection. No plaintext
+  path, no new outbound call, no logging of pixels/codes/keys.
+- **Migration strategy:** when ADR-018 lands, the host sets `FEATURE_H264_WIRE`, the same
+  selection logic starts choosing H.264 for mutually capable peers, and runtime loss calls the
+  already-tested reselection. JPEG remains the universal fallback for every combination.
+
+---
+
+## Heterogeneity review of ADR-017…ADR-023 (2026-12-06)
+
+- **ADR-017** — no matching-hardware assumption: hardware encode is preferred per endpoint and
+  JPEG remains the documented fallback. Clarified scope: the only software H.264 option is
+  gated by ADR-022 licensing, so in the shipped build the software leg *is* JPEG.
+- **ADR-018** — negotiation was already the right place for codecs; it now also carries
+  profile, pixel format, fps, audio and feature bits (ADR-024). QUIC media remains one option;
+  nothing in the transport requires both peers to use the same acceleration.
+- **ADR-019** — the "encode on the capturing adapter" rule is per endpoint and per capture
+  surface; it is a performance rule, not a compatibility requirement. A host on adapter A may
+  stream to a viewer on adapter B or with no GPU.
+- **ADR-020** — the GPU renderer is a per-viewer requirement for its own accelerated path; a
+  CPU-only viewer continues to render decoded JPEG/software frames, and the JPEG path must not
+  regress while wgpu work proceeds.
+- **ADR-021** — unchanged; the FFI exception is confined to `ssc-media-hw` and does not force
+  other crates (or the other endpoint) onto vendor SDKs.
+- **ADR-022** — the licensing gate applies to shipping H.264 on the wire, not to JPEG. If
+  OpenH264-class software encode is not licensed, CPU-only peers keep using JPEG, which is a
+  supported product configuration rather than a failure.
+- **ADR-023** — presentation clock is per viewer; no assumption that both endpoints share
+  timing, codecs, or hardware.
+
+---
+
 ## Open decisions (summary)
 
-- ADR-017…ADR-023 are **Proposed**; none may be implemented before acceptance.
-- Cross-cutting gates before implementation: H.264 licensing (ADR-022), QUIC transport choice
-  (ADR-018), renderer strategy (ADR-020), and the `ssc-media-hw` unsafe exception (ADR-021).
+- ADR-017, ADR-018, ADR-020, ADR-022, ADR-023 are **Proposed**; the Accepted parts of ADR-017
+  (JPEG default), ADR-019 (Windows capture adapters), ADR-021 (FFI boundary) and ADR-024
+  (capability schema) govern current code. None of the Proposed ADRs blocks a CPU-only or
+  mixed-vendor session: every such session runs on the JPEG path.
+
+- Cross-cutting gates before accelerated end-to-end streaming: H.264 licensing (ADR-022),
+  QUIC transport choice (ADR-018), renderer strategy (ADR-020), and the M8 decode/render gate
+  inside ADR-017.

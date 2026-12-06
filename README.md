@@ -57,6 +57,28 @@ the pairing code is per-session, memory-only, constant-time compared; the host
 locks a peer out after repeated wrong codes. Input injection runs only while a
 session is authenticated, and every teardown path releases all held keys/buttons.
 
+## Hardware and CPU-only compatibility
+
+- **No GPU is required on either side.** A CPU-only host and a CPU-only viewer
+  get the same secure session (video, audio, input, reconnect) over the JPEG
+  path. Hardware acceleration is an optimisation, never a prerequisite.
+- Any host/viewer combination may be mixed: NVIDIA, AMD, Intel, integrated GPU,
+  or no GPU, in either role. Nothing requires both machines to match vendors,
+  codecs, or rendering APIs.
+- The v1.1 negotiation schema (developer tooling today) exchanges role-specific
+  capabilities — codecs, H.264 profiles, pixel formats, fps, resolution, audio,
+  hardware encode/decode, feature versions — and picks the intersection. Any
+  missing or incompatible capability demotes that leg to JPEG; it never fails
+  the connection. See `SPEC.md` §12.9 and `TESTING.md` §10.
+- Honest status: this build has **no H.264 wire transport yet**, so the
+  negotiation advertises no H.264 transport feature and every live session
+  selects JPEG with a recorded reason. Hardware encode/decode probes are
+  developer evidence only (`ssc-cli media-probe`), not a product promise.
+- Developer checks: `cargo run -p ssc-cli -- media-matrix` runs the four
+  HW/CPU-only combinations over loopback TLS; add `--no-hw` / `--no-decode`
+  (or `SSC_FORCE_NO_HW=1` / `SSC_FORCE_NO_DECODE=1`) to simulate CPU-only
+  endpoints. These are capability-path tests, not physical GPU validation.
+
 ## Roadmap — hardware media (v1.1, not shipped)
 
 v1.0 encodes each frame as JPEG in software and sends it over TLS/TCP. A planned v1.1 track
@@ -68,8 +90,10 @@ hardware-acceleration claim is made anywhere until a measurement exists in `PROG
 H.264 distribution is additionally gated on a licensing decision (ADR-022).
 
 Development status: an NVENC H.264 **encode probe** (`ssc-cli media-probe`) and NVENC session
-open/encode were verified on one RTX 3050 machine (see `PROGRESS.md`). This is developer
-tooling only — the app still streams JPEG and contains no H.264 distribution path.
+open/encode were verified on one RTX 3050 machine (see `PROGRESS.md`). The heterogeneous
+capability negotiation and mid-session reselection are implemented in `ssc-core`/`ssc-net`
+and exercised by tests plus a loopback matrix, but this is developer tooling only — the app
+still streams JPEG and contains no H.264 distribution path.
 
 ## Build from source
 

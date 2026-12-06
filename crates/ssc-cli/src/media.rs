@@ -10,52 +10,96 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use ssc_core::protocol::{CopyTier, MediaCaps, VideoCodec};
+use ssc_core::protocol::{AudioCaps, CopyTier, H264Profile, MediaCaps, PixelFormat, VideoCodec};
 
 /// Media protocol generation carried in `MediaCaps` (the control protocol
 /// stays v1; these messages are the opt-in v2 extension).
-pub const MEDIA_VERSION: u16 = 2;
+pub use ssc_core::protocol::MEDIA_PROTOCOL_VERSION as MEDIA_VERSION;
 
-/// Host capabilities for the optional negotiation: H.264 is offered only
-/// when a real NVENC session initializes at the session size; JPEG always is.
-pub fn host_caps(width: u32, height: u32, fps: u32) -> MediaCaps {
-    let h264 = ssc_media_hw::probe_h264_encoder(width & !1, height & !1, fps, 6000).is_ok();
+/// This build has no H.264 wire transport yet (ADR-018 is Proposed), so no
+/// peer may advertise the wire feature. Negotiation then demotes to JPEG with
+/// an explicit reason instead of promising a stream that cannot be sent.
+const WIRE_FEATURES: u32 = 0;
+
+/// `SSC_FORCE_NO_HW=1` simulates a CPU-only host (the encoder probe is the
+/// only thing it disables; JPEG capture keeps working).
+pub fn force_no_hw() -> bool {
+    std::env::var_os("SSC_FORCE_NO_HW").is_some()
+}
+
+/// `SSC_FORCE_NO_DECODE=1` simulates a CPU-only viewer.
+pub fn force_no_decode() -> bool {
+    std::env::var_os("SSC_FORCE_NO_DECODE").is_some()
+}
+
+/// Host capabilities: H.264 is offered only when a real encoder session
+/// initializes at the session size; JPEG always is. `no_hw` forces the
+/// CPU-only shape regardless of the hardware present.
+pub fn host_caps_with(width: u32, height: u32, fps: u32, no_hw: bool) -> MediaCaps {
+    let h264 =
+        !no_hw && ssc_media_hw::probe_h264_encoder(width & !1, height & !1, fps, 6000).is_ok();
     let mut codecs = vec![VideoCodec::Jpeg];
+    let mut profiles = Vec::new();
+    let mut formats = vec![PixelFormat::Bgra];
     if h264 {
         codecs.insert(0, VideoCodec::H264);
+        profiles.push(H264Profile::Main);
+        formats.insert(0, PixelFormat::Nv12);
     }
     MediaCaps {
         protocol_version: MEDIA_VERSION,
         codecs,
+        h264_profiles: profiles,
+        pixel_formats: formats,
         hw_encode: h264,
         hw_decode: false,
         max_width: width,
         max_height: height,
+        max_fps: fps.min(u32::from(u16::MAX)) as u16,
+        audio: AudioCaps {
+            opus_48k_stereo: true,
+        },
+        media_features: WIRE_FEATURES,
         copy_tier: CopyTier::T0,
     }
 }
 
-/// Viewer capabilities: H.264 only when the driver reports D3D11VA H.264
-/// with NV12 output. This advertises decode capability; the viewer does not
-/// yet render H.264 (the stream stays JPEG until M8-T7/T10).
-pub fn viewer_caps() -> MediaCaps {
+/// Viewer capabilities: H.264 only when the driver reports D3D11VA H.264 with
+/// NV12 output. `no_decode` forces the CPU-only shape; either way the video
+/// plane remains JPEG until the H.264 transport and renderer land.
+pub fn viewer_caps_with(no_decode: bool) -> MediaCaps {
     #[cfg(windows)]
-    let h264 = ssc_media_hw::probe_h264_decoder()
-        .map(|caps| caps.h264_d3d11va && caps.h264_nv12_output)
-        .unwrap_or(false);
+    let h264 = !no_decode
+        && ssc_media_hw::probe_h264_decoder()
+            .map(|caps| caps.h264_d3d11va && caps.h264_nv12_output)
+            .unwrap_or(false);
     #[cfg(not(windows))]
-    let h264 = false;
+    let h264 = {
+        let _ = no_decode;
+        false
+    };
     let mut codecs = vec![VideoCodec::Jpeg];
+    let mut profiles = Vec::new();
+    let mut formats = vec![PixelFormat::Bgra];
     if h264 {
         codecs.insert(0, VideoCodec::H264);
+        profiles = vec![H264Profile::Baseline, H264Profile::Main, H264Profile::High];
+        formats.insert(0, PixelFormat::Nv12);
     }
     MediaCaps {
         protocol_version: MEDIA_VERSION,
         codecs,
+        h264_profiles: profiles,
+        pixel_formats: formats,
         hw_encode: false,
         hw_decode: h264,
         max_width: 3840,
         max_height: 2160,
+        max_fps: 60,
+        audio: AudioCaps {
+            opus_48k_stereo: true,
+        },
+        media_features: WIRE_FEATURES,
         copy_tier: CopyTier::T0,
     }
 }
@@ -346,4 +390,114 @@ fn surface_capture_encode(
         println!("bitstream    : {} ({} bytes)", path.display(), bytes_total);
     }
     Ok(())
+}
+
+/// `media-matrix`: runs the heterogeneous endpoint matrix over real loopback
+/// TLS sessions with mock capture. This automates capability paths, not
+/// physical GPU encoding — see TESTING §9.8 for the hardware validation rows.
+pub async fn matrix(seconds: u64, fps: u32) -> Result<(), Box<dyn std::error::Error>> {
+    if seconds == 0 {
+        return Err("--seconds must be at least 1".into());
+    }
+    let combos = [
+        ("HW host -> HW viewer", false, false),
+        ("HW host -> CPU-only viewer", false, true),
+        ("CPU-only host -> HW viewer", true, false),
+        ("CPU-only host -> CPU-only viewer", true, true),
+    ];
+    let identity_dir = std::env::temp_dir().join(format!(
+        "ssc-media-matrix-{}-{}",
+        std::process::id(),
+        ssc_capture::now_us()
+    ));
+    let identity = ssc_net::cert::load_or_create(&identity_dir)?;
+    let fingerprint = ssc_net::cert::cert_fingerprint_hex(&identity.cert_pem)?;
+    let tls_config = ssc_net::tls::server_config(&identity)?;
+    println!("media matrix: loopback TLS, mock capture, {seconds} s per combo");
+    println!("note: capability-path automation only; physical GPU runs are separate");
+    let mut failures = Vec::new();
+    for (label, host_no_hw, viewer_no_decode) in combos {
+        let expected = ssc_core::protocol::negotiate(
+            &host_caps_with(1920, 1080, fps, host_no_hw),
+            &viewer_caps_with(viewer_no_decode),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let code = ssc_net::session::generate_pairing_code()?;
+        let code_for_host = code.clone();
+        let pin = fingerprint.clone();
+        let server_tls = tls_config.clone();
+        let host = tokio::spawn(async move {
+            let mut lockout = ssc_net::session::Lockout::new();
+            crate::host::accept_one_session(
+                &listener,
+                server_tls,
+                &pin,
+                &code_for_host,
+                crate::host::StreamSettings {
+                    fps,
+                    mock: true,
+                    mock_input: true,
+                    audio: crate::host::AudioMode::Mock,
+                    media_h264: true,
+                    media_no_hw: host_no_hw,
+                },
+                &mut lockout,
+            )
+            .await
+        });
+        let stats = crate::viewer::run(
+            &addr.to_string(),
+            &code,
+            seconds,
+            None,
+            Some(&fingerprint),
+            None,
+            Some(false),
+            true,
+            viewer_no_decode,
+        )
+        .await?;
+        match host.await? {
+            Ok(_) => {}
+            Err(e) => {
+                failures.push(format!("{label}: host failed: {e}"));
+                continue;
+            }
+        }
+        match &stats.media {
+            Some(sel)
+                if sel.codec == expected.codec
+                    && sel.h264_profile == expected.h264_profile
+                    && sel.audio == expected.audio
+                    && stats.frames > 0 =>
+            {
+                println!(
+                    "  {label}: {:?} {}x{} @ {} fps audio={} ({}) frames={} — OK",
+                    sel.codec, sel.width, sel.height, sel.fps, sel.audio, sel.reason, stats.frames
+                );
+            }
+            Some(sel) => failures.push(format!(
+                "{label}: got {:?}/{:?} audio={} frames={}, expected {:?}/{:?} audio={}",
+                sel.codec,
+                sel.h264_profile,
+                sel.audio,
+                stats.frames,
+                expected.codec,
+                expected.h264_profile,
+                expected.audio
+            )),
+            None => failures.push(format!("{label}: no media selection recorded")),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&identity_dir);
+    if failures.is_empty() {
+        println!("media matrix: all {} combos passed", combos.len());
+        Ok(())
+    } else {
+        for f in &failures {
+            eprintln!("FAIL {f}");
+        }
+        Err(format!("{} combo(s) failed", failures.len()).into())
+    }
 }

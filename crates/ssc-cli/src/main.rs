@@ -81,6 +81,10 @@ enum Cmd {
         /// Offer H.264 in the optional v2 media negotiation (both peers must enable it)
         #[arg(long)]
         media_h264: bool,
+        /// Report CPU-only capabilities even when a hardware encoder exists
+        /// (same effect as SSC_FORCE_NO_HW=1)
+        #[arg(long)]
+        no_hw: bool,
     },
     /// Connect to a host, authenticate, and report received-frame statistics
     Connect {
@@ -106,6 +110,10 @@ enum Cmd {
         /// Offer H.264 in the optional v2 media negotiation (both peers must enable it)
         #[arg(long)]
         media_h264: bool,
+        /// Report CPU-only capabilities even when hardware decode exists
+        /// (same effect as SSC_FORCE_NO_DECODE=1)
+        #[arg(long)]
+        no_decode: bool,
     },
     /// Loopback host+viewer benchmark over TLS (p50/p95 latency, fps, bitrate)
     Bench {
@@ -150,6 +158,14 @@ enum Cmd {
         #[arg(long)]
         surface: bool,
     },
+    /// Run the heterogeneous endpoint matrix over loopback TLS
+    /// (HW→HW, HW→CPU-only, CPU-only→HW, CPU-only→CPU-only)
+    MediaMatrix {
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+    },
 }
 
 #[tokio::main]
@@ -186,6 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             data_dir,
             once,
             media_h264,
+            no_hw,
         } => {
             host::serve(host::ServeConfig {
                 bind,
@@ -199,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 data_dir,
                 once,
                 media_h264,
+                media_no_hw: no_hw,
             })
             .await
         }
@@ -211,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             send_input,
             audio,
             media_h264,
+            no_decode,
         } => {
             viewer::connect(viewer::ConnectConfig {
                 addr,
@@ -221,6 +240,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 send_input,
                 audio,
                 media_h264,
+                media_no_decode: no_decode,
             })
             .await
         }
@@ -240,6 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dump,
             surface,
         } => media::capture_encode(seconds, fps, kbps, dump.as_deref(), surface),
+        Cmd::MediaMatrix { seconds, fps } => media::matrix(seconds, fps).await,
     }
 }
 

@@ -44,6 +44,8 @@ pub struct ConnectConfig {
     pub audio: bool,
     /// Exchange v2 media capabilities (`--media-h264`; both peers must opt in)
     pub media_h264: bool,
+    /// Report CPU-only viewer capabilities even when hardware decode exists
+    pub media_no_decode: bool,
 }
 
 #[derive(Debug, Default)]
@@ -55,6 +57,8 @@ pub struct ViewerStats {
     pub adjusted_quality: Option<u8>,
     pub adjusted_fps: Option<u16>,
     pub reconnects: u32,
+    /// Last negotiated media selection, when `--media-h264` was enabled.
+    pub media: Option<ssc_core::protocol::MediaSelect>,
     pub audio_frames: u64,
     pub audio_bytes: u64,
     pub audio_latencies_ms: Vec<f64>,
@@ -161,6 +165,7 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
         cfg.send_input,
         cfg.audio.then_some(true),
         cfg.media_h264,
+        cfg.media_no_decode || crate::media::force_no_decode(),
     )
     .await?;
     let (p50, p95) = stats.percentiles();
@@ -201,6 +206,7 @@ pub async fn run(
     // Some(play) requests audio; `play` also opens a local output device.
     audio: Option<bool>,
     media_h264: bool,
+    media_no_decode: bool,
 ) -> Result<ViewerStats, Box<dyn std::error::Error>> {
     if seconds == 0 {
         return Err(io::Error::other("--seconds must be at least 1").into());
@@ -240,6 +246,7 @@ pub async fn run(
             send_input,
             audio,
             media_h264,
+            media_no_decode,
             &mut stats,
             reconnected,
             &mut backoff,
@@ -318,6 +325,7 @@ async fn session_attempt(
     send_input: Option<SendInput>,
     audio: Option<bool>,
     media_h264: bool,
+    media_no_decode: bool,
     stats: &mut ViewerStats,
     reconnected: bool,
     backoff: &mut Backoff,
@@ -360,17 +368,21 @@ async fn session_attempt(
     }
 
     if media_h264 {
-        let caps = crate::media::viewer_caps();
+        let caps = crate::media::viewer_caps_with(media_no_decode);
         match viewer_media_handshake(&mut stream, &caps).await {
             Ok(selected) => {
                 println!(
-                    "media negotiated: {:?} {}x{} tier {:?} ({}) — video still JPEG in this build",
+                    "media negotiated: {:?} {}x{} @ {} fps {:?} tier {:?} audio={} ({}) — video still JPEG in this build",
                     selected.codec,
                     selected.width,
                     selected.height,
+                    selected.fps,
+                    selected.h264_profile,
                     selected.copy_tier,
+                    selected.audio,
                     selected.reason
                 );
+                stats.media = Some(selected);
             }
             Err(e) => return AttemptEnd::Dropped(format!("media negotiation failed: {e}")),
         }

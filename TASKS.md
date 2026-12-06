@@ -354,6 +354,30 @@
   - **Status: PARTIAL (2026-12-06)** — SPEC §12.7 updated: HW-5 ✅, HW-7 ✅ (Windows T1),
     HW-1/2/3/4/10 🟨 with evidence text, HW-6/8/9 Target with reasons. Gate stays open until
     decode/render (T7), app fallback (T10), AMF/oneVPL (T6) and ADR-022 licensing resolve.
+- [x] M8-T13 Heterogeneous capability schema v3 + per-leg negotiation (ADR-024)
+  - Deps: M8-T9. Acceptance: `MediaCaps` carries profiles, pixel formats, fps, audio caps and a
+    feature mask; `negotiate` intersects each leg and never fails; JPEG always available;
+    fixtures for ids 14/15 regenerated; simulated vendor matrix covered by tests.
+  - **Done (2026-12-06)** — schema 3 in `ssc-core`; `FEATURE_H264_WIRE` gates H.264 so the
+    shipped build (no wire transport) honestly negotiates JPEG; 10-pair simulated matrix +
+    degradation tests in ssc-core; ssc-net handshake tests include HW→CPU-only.
+- [x] M8-T14 Authenticated mid-session reselection for runtime encoder loss
+  - Deps: M8-T13. Acceptance: versioned switch message, viewer validation (may lower, never
+    raise), ack-gated application, tests for accept/reject/stale-version.
+  - **Done (2026-12-06)** — `MediaSwitch` (16) / `MediaSwitchAck` (17) + fixtures;
+    `selection_is_allowed`; host/viewer switch functions with duplex tests (accepted,
+    over-claim rejected, stale schema rejected).
+- [x] M8-T15 CPU-only and heterogeneous loopback matrix + measurement
+  - Deps: M8-T13. Acceptance: `ssc-cli media-matrix` runs HW→HW, HW→CPU-only, CPU-only→HW,
+    CPU-only→CPU-only over loopback TLS; each establishes, carries frames, and matches the
+    computed negotiation; CPU cost recorded.
+  - **Done (2026-12-06)** — 4/4 combos pass (JPEG each, reasons distinguish missing codec vs
+    missing wire transport); release CPU-only bench: 22–26 fps, 33–38 Mbit/s, p95 ≈105 ms,
+    38 s CPU per 20 s wall on i5-11400 (loaded dev machine; memory soak pending).
+- [ ] M8-T16 H.264 on the wire (interim TCP carriage or ADR-018 QUIC)
+  - Deps: ADR-018 (or interim ADR) Accepted, M8-T5/T7. Acceptance: selected codec actually
+    streams with the negotiated profile/format; set `FEATURE_H264_WIRE` only when true;
+    reselection exercised on a real encoder loss. **Blocked:** no transport decision yet.
 
 ## M9 — Media v2: cross-platform, LAN, release gate (planned)
 
@@ -383,9 +407,11 @@
 - [ ] M9-T9 Two-machine LAN benchmark harness + recorded run
   - Deps: M9-T6/T8. Acceptance: wired LAN, 1080p30, e2e p95 ≤ 150 ms, 10 min stable; machine
     and network recorded in `PROGRESS.md`.
-- [ ] M9-T10 Fallback matrix: HW init fail, driver reset, cross-adapter, QUIC blocked
-  - Deps: M9-T1…T8. Acceptance: each row produces one readable notice and a live session; no
-    crash; results recorded per OS.
+- [ ] M9-T10 Fallback matrix: HW init fail, driver reset, cross-adapter, QUIC blocked,
+  `MediaSwitch` accept/reject
+  - Deps: M9-T1…T8, M8-T14. Acceptance: each row produces one readable notice and a live
+    session; a rejected `MediaSwitch` never desynchronizes the viewer; no crash; results
+    recorded per OS.
 - [ ] M9-T11 Licensing gate implementation (feature-gate H.264; JPEG-only installer option)
   - Deps: ADR-022 final. Acceptance: installer contents match the decision; README states the
     shipped codec set.

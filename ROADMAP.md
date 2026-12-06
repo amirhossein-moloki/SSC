@@ -161,8 +161,10 @@ near-zero-copy; not started). Unscheduled work is listed at the end and needs it
 **Goal:** prove the hardware-first, near-zero-copy pipeline on Windows, end-to-end and measured,
 **without changing v1.0 defaults**. This is the gate for everything in SPEC §12.
 
-**Entry gate:** ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-023 Accepted (ADR-022 research
-started). If any remains Proposed, the milestone does not start.
+**Entry gate:** Accepted ADR portions govern what may be built (ADR-017 JPEG baseline, ADR-019
+Windows adapters, ADR-021 FFI boundary, ADR-024 capability schema). ADR-018 (transport),
+ADR-020 (renderer), ADR-022 (licensing) and the remaining ADR-017 decode leg stay Proposed and
+gate only their own deliverables; they must never gate a CPU-only or mixed-vendor session.
 
 **Deliverables**
 - New crate `ssc-media-hw` (safe traits only; vendor FFI isolated per ADR-021).
@@ -171,7 +173,11 @@ started). If any remains Proposed, the milestone does not start.
 - Windows capture surface (DXGI DD or verified WGC interop) → HW H.264 encode on the capture
   adapter; JPEG CPU path retained.
 - Windows decode (D3D11VA) + GPU present (wgpu or DXGI swap chain) behind a feature flag.
-- Protocol v2 `MediaCaps` handshake on loopback only (feature-gated; v1 sessions unaffected).
+- Media capability handshake (schema 3) on loopback, feature-gated: role-specific caps for
+  codec/profile/format/fps/audio, JPEG fallback, and `MediaSwitch` reselection; v1 sessions
+  unaffected.
+- CPU-only and mixed-vendor operation as a first-class path: forced no-encoder/no-decoder
+  switches and a loopback matrix covering HW↔HW, HW↔CPU-only, CPU-only↔HW, CPU-only↔CPU-only.
 - Copy instrumentation: per-frame capture/upload/readback counters in `bench` output.
 
 **Acceptance Criteria**
@@ -183,6 +189,10 @@ started). If any remains Proposed, the milestone does not start.
 - [ ] Copy counters show Tier T1 on Windows (zero capture readbacks) or document precisely why
       not, with the measured copy path.
 - [ ] Existing v1.0 JPEG/TCP bench numbers do not regress (same machine, before/after).
+- [ ] CPU-only host and CPU-only viewer complete a secure session (video, audio, input,
+      reconnect) and every HW/CPU-only pair over loopback matches the computed negotiation;
+      missing acceleration never blocks the connection (SPEC §12.9 HX-1…HX-5).
+- [ ] Runtime reselection is versioned, authenticated and ack-gated (accept + reject tested).
 - [ ] `cargo fmt/clippy/test` green; ARCHITECTURE/SPEC/PROGRESS updated with measured tiers.
 
 **Risks:** GPU test hardware may not exist on this machine (record as blocker); licensing
@@ -210,8 +220,12 @@ real LAN, and only then ship.
 - [ ] A/V presentation offset ≤ 40 ms on two machines; stream skew reported separately.
 - [ ] Fallback rows exercised: HW init failure, driver reset, cross-adapter, QUIC blocked
       (falls back to v1 with a notice).
+- [ ] Heterogeneous matrix on real hardware: NVIDIA/AMD/Intel pairs plus both directions of
+      HW↔CPU-only, each on the same codec, with no session failing for capability reasons
+      (SPEC §12.9 HX-2/HX-3 promoted from simulated when run).
+- [ ] Sustained CPU-only soak on each OS (60–120 min, RSS stable) with the measured CPU cost.
 - [ ] ADR-022 resolved before any public installer contains H.264; JPEG-only installer remains
-      valid otherwise.
+      valid otherwise (and remains a fully supported configuration for CPU-only peers).
 - [ ] Packaged smoke on each supported OS with the accelerated path and with `SSC_FORCE_SOFTWARE=1`.
 
 ---

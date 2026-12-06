@@ -103,6 +103,23 @@ One TCP connection per session, TLS 1.3 (rustls). All application messages are l
 `InputEvent` = enum: `MouseMove{ x:f32, y:f32 }` (normalized 0..1), `MouseButton{ b, down }`,
 `Wheel{ dx, dy }`, `Key{ code: u16, down }`, `Text{ s: String }` (for layouts), `ReleaseAll`.
 
+### Message types — media extension (opt-in, schema 3; ADR-024)
+
+Sent only between peers that both opt in, always **after** `AuthResult::Ok` on the same TLS
+session. v1 peers never send or accept them.
+
+| id | Name | Direction | Payload |
+|----|------|-----------|---------|
+| 14 | `MediaCaps` | V→H | schema version, codecs, H.264 profiles, pixel formats, hw_encode, hw_decode, max w/h, max fps, audio caps, feature mask, copy tier |
+| 15 | `MediaSelect` | H→V | codec, w, h, fps, profile, pixel format, audio on/off, feature mask, copy tier, reason |
+| 16 | `MediaSwitch` | H→V | schema version, new `MediaSelect`, reason |
+| 17 | `MediaSwitchAck` | V→H | accepted, reason |
+
+`MediaCaps` is role-specific (host = encode/capture, viewer = decode/render). `MediaSelect` is
+always an intersection of the two sets and is never allowed to fail the session. The
+`FEATURE_H264_WIRE` bit means "this build can actually carry H.264 access units"; a peer that
+only negotiates must leave it clear, which demotes the session to JPEG with an explicit reason.
+
 ### Handshake sequence
 
 1. TCP connect → TLS handshake (Viewer verifies/pins cert fingerprint; first time asks user).
@@ -218,10 +235,13 @@ Each entry must state license, maintenance status, and whether a safe wrapper ex
 | Host CPU saturation | lower quality → lower fps (floor 15) → drop audio? no; audio has priority over video quality |
 | Injection permission denied (mac) | surface actionable dialog on Host; input disabled until granted |
 | Malformed message | parser returns error → `Error(PROTOCOL)` → clean disconnect; no panic |
-| (v1.1) HW encoder probe/init fails | log capability, demote one tier, notify viewer once; session continues |
-| (v1.1) HW decoder init fails | request software codec via `MediaCaps` renegotiation; if impossible, host switches codec/JPEG |
+| (v1.1) HW encoder probe/init fails | log capability, advertise JPEG-only caps, notify viewer once; session continues |
+| (v1.1) HW decoder init fails | viewer advertises JPEG-only caps; host selection demotes; session continues |
+| (v1.1) No GPU at all / CPU-only endpoint | JPEG caps (codecs=[Jpeg], hw flags false); same session path as v1.0 |
+| (v1.1) Incompatible profiles / pixel formats / fps / audio | that leg demotes (JPEG, lower fps, or audio off) with a reason in `MediaSelect`; never fails |
 | (v1.1) Cross-adapter capture/encode | measured copy, or demote to software encode; logged explicitly, never silent |
-| (v1.1) Driver reset / device removed mid-session | encoder re-init on a new device; if that fails, software fallback + notice |
+| (v1.1) Driver reset / device removed mid-session | encoder re-init on a new device; if that fails, host sends `MediaSwitch` to JPEG and applies it only after `MediaSwitchAck{accepted:true}` |
+| (v1.1) `MediaSwitch` rejected (stale schema or over-claim) | host keeps the current selection, then sends `Goodbye` if it cannot continue; viewer never decodes an unvalidated switch |
 | (v1.1) QUIC media channel blocked by firewall | control channel stays up; retry, then fall back to v1 TCP/JPEG with a notice |
 
 ## 12. Cross-cutting conventions
@@ -260,11 +280,16 @@ behind a vendored `nvEncodeAPI.h` C shim (`native/ssc_nvenc.c`); the safe API is
 Capture has two paths: v1 WGC → CPU NV12 (Tier T0) and `DesktopDuplicator` (DXGI Desktop
 Duplication) → `NvencEncoder::encode_texture` on the same D3D11 device (Tier T1, measured
 readback=0/upload=0 over 65 s on the RTX 3050). `ssc-view`/`ssc-render` do not exist yet, so
-decode/present (T2) and the generic traits remain target state. Protocol ids 14/15
-(`MediaCaps`, `MediaSelect`) are implemented in `ssc-core` with fixtures; `ssc-net` exposes
-`host_media_handshake`/`viewer_media_handshake` (exchange runs **after auth**, opt-in on both
-sides) and `ssc-cli serve/connect --media-h264` exercises H.264 selection and JPEG demotion.
-The stream itself is still JPEG: the selected codec is not yet carried on the wire.
+decode/present (T2) and the generic traits remain target state. Media protocol ids 14–17 are
+implemented in `ssc-core` under schema 3 with golden fixtures: `MediaCaps` now carries H.264
+profiles, pixel formats, max fps, audio caps and a feature mask; `MediaSelect` carries the full
+per-leg result; `MediaSwitch`/`MediaSwitchAck` provide authenticated mid-session reselection
+(ADR-024). `ssc-net` exposes host/viewer handshake and switch functions (all **after auth**,
+opt-in on both sides), and `ssc-cli` exercises them via `serve/connect --media-h264`
+(plus `--no-hw` / `--no-decode` and `SSC_FORCE_NO_HW` / `SSC_FORCE_NO_DECODE` to simulate
+CPU-only endpoints). `ssc-cli media-matrix` runs the four HW/CPU-only combinations over loopback
+TLS. The stream itself is still JPEG: because no build currently carries H.264 access units,
+`FEATURE_H264_WIRE` is clear and every live session honestly negotiates JPEG.
 
 ### 13.2 Capture adapters (host)
 
@@ -309,26 +334,39 @@ trait VideoEncoder {
 
 ### 13.5 Transport (protocol v2)
 
-- Control: existing TLS 1.3 TCP, port 47600 — handshake (with `MediaCaps`), code auth, input,
-  perf messages, goodbye.
+- Control: existing TLS 1.3 TCP, port 47600 - handshake, code auth, then the opt-in media
+  extension (`MediaCaps`/`MediaSelect`, schema 3), input, perf messages, goodbye.
 - Media: QUIC/TLS 1.3, same certificate + pin verification, only after `AuthResult{ok}`:
   video datagrams (NACK, IDR-on-loss), audio datagrams (redundancy/FEC), viewer feedback.
-- Protocol version bump per AGENTS §8: golden fixtures for v2 messages, v1 parsing retained,
-  `Hello` carries `protocol_version` and optional `MediaCaps` (v1 peers ignore/refuse media v2).
+- Protocol version bump per AGENTS §8: golden fixtures for the media messages (ids 14-17),
+  v1 parsing retained. `Hello` carries `protocol_version`; media messages are a separate
+  post-auth exchange so v1 peers never see them (ADR-024).
 - Firewall: one TCP and one UDP port; README updated at implementation time.
 
 ### 13.6 Capability negotiation
 
 ```
-Hello{v2, MediaCaps{codecs[], hw_encode[], hw_decode[], max_w, max_h, tier}}
-HelloAck{v2, MediaCaps}
-  → host picks: codec = first common, HW if both flagged, tier = min(both)
-  → any probe/init failure after negotiation: one-step demotion + PerfAdjust note
+V→H  MediaCaps { schema 3, codecs[], profiles[], pixel_formats[], hw_encode, hw_decode,
+                    max_w, max_h, max_fps, audio{opus48k}, features, tier }
+H→V  MediaSelect { codec, w, h, fps, profile?, pixel_format, audio, features, tier, reason }
+H→V  MediaSwitch { schema, MediaSelect, reason }        (only after runtime change)
+V→H  MediaSwitchAck { accepted, reason }
 ```
 
-No configuration is chosen by GPU name; only by probed capability. If the intersection is empty
-(no common codec), the session degrades to v1 JPEG or fails with a readable error — never
-silently.
+Host selection (pure function `negotiate`, shared crate):
+
+1. `features = host.features & viewer.features`; H.264 is eligible only when both list it
+   **and** `FEATURE_H264_WIRE` is set.
+2. Profile = highest common (Baseline < Main < High). Pixel format = first common of NV12,
+   BGRA. Either missing ⇒ JPEG for that leg.
+3. Dimensions and fps are per-leg minima (fps 0 ⇒ 30, capped 240); audio is on only when both
+   advertise Opus; copy tier is the lower **measured** value.
+4. JPEG is always a legal outcome; a missing codec, profile, format, audio device, or feature
+   never fails the session.
+
+No configuration is chosen by GPU name; only by probed capability. A later `MediaSwitch` must
+satisfy `selection_is_allowed` (may lower but never raise the negotiated bundle) and the current
+schema version; the viewer acks and the host applies only on `accepted`.
 
 ### 13.7 A/V synchronization
 

@@ -232,8 +232,10 @@ Every screen has a single obvious primary action. Errors appear as inline messag
   VideoToolbox, VA-API) by creating an encoder session with real parameters and encoding one
   frame. Name-based detection is not evidence.
 - Probe decoders equivalently (D3D11VA, VideoToolbox, VA-API, software).
-- Exchange the resulting `MediaCaps` (codec list, encode/decode flags, max resolution, tier) in
-  the v2 handshake; host selects the intersection; mismatch demotes, never blocks.
+- Exchange the resulting role-specific `MediaCaps` (codec list, H.264 profiles, pixel formats,
+  fps and resolution caps, audio support, encode/decode flags, feature mask, tier) in the
+  post-auth media handshake; the host selects the per-leg intersection; mismatch demotes,
+  never blocks (ADR-024).
 - Every probe result is logged (capability only — never pixels, keys, or codes).
 
 ### 12.3 Copy tiers (definitions are normative)
@@ -287,3 +289,33 @@ is not claimed anywhere.
 
 H.264 distribution is blocked on ADR-022. Until it is Accepted, v1.1 builds may be used
 internally but no public installer may contain H.264 code. JPEG remains shippable in all cases.
+
+### 12.9 Heterogeneous hardware and CPU-only acceptance (normative)
+
+Every row must hold for **any** host/viewer pair; no row may require matching GPU vendors,
+matching codecs, or any hardware acceleration. Evidence lives in PROGRESS.md with platform and
+build profile, and simulated (mock/loopback) runs are labelled as such.
+
+| # | Criterion | Target | Status |
+|---|---|---|---|
+| HX-1 | CPU-only host ↔ CPU-only viewer: secure session, video, audio, input, reconnect | works | ✅ loopback TLS matrix (JPEG, 2026-12-06) |
+| HX-2 | HW host ↔ CPU-only viewer, and CPU-only host ↔ HW viewer: same functionality as HX-1 | works | ✅ loopback TLS matrix; real 1080p JPEG frames from the local host |
+| HX-3 | Different GPU vendors interoperate on a mutually supported codec | works | 🟨 negotiation matrix simulated (NVIDIA/AMD/Intel) + JPEG fallback live; no second vendor GPU in this environment |
+| HX-4 | Missing encoder, missing decoder, failed HW init, or missing GPU never blocks the secure connection | works | ✅ `--no-hw`, `--no-decode`, `SSC_FORCE_NO_HW`, `SSC_FORCE_NO_DECODE`; session stays up on JPEG |
+| HX-5 | Advertised capabilities reflect what the build can actually do (no false H.264-on-wire claim) | works | ✅ `FEATURE_H264_WIRE` gate; live sessions negotiate JPEG until ADR-018 transport lands |
+| HX-6 | Independent per-leg adaptation; drop fps/resolution before unbounded latency or buffering; no stale-frame growth | works | 🟨 v1 PerfAdjust (quality→fps floor 15) applies unchanged; per-leg H.264 adaptation awaits the wire codec |
+| HX-7 | Runtime encoder loss or device reset triggers a versioned, authenticated reselection; failure falls back to JPEG or ends with a readable notice | works | 🟨 `MediaSwitch`/`MediaSwitchAck` implemented + duplex tests; the JPEG-only build has no runtime codec state to lose |
+| HX-8 | Sustained CPU-only streaming is measured (fps, bitrate, latency, process CPU) without memory growth | measured | 🟨 1080p30 mock loopback, release: 22–26 fps, 33–38 Mbit/s, p95 ≈105 ms, 38 s CPU per 20 s wall (i5-11400, loaded dev machine); memory-growth soak pending |
+
+Design rules behind the rows:
+
+- **Hardware first, software always available.** H.264 is chosen only when both peers can
+  carry it; otherwise the same session runs JPEG. Acceleration failures demote a leg, never the
+  connection.
+- **Role-specific capabilities.** A host advertises encode/capture ability, a viewer
+  decode/render ability. `negotiate` intersects them per leg (codec, profile, pixel format, fps,
+  resolution, audio, copy tier) and never fails.
+- **Honest advertisement.** A build sets `FEATURE_H264_WIRE` only if it can transmit access
+  units; until then every live session selects JPEG with the reason recorded.
+- **Asymmetric adaptation.** Each endpoint adapts its own load; neither side lowers the other's
+  negotiated limits on its behalf, and stale frames are dropped rather than queued.

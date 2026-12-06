@@ -235,3 +235,37 @@ occurred, resulting encode p95. A silent cross-adapter copy is a **failure** of 
 - "Hardware accelerated" requires the encoder name from a probe in the same run.
 - "Zero-copy"/tier claims follow §9.3 exactly; marketing wording is not evidence.
 - JPEG/TCP v1.0 numbers must remain reproducible after media changes (regression row).
+
+## 10. Heterogeneous hardware and CPU-only test matrix (ADR-024, SPEC §12.9)
+
+### 10.1 Automated capability tests (no physical second machine needed)
+
+| Test | Method | Pass |
+|---|---|---|
+| Negotiation matrix (simulated) | `cargo test -p ssc-core negotiate_heterogeneous_matrix_simulated` | NVIDIA/NVIDIA, NVIDIA/AMD, NVIDIA/Intel, AMD/NVIDIA, AMD/Intel, Intel/NVIDIA, Intel/AMD select H.264 (or JPEG when profiles are disjoint); each HW/CPU-only pair selects JPEG; CPU-only/CPU-only selects JPEG |
+| Degradation legs | `cargo test -p ssc-core negotiate_degrades_each_leg_independently` | missing wire feature, disjoint profile, empty pixel format, and audio-off each demote only that leg |
+| Selection guard | `cargo test -p ssc-core reselection_may_lower_but_never_raise` | mid-session selection may lower fps/dims/tier, never raise or invent a leg |
+| Handshake over a stream | `cargo test -p ssc-net media_handshake_*` | HW host → CPU-only viewer stays authenticated and selects JPEG; mismatch demotes |
+| Runtime switch | `cargo test -p ssc-net media_switch_*` | encoder-loss switch accepted after validation; stale schema and over-claiming switch rejected with reasons |
+| Loopback capability matrix | `ssc-cli media-matrix --seconds 5` | HW→HW, HW→CPU-only, CPU-only→HW, CPU-only→CPU-only sessions all establish, carry frames, and match the independently computed `negotiate` result |
+
+Rules:
+
+- These tests use **simulated capabilities** (flag- or env-forced probes) and mock capture.
+  They prove the negotiation/fallback logic, never physical GPU behavior.
+- A row may claim a vendor only after the same pair was run on real hardware; until then the
+  vendor pairs are labelled "simulated" in PROGRESS.md.
+- The live loopback matrix runs on the local machine's actual probes plus forced overrides; its
+  pass criterion is session + frames + negotiated result, not image quality.
+
+### 10.2 Physical validation still required (blocked in this environment)
+
+| Row | Needs |
+|---|---|
+| NVIDIA/AMD, NVIDIA/Intel, AMD/NVIDIA, AMD/Intel, Intel/NVIDIA, Intel/AMD | one machine per vendor pair, H.264 transport (ADR-018) accepted, ADR-022 licensing cleared for dev builds |
+| HW↔CPU-only, CPU-only↔HW on real hardware | second machine or a VM without GPU acceleration, same transport gate |
+| Driver reset / device removal | manual disable/re-enable of the adapter mid-session |
+| Hybrid-GPU laptop | iGPU+dGPU machine |
+| Sustained CPU-only soak | 60–120 min run with RSS sampling; compare first/last 5 min (no unbounded growth) |
+
+Record every physical run as in §9.7. Until a row is run, SPEC §12.9 keeps its 🟨 status.
