@@ -53,6 +53,8 @@ pub enum MsgType {
     Error = 13,
     MediaCaps = 14,
     MediaSelect = 15,
+    MediaSwitch = 16,
+    MediaSwitchAck = 17,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -75,6 +77,8 @@ impl TryFrom<u8> for MsgType {
             13 => MsgType::Error,
             14 => MsgType::MediaCaps,
             15 => MsgType::MediaSelect,
+            16 => MsgType::MediaSwitch,
+            17 => MsgType::MediaSwitchAck,
             other => return Err(ProtocolError::UnknownMessageType(other)),
         })
     }
@@ -263,11 +267,69 @@ pub struct ErrorMsg {
     pub message: String,
 }
 
-/// Video codecs a peer can produce or consume (protocol v2).
+/// Media negotiation schema version carried in [`MediaCaps::protocol_version`].
+///
+/// Independent of [`PROTOCOL_VERSION`]: v1 control peers never exchange media
+/// messages, so this can evolve while the control protocol stays at 1.
+pub const MEDIA_PROTOCOL_VERSION: u16 = 3;
+
+/// Feature bit: this peer can carry H.264 access units on the wire in this
+/// build. A peer that only implements negotiation must not set it, otherwise
+/// negotiation would promise a stream it cannot deliver.
+pub const FEATURE_H264_WIRE: u32 = 1 << 0;
+
+/// Video codecs a peer can produce (host) or consume (viewer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
     Jpeg,
     H264,
+}
+
+/// H.264 profiles an endpoint can encode (host) or decode (viewer).
+/// Ordered Baseline < Main < High; negotiation picks the highest common one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum H264Profile {
+    Baseline,
+    Main,
+    High,
+}
+
+/// Plane formats supported by an endpoint's accelerated path: encoder input
+/// (host) or decoder output (viewer). JPEG always decodes to BGRA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PixelFormat {
+    Nv12,
+    Bgra,
+}
+
+/// Audio leg of the session. Only Opus 48 kHz stereo system loopback exists
+/// (ADR-006); a peer without it still gets video-only sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioCaps {
+    pub opus_48k_stereo: bool,
+}
+
+/// Capability announcement exchanged after authentication, before media
+/// starts (opt-in on both peers; v1 peers never send it).
+///
+/// Capabilities are not secrets, and the selected configuration is an
+/// intersection of both peers (SPEC §12.1) computed by [`negotiate`].
+/// Fields are role-specific: a host reports what it can encode/capture, a
+/// viewer what it can decode/render. No field implies the other side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCaps {
+    pub protocol_version: u16,
+    pub codecs: Vec<VideoCodec>,
+    pub h264_profiles: Vec<H264Profile>,
+    pub pixel_formats: Vec<PixelFormat>,
+    pub hw_encode: bool,
+    pub hw_decode: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_fps: u16,
+    pub audio: AudioCaps,
+    pub media_features: u32,
+    pub copy_tier: CopyTier,
 }
 
 /// Copy tier achieved by the capturing side (SPEC §12.3). Ordered T0 < T1 < T2.
@@ -278,61 +340,126 @@ pub enum CopyTier {
     T2,
 }
 
-/// v2 capability announcement exchanged after authentication, before media
-/// starts (opt-in on both peers; v1 peers never send it).
-///
-/// Capabilities are not secrets, and the selected configuration is an
-/// intersection of both peers (SPEC §12.1) computed by [`negotiate`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaCaps {
-    pub protocol_version: u16,
-    pub codecs: Vec<VideoCodec>,
-    pub hw_encode: bool,
-    pub hw_decode: bool,
-    pub max_width: u32,
-    pub max_height: u32,
-    pub copy_tier: CopyTier,
-}
-
 /// Host's answer to the two `MediaCaps` announcements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaSelect {
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
+    pub fps: u16,
+    pub h264_profile: Option<H264Profile>,
+    pub pixel_format: PixelFormat,
+    pub audio: bool,
+    pub media_features: u32,
     pub copy_tier: CopyTier,
     pub reason: String,
 }
 
+/// Mid-session reselection (e.g. runtime encoder loss). Sent by the host on
+/// the authenticated TLS session; the viewer re-validates it against the
+/// negotiated capability sets before switching (ADR-024).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSwitch {
+    pub protocol_version: u16,
+    pub select: MediaSelect,
+    pub reason: String,
+}
+
+/// Viewer verdict on a [`MediaSwitch`]; the host only uses the new selection
+/// after an `accepted: true` ack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSwitchAck {
+    pub accepted: bool,
+    pub reason: String,
+}
+
+/// True when `select` is a valid outcome of [`negotiate`] for these caps,
+/// i.e. it only ever removes or lowers a negotiated leg, never raises one.
+#[must_use]
+pub fn selection_is_allowed(host: &MediaCaps, viewer: &MediaCaps, select: &MediaSelect) -> bool {
+    let expected = negotiate(host, viewer);
+    select.codec == expected.codec
+        && select.h264_profile == expected.h264_profile
+        && select.pixel_format == expected.pixel_format
+        && select.audio == expected.audio
+        && select.fps <= expected.fps
+        && select.width <= expected.width
+        && select.height <= expected.height
+        && select.copy_tier <= expected.copy_tier
+}
+
 const MIN_MEDIA_DIM: u32 = 16;
 const MAX_MEDIA_DIM: u32 = 16384;
+const MAX_MEDIA_FPS: u16 = 240;
+const DEFAULT_MEDIA_FPS: u16 = 30;
 
 fn sane_dim(v: u32) -> u32 {
     v.clamp(MIN_MEDIA_DIM, MAX_MEDIA_DIM)
 }
 
-/// Picks the host↔viewer intersection. Never fails the session: an empty or
-/// malformed set demotes to JPEG at the smaller sane resolution (NFR-13).
+fn sane_fps(v: u16) -> u16 {
+    match v {
+        0 => DEFAULT_MEDIA_FPS,
+        v => v.min(MAX_MEDIA_FPS),
+    }
+}
+
+/// Picks the host↔viewer intersection. Never fails the session: anything from
+/// a missing wire feature to an empty capability list demotes that leg to
+/// JPEG / video-only at the smaller sane resolution (NFR-13).
 #[must_use]
 pub fn negotiate(host: &MediaCaps, viewer: &MediaCaps) -> MediaSelect {
-    let codec =
-        if host.codecs.contains(&VideoCodec::H264) && viewer.codecs.contains(&VideoCodec::H264) {
-            VideoCodec::H264
-        } else {
-            VideoCodec::Jpeg
-        };
-    let width = sane_dim(host.max_width).min(sane_dim(viewer.max_width));
-    let height = sane_dim(host.max_height).min(sane_dim(viewer.max_height));
-    let copy_tier = host.copy_tier.min(viewer.copy_tier);
-    let reason = match codec {
-        VideoCodec::H264 => "both peers support H.264".to_string(),
-        VideoCodec::Jpeg => "JPEG fallback (H.264 not offered by both peers)".to_string(),
+    let features = host.media_features & viewer.media_features;
+    let profile = host
+        .h264_profiles
+        .iter()
+        .copied()
+        .filter(|p| viewer.h264_profiles.contains(p))
+        .max();
+    let pixel = [PixelFormat::Nv12, PixelFormat::Bgra]
+        .into_iter()
+        .find(|f| host.pixel_formats.contains(f) && viewer.pixel_formats.contains(f));
+    let both_h264 =
+        host.codecs.contains(&VideoCodec::H264) && viewer.codecs.contains(&VideoCodec::H264);
+    let demote = if !both_h264 {
+        Some("H.264 not offered by both peers")
+    } else if features & FEATURE_H264_WIRE == 0 {
+        Some("H.264 wire transport unavailable in this build")
+    } else if profile.is_none() {
+        Some("no common H.264 profile")
+    } else if pixel.is_none() {
+        Some("no common pixel format")
+    } else {
+        None
+    };
+    let codec = if demote.is_some() {
+        VideoCodec::Jpeg
+    } else {
+        VideoCodec::H264
+    };
+    let reason = match demote {
+        Some(cause) => format!("JPEG fallback ({cause})"),
+        None => {
+            let host_path = if host.hw_encode { "HW" } else { "SW" };
+            let viewer_path = if viewer.hw_decode { "HW" } else { "SW" };
+            let profile = profile.unwrap_or(H264Profile::Baseline);
+            let pixel = pixel.unwrap_or(PixelFormat::Nv12);
+            format!("H.264 {profile:?}/{pixel:?} path {host_path}→{viewer_path}")
+        }
     };
     MediaSelect {
         codec,
-        width,
-        height,
-        copy_tier,
+        width: sane_dim(host.max_width).min(sane_dim(viewer.max_width)),
+        height: sane_dim(host.max_height).min(sane_dim(viewer.max_height)),
+        fps: sane_fps(host.max_fps).min(sane_fps(viewer.max_fps)),
+        h264_profile: (codec == VideoCodec::H264).then(|| profile.unwrap_or(H264Profile::Baseline)),
+        pixel_format: match codec {
+            VideoCodec::H264 => pixel.unwrap_or(PixelFormat::Nv12),
+            VideoCodec::Jpeg => PixelFormat::Bgra,
+        },
+        audio: host.audio.opus_48k_stereo && viewer.audio.opus_48k_stereo,
+        media_features: features,
+        copy_tier: host.copy_tier.min(viewer.copy_tier),
         reason,
     }
 }
@@ -355,6 +482,8 @@ pub enum Message {
     Error(ErrorMsg),
     MediaCaps(MediaCaps),
     MediaSelect(MediaSelect),
+    MediaSwitch(MediaSwitch),
+    MediaSwitchAck(MediaSwitchAck),
 }
 
 impl Message {
@@ -377,6 +506,8 @@ impl Message {
             Message::Error(_) => MsgType::Error,
             Message::MediaCaps(_) => MsgType::MediaCaps,
             Message::MediaSelect(_) => MsgType::MediaSelect,
+            Message::MediaSwitch(_) => MsgType::MediaSwitch,
+            Message::MediaSwitchAck(_) => MsgType::MediaSwitchAck,
         }
     }
 }
@@ -425,6 +556,8 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         Message::Error(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::MediaCaps(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::MediaSelect(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::MediaSwitch(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::MediaSwitchAck(m) => bincode::serde::encode_to_vec(m, codec())?,
     };
     let len = 1 + payload.len();
     if len > MAX_MESSAGE_LEN {
@@ -526,6 +659,14 @@ pub fn decode(buf: &[u8]) -> Result<(Message, usize), ProtocolError> {
         MsgType::MediaSelect => {
             let (m, n) = bincode::serde::decode_from_slice::<MediaSelect, _>(payload, codec())?;
             (Message::MediaSelect(m), n)
+        }
+        MsgType::MediaSwitch => {
+            let (m, n) = bincode::serde::decode_from_slice::<MediaSwitch, _>(payload, codec())?;
+            (Message::MediaSwitch(m), n)
+        }
+        MsgType::MediaSwitchAck => {
+            let (m, n) = bincode::serde::decode_from_slice::<MediaSwitchAck, _>(payload, codec())?;
+            (Message::MediaSwitchAck(m), n)
         }
     };
     if consumed != payload.len() {
@@ -661,12 +802,19 @@ mod tests {
             (
                 "media_caps",
                 Message::MediaCaps(MediaCaps {
-                    protocol_version: 2,
+                    protocol_version: MEDIA_PROTOCOL_VERSION,
                     codecs: vec![VideoCodec::H264, VideoCodec::Jpeg],
+                    h264_profiles: vec![H264Profile::Main],
+                    pixel_formats: vec![PixelFormat::Nv12, PixelFormat::Bgra],
                     hw_encode: true,
                     hw_decode: true,
                     max_width: 1920,
                     max_height: 1080,
+                    max_fps: 60,
+                    audio: AudioCaps {
+                        opus_48k_stereo: true,
+                    },
+                    media_features: FEATURE_H264_WIRE,
                     copy_tier: CopyTier::T1,
                 }),
             ),
@@ -676,8 +824,39 @@ mod tests {
                     codec: VideoCodec::H264,
                     width: 1920,
                     height: 1080,
+                    fps: 60,
+                    h264_profile: Some(H264Profile::Main),
+                    pixel_format: PixelFormat::Nv12,
+                    audio: true,
+                    media_features: FEATURE_H264_WIRE,
                     copy_tier: CopyTier::T1,
-                    reason: "both peers support H.264".into(),
+                    reason: "H.264 Main/Nv12 path HW→HW".into(),
+                }),
+            ),
+            (
+                "media_switch",
+                Message::MediaSwitch(MediaSwitch {
+                    protocol_version: MEDIA_PROTOCOL_VERSION,
+                    select: MediaSelect {
+                        codec: VideoCodec::Jpeg,
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        h264_profile: None,
+                        pixel_format: PixelFormat::Bgra,
+                        audio: true,
+                        media_features: 0,
+                        copy_tier: CopyTier::T0,
+                        reason: "JPEG fallback (encoder lost)".into(),
+                    },
+                    reason: "hardware encoder reset".into(),
+                }),
+            ),
+            (
+                "media_switch_ack",
+                Message::MediaSwitchAck(MediaSwitchAck {
+                    accepted: true,
+                    reason: "within negotiated caps".into(),
                 }),
             ),
         ]
@@ -729,7 +908,7 @@ mod tests {
     fn msg_type_ids_are_stable() {
         for (name, msg) in samples() {
             let ty = msg.msg_type() as u8;
-            assert!((1..=15).contains(&ty), "{name}: type id {ty} out of range");
+            assert!((1..=17).contains(&ty), "{name}: type id {ty} out of range");
         }
     }
 
@@ -876,61 +1055,223 @@ mod tests {
         }
     }
 
-    fn caps(codecs: Vec<VideoCodec>, tier: CopyTier, w: u32, h: u32) -> MediaCaps {
+    #[derive(Debug, Clone, Copy)]
+    enum Endpoint {
+        /// GPU with NVENC-style encode and D3D11VA-style decode, Main profile.
+        Nvidia,
+        /// GPU whose encoder emits High profile and decoder outputs NV12.
+        Amd,
+        /// GPU whose encoder only emits Baseline (older iGPU).
+        Intel,
+        /// No encoder/decoder acceleration; JPEG on the CPU only.
+        CpuOnly,
+    }
+
+    fn caps(ep: Endpoint, tier: CopyTier, w: u32, h: u32) -> MediaCaps {
+        let (codecs, profiles, formats, hw_encode, hw_decode) = match ep {
+            Endpoint::Nvidia => (
+                vec![VideoCodec::H264, VideoCodec::Jpeg],
+                vec![H264Profile::Main],
+                vec![PixelFormat::Nv12, PixelFormat::Bgra],
+                true,
+                true,
+            ),
+            Endpoint::Amd => (
+                vec![VideoCodec::H264, VideoCodec::Jpeg],
+                vec![H264Profile::High, H264Profile::Main, H264Profile::Baseline],
+                vec![PixelFormat::Nv12],
+                true,
+                true,
+            ),
+            Endpoint::Intel => (
+                vec![VideoCodec::H264, VideoCodec::Jpeg],
+                vec![H264Profile::Baseline],
+                vec![PixelFormat::Nv12, PixelFormat::Bgra],
+                true,
+                true,
+            ),
+            Endpoint::CpuOnly => (
+                vec![VideoCodec::Jpeg],
+                vec![],
+                vec![PixelFormat::Bgra],
+                false,
+                false,
+            ),
+        };
         MediaCaps {
-            protocol_version: 2,
+            protocol_version: MEDIA_PROTOCOL_VERSION,
             codecs,
-            hw_encode: true,
-            hw_decode: true,
+            h264_profiles: profiles,
+            pixel_formats: formats,
+            hw_encode,
+            hw_decode,
             max_width: w,
             max_height: h,
+            max_fps: 60,
+            audio: AudioCaps {
+                opus_48k_stereo: true,
+            },
+            media_features: FEATURE_H264_WIRE,
             copy_tier: tier,
         }
     }
 
     #[test]
     fn negotiate_picks_h264_when_both_offer_it() {
-        let host = caps(
-            vec![VideoCodec::H264, VideoCodec::Jpeg],
-            CopyTier::T1,
-            1920,
-            1080,
-        );
-        let viewer = caps(
-            vec![VideoCodec::H264, VideoCodec::Jpeg],
-            CopyTier::T2,
-            2560,
-            1440,
-        );
+        let host = caps(Endpoint::Nvidia, CopyTier::T1, 1920, 1080);
+        let viewer = caps(Endpoint::Nvidia, CopyTier::T2, 2560, 1440);
         let sel = negotiate(&host, &viewer);
         assert_eq!(sel.codec, VideoCodec::H264);
         assert_eq!((sel.width, sel.height), (1920, 1080));
+        assert_eq!(sel.fps, 60);
+        assert_eq!(sel.h264_profile, Some(H264Profile::Main));
+        assert_eq!(sel.pixel_format, PixelFormat::Nv12);
+        assert!(!sel.reason.is_empty());
         // The lower measured tier is reported, never the optimistic one.
         assert_eq!(sel.copy_tier, CopyTier::T1);
     }
 
     #[test]
     fn negotiate_demotes_to_jpeg_when_viewer_cannot_decode_h264() {
-        let host = caps(
-            vec![VideoCodec::H264, VideoCodec::Jpeg],
-            CopyTier::T1,
-            1920,
-            1080,
-        );
-        let viewer = caps(vec![VideoCodec::Jpeg], CopyTier::T0, 1280, 720);
+        let host = caps(Endpoint::Nvidia, CopyTier::T1, 1920, 1080);
+        let mut viewer = caps(Endpoint::CpuOnly, CopyTier::T0, 1280, 720);
+        viewer.max_fps = 24;
         let sel = negotiate(&host, &viewer);
         assert_eq!(sel.codec, VideoCodec::Jpeg);
         assert_eq!((sel.width, sel.height), (1280, 720));
+        assert_eq!(sel.fps, 24);
+        assert_eq!(sel.h264_profile, None);
+        assert_eq!(sel.pixel_format, PixelFormat::Bgra);
         assert_eq!(sel.copy_tier, CopyTier::T0);
+        assert!(sel.reason.contains("not offered"), "{}", sel.reason);
     }
 
     #[test]
     fn negotiate_never_panics_on_empty_or_zero_caps() {
-        let host = caps(vec![], CopyTier::T0, 0, 0);
-        let viewer = caps(vec![], CopyTier::T2, 0, 0);
+        let mut host = caps(Endpoint::CpuOnly, CopyTier::T0, 0, 0);
+        let mut viewer = caps(Endpoint::CpuOnly, CopyTier::T2, 0, 0);
+        host.codecs.clear();
+        viewer.codecs.clear();
+        host.max_fps = 0;
+        viewer.max_fps = 0;
         let sel = negotiate(&host, &viewer);
         assert_eq!(sel.codec, VideoCodec::Jpeg);
-        // Zero dimensions are clamped to the protocol minimum, not passed on.
+        // Zero values are clamped to protocol minimums, not passed on.
         assert_eq!((sel.width, sel.height), (16, 16));
+        assert_eq!(sel.fps, DEFAULT_MEDIA_FPS);
+    }
+
+    /// Simulated endpoint pairs (SPEC §12.9 matrix). Vendor behavior is
+    /// modelled as capability sets; real GPU validation is separate and is
+    /// never claimed from this test.
+    #[test]
+    fn negotiate_heterogeneous_matrix_simulated() {
+        use Endpoint::*;
+        let pairs = [
+            (Nvidia, Nvidia, VideoCodec::H264),
+            (Nvidia, Amd, VideoCodec::H264),
+            // Disjoint profiles (Main-only encoder vs Baseline-only decoder).
+            (Nvidia, Intel, VideoCodec::Jpeg),
+            (Amd, Nvidia, VideoCodec::H264),
+            (Amd, Intel, VideoCodec::H264),
+            (Intel, Nvidia, VideoCodec::Jpeg),
+            (Intel, Amd, VideoCodec::H264),
+            (Nvidia, CpuOnly, VideoCodec::Jpeg),
+            (CpuOnly, Nvidia, VideoCodec::Jpeg),
+            (CpuOnly, CpuOnly, VideoCodec::Jpeg),
+        ];
+        for (host_ep, viewer_ep, want) in pairs {
+            let host = caps(host_ep, CopyTier::T0, 1920, 1080);
+            let viewer = caps(viewer_ep, CopyTier::T0, 1920, 1080);
+            let sel = negotiate(&host, &viewer);
+            assert_eq!(
+                sel.codec, want,
+                "{:?}→{:?}: unexpected codec ({})",
+                host_ep, viewer_ep, sel.reason
+            );
+        }
+        // Highest common profile wins, and it is one both peers listed.
+        let sel = negotiate(
+            &caps(Nvidia, CopyTier::T0, 1920, 1080),
+            &caps(Amd, CopyTier::T0, 1920, 1080),
+        );
+        assert_eq!(sel.h264_profile, Some(H264Profile::Main));
+        let sel = negotiate(
+            &caps(Intel, CopyTier::T0, 1920, 1080),
+            &caps(Amd, CopyTier::T0, 1920, 1080),
+        );
+        assert_eq!(sel.h264_profile, Some(H264Profile::Baseline));
+        let sel = negotiate(
+            &caps(Nvidia, CopyTier::T0, 1920, 1080),
+            &caps(Intel, CopyTier::T0, 1920, 1080),
+        );
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        assert_eq!(sel.h264_profile, None);
+    }
+
+    #[test]
+    fn negotiate_degrades_each_leg_independently_without_failing() {
+        // A peer that can only negotiate (no wire transport) must demote.
+        let host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let mut viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        viewer.media_features = 0;
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        assert!(sel.reason.contains("wire transport"), "{}", sel.reason);
+        // Disjoint profiles demote to JPEG, not to an unsupported profile.
+        let mut viewer = caps(Endpoint::Intel, CopyTier::T0, 1920, 1080);
+        viewer.h264_profiles = vec![H264Profile::High];
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        assert!(sel.reason.contains("profile"), "{}", sel.reason);
+        // Disjoint plane formats demote, too.
+        let mut viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        viewer.pixel_formats = vec![];
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        assert!(sel.reason.contains("pixel format"), "{}", sel.reason);
+        // Audio is optional: one silent peer yields a video-only session.
+        let mut viewer = caps(Endpoint::CpuOnly, CopyTier::T0, 1280, 720);
+        viewer.audio.opus_48k_stereo = false;
+        let sel = negotiate(&host, &viewer);
+        assert!(!sel.audio);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+    }
+
+    #[test]
+    fn reselection_may_lower_but_never_raise_the_negotiated_bundle() {
+        let host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let viewer = caps(Endpoint::CpuOnly, CopyTier::T0, 1280, 720);
+        let mut sel = negotiate(&host, &viewer);
+        assert!(selection_is_allowed(&host, &viewer, &sel));
+        // A conservative re-selection (fewer fps) is fine.
+        let lower = MediaSelect {
+            fps: sel.fps / 2,
+            ..sel.clone()
+        };
+        assert!(selection_is_allowed(&host, &viewer, &lower));
+        // Anything that raises a leg is not.
+        sel.fps += 1;
+        assert!(!selection_is_allowed(&host, &viewer, &sel));
+        let mut bigger = negotiate(&host, &viewer);
+        bigger.width += 2;
+        assert!(!selection_is_allowed(&host, &viewer, &bigger));
+        // A codec outside the intersection is not.
+        let mut h264 = negotiate(
+            &caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080),
+            &caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080),
+        );
+        assert_eq!(h264.codec, VideoCodec::H264);
+        assert!(!selection_is_allowed(&host, &viewer, &h264));
+        // Audio cannot be invented either.
+        h264.codec = VideoCodec::Jpeg;
+        h264.h264_profile = None;
+        h264.pixel_format = PixelFormat::Bgra;
+        h264.width = 1280;
+        h264.height = 720;
+        let mut quiet_viewer = caps(Endpoint::CpuOnly, CopyTier::T0, 1280, 720);
+        quiet_viewer.audio.opus_48k_stereo = false;
+        let with_audio = negotiate(&host, &viewer);
+        assert!(!selection_is_allowed(&host, &quiet_viewer, &with_audio));
     }
 }

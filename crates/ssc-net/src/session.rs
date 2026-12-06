@@ -9,8 +9,9 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use ssc_core::protocol::{
-    decode, encode, negotiate, AuthRequest, AuthResult, ErrorMsg, Hello, HelloAck, MediaCaps,
-    MediaSelect, Message, Platform, ProtocolError, MAX_MESSAGE_LEN, PROTOCOL_VERSION,
+    decode, encode, negotiate, selection_is_allowed, AuthRequest, AuthResult, ErrorMsg, Hello,
+    HelloAck, MediaCaps, MediaSelect, MediaSwitch, MediaSwitchAck, Message, Platform,
+    ProtocolError, MAX_MESSAGE_LEN, MEDIA_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -366,6 +367,69 @@ where
             expected: "MediaSelect",
         }),
     }
+}
+
+/// Host half of a mid-session reselection (runtime encoder loss). Sends a
+/// `MediaSwitch` and only reports success on an accepted ack. The message
+/// rides the authenticated TLS session and carries the media schema version,
+/// so a peer can reject a switch from a different generation (ADR-024).
+pub async fn host_media_switch<S>(
+    stream: &mut S,
+    switch: &MediaSwitch,
+) -> Result<MediaSwitchAck, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    write_message(stream, &Message::MediaSwitch(switch.clone())).await?;
+    match read_message(stream).await? {
+        Message::MediaSwitchAck(ack) => Ok(ack),
+        _ => Err(SessionError::Unexpected {
+            expected: "MediaSwitchAck",
+        }),
+    }
+}
+
+/// Viewer half of a mid-session reselection: validates the switch against
+/// both endpoints' latest caps and answers with an ack. Nothing is applied by
+/// this function; the caller switches only when `accepted` is true.
+pub async fn viewer_media_switch<S>(
+    stream: &mut S,
+    host_caps: &MediaCaps,
+    viewer_caps: &MediaCaps,
+) -> Result<MediaSwitch, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let switch = match read_message(stream).await? {
+        Message::MediaSwitch(switch) => switch,
+        _ => {
+            let _ = write_error(stream, "expected MediaSwitch").await;
+            return Err(SessionError::Unexpected {
+                expected: "MediaSwitch",
+            });
+        }
+    };
+    let verdict = if switch.protocol_version != MEDIA_PROTOCOL_VERSION {
+        MediaSwitchAck {
+            accepted: false,
+            reason: format!(
+                "media schema {} does not match {MEDIA_PROTOCOL_VERSION}",
+                switch.protocol_version
+            ),
+        }
+    } else if selection_is_allowed(host_caps, viewer_caps, &switch.select) {
+        MediaSwitchAck {
+            accepted: true,
+            reason: "within negotiated caps".into(),
+        }
+    } else {
+        MediaSwitchAck {
+            accepted: false,
+            reason: "selection exceeds the negotiated intersection".into(),
+        }
+    };
+    write_message(stream, &Message::MediaSwitchAck(verdict)).await?;
+    Ok(switch)
 }
 
 /// Outcome of one failed pairing attempt.
@@ -739,13 +803,23 @@ mod tests {
     }
 
     fn caps(codecs: &[ssc_core::protocol::VideoCodec]) -> MediaCaps {
+        use ssc_core::protocol::{
+            AudioCaps, H264Profile, PixelFormat, FEATURE_H264_WIRE, MEDIA_PROTOCOL_VERSION,
+        };
         MediaCaps {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: MEDIA_PROTOCOL_VERSION,
             codecs: codecs.to_vec(),
+            h264_profiles: vec![H264Profile::Main],
+            pixel_formats: vec![PixelFormat::Nv12, PixelFormat::Bgra],
             hw_encode: false,
             hw_decode: false,
             max_width: 1920,
             max_height: 1080,
+            max_fps: 30,
+            audio: AudioCaps {
+                opus_48k_stereo: true,
+            },
+            media_features: FEATURE_H264_WIRE,
             copy_tier: ssc_core::protocol::CopyTier::T0,
         }
     }
@@ -796,6 +870,111 @@ mod tests {
         host_task.await.unwrap().unwrap();
         assert_eq!(selected.codec, VideoCodec::Jpeg);
         assert!(selected.reason.contains("JPEG"));
+    }
+
+    #[tokio::test]
+    async fn media_handshake_hw_host_to_cpu_only_viewer_stays_authenticated() {
+        use ssc_core::protocol::VideoCodec;
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(8192);
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(8)).await?;
+            host_media_handshake(&mut host_side, &caps(&[VideoCodec::H264, VideoCodec::Jpeg])).await
+        });
+        viewer_handshake(&mut viewer_side, Platform::Windows, false, "123456", None)
+            .await
+            .unwrap();
+        let selected = viewer_media_handshake(&mut viewer_side, &caps(&[VideoCodec::Jpeg]))
+            .await
+            .unwrap();
+        let (viewer_caps, _) = host_task.await.unwrap().unwrap();
+        assert_eq!(viewer_caps.codecs, vec![VideoCodec::Jpeg]);
+        assert_eq!(selected.codec, VideoCodec::Jpeg);
+        assert_eq!(selected.h264_profile, None);
+        assert!(selected.audio);
+    }
+
+    #[tokio::test]
+    async fn media_switch_after_encoder_loss_is_validated_and_acked() {
+        use ssc_core::protocol::{negotiate, MediaSwitch, VideoCodec};
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(16 * 1024);
+        let viewer_caps = caps(&[VideoCodec::H264, VideoCodec::Jpeg]);
+        let lost_caps = caps(&[VideoCodec::Jpeg]);
+        let viewer_for_task = viewer_caps.clone();
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(9)).await?;
+            let (_, first) =
+                host_media_handshake(&mut host_side, &caps(&[VideoCodec::H264, VideoCodec::Jpeg]))
+                    .await?;
+            let switch = MediaSwitch {
+                protocol_version: MEDIA_PROTOCOL_VERSION,
+                select: negotiate(&caps(&[VideoCodec::Jpeg]), &viewer_for_task),
+                reason: "hardware encoder reset".into(),
+            };
+            let ack = host_media_switch(&mut host_side, &switch).await?;
+            Ok::<_, SessionError>((first, ack))
+        });
+        viewer_handshake(&mut viewer_side, Platform::Windows, false, "123456", None)
+            .await
+            .unwrap();
+        let first = viewer_media_handshake(&mut viewer_side, &viewer_caps)
+            .await
+            .unwrap();
+        assert_eq!(first.codec, VideoCodec::H264);
+        let switch = viewer_media_switch(&mut viewer_side, &lost_caps, &viewer_caps)
+            .await
+            .unwrap();
+        assert_eq!(switch.select.codec, VideoCodec::Jpeg);
+        let (first, ack) = host_task.await.unwrap().unwrap();
+        assert_eq!(first.codec, VideoCodec::H264);
+        assert!(ack.accepted, "{}", ack.reason);
+    }
+
+    #[tokio::test]
+    async fn media_switch_outside_caps_or_wrong_version_is_rejected() {
+        use ssc_core::protocol::{negotiate, MediaSwitch, VideoCodec};
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(16 * 1024);
+        let host_caps = caps(&[VideoCodec::H264, VideoCodec::Jpeg]);
+        let viewer_caps = caps(&[VideoCodec::Jpeg]);
+        let host_for_task = host_caps.clone();
+        let viewer_for_task = viewer_caps.clone();
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(10)).await?;
+            host_media_handshake(&mut host_side, &host_for_task).await?;
+            // Stale schema version.
+            let stale = MediaSwitch {
+                protocol_version: MEDIA_PROTOCOL_VERSION - 1,
+                select: negotiate(&host_for_task, &viewer_for_task),
+                reason: "stale".into(),
+            };
+            let ack_stale = host_media_switch(&mut host_side, &stale).await?;
+            // Well-formed but claims H.264 while the viewer is JPEG-only.
+            let overclaim = MediaSwitch {
+                protocol_version: MEDIA_PROTOCOL_VERSION,
+                select: negotiate(&host_for_task, &host_for_task),
+                reason: "overclaim".into(),
+            };
+            let ack_overclaim = host_media_switch(&mut host_side, &overclaim).await?;
+            Ok::<_, SessionError>((ack_stale, ack_overclaim))
+        });
+        viewer_handshake(&mut viewer_side, Platform::Windows, false, "123456", None)
+            .await
+            .unwrap();
+        viewer_media_handshake(&mut viewer_side, &viewer_caps)
+            .await
+            .unwrap();
+        viewer_media_switch(&mut viewer_side, &host_caps, &viewer_caps)
+            .await
+            .unwrap();
+        viewer_media_switch(&mut viewer_side, &host_caps, &viewer_caps)
+            .await
+            .unwrap();
+        let (ack_stale, ack_overclaim) = host_task.await.unwrap().unwrap();
+        assert!(!ack_stale.accepted);
+        assert!(ack_stale.reason.contains("schema"), "{}", ack_stale.reason);
+        assert!(!ack_overclaim.accepted);
     }
 
     #[test]
