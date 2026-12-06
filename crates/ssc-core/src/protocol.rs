@@ -51,6 +51,8 @@ pub enum MsgType {
     Pong = 11,
     Goodbye = 12,
     Error = 13,
+    MediaCaps = 14,
+    MediaSelect = 15,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -71,6 +73,8 @@ impl TryFrom<u8> for MsgType {
             11 => MsgType::Pong,
             12 => MsgType::Goodbye,
             13 => MsgType::Error,
+            14 => MsgType::MediaCaps,
+            15 => MsgType::MediaSelect,
             other => return Err(ProtocolError::UnknownMessageType(other)),
         })
     }
@@ -259,6 +263,80 @@ pub struct ErrorMsg {
     pub message: String,
 }
 
+/// Video codecs a peer can produce or consume (protocol v2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoCodec {
+    Jpeg,
+    H264,
+}
+
+/// Copy tier achieved by the capturing side (SPEC §12.3). Ordered T0 < T1 < T2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum CopyTier {
+    T0,
+    T1,
+    T2,
+}
+
+/// v2 capability announcement exchanged after `HelloAck`, before auth.
+///
+/// Capabilities are not secrets; media still starts only after
+/// `AuthResult::Ok`, and the selected configuration is an intersection of
+/// both peers (SPEC §12.1) computed by [`negotiate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaCaps {
+    pub protocol_version: u16,
+    pub codecs: Vec<VideoCodec>,
+    pub hw_encode: bool,
+    pub hw_decode: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub copy_tier: CopyTier,
+}
+
+/// Host's answer to the two `MediaCaps` announcements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaSelect {
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub copy_tier: CopyTier,
+    pub reason: String,
+}
+
+const MIN_MEDIA_DIM: u32 = 16;
+const MAX_MEDIA_DIM: u32 = 16384;
+
+fn sane_dim(v: u32) -> u32 {
+    v.clamp(MIN_MEDIA_DIM, MAX_MEDIA_DIM)
+}
+
+/// Picks the host↔viewer intersection. Never fails the session: an empty or
+/// malformed set demotes to JPEG at the smaller sane resolution (NFR-13).
+#[must_use]
+pub fn negotiate(host: &MediaCaps, viewer: &MediaCaps) -> MediaSelect {
+    let codec =
+        if host.codecs.contains(&VideoCodec::H264) && viewer.codecs.contains(&VideoCodec::H264) {
+            VideoCodec::H264
+        } else {
+            VideoCodec::Jpeg
+        };
+    let width = sane_dim(host.max_width).min(sane_dim(viewer.max_width));
+    let height = sane_dim(host.max_height).min(sane_dim(viewer.max_height));
+    let copy_tier = host.copy_tier.min(viewer.copy_tier);
+    let reason = match codec {
+        VideoCodec::H264 => "both peers support H.264".to_string(),
+        VideoCodec::Jpeg => "JPEG fallback (H.264 not offered by both peers)".to_string(),
+    };
+    MediaSelect {
+        codec,
+        width,
+        height,
+        copy_tier,
+        reason,
+    }
+}
+
 /// Any protocol message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -275,6 +353,8 @@ pub enum Message {
     Pong(Pong),
     Goodbye(Goodbye),
     Error(ErrorMsg),
+    MediaCaps(MediaCaps),
+    MediaSelect(MediaSelect),
 }
 
 impl Message {
@@ -295,6 +375,8 @@ impl Message {
             Message::Pong(_) => MsgType::Pong,
             Message::Goodbye(_) => MsgType::Goodbye,
             Message::Error(_) => MsgType::Error,
+            Message::MediaCaps(_) => MsgType::MediaCaps,
+            Message::MediaSelect(_) => MsgType::MediaSelect,
         }
     }
 }
@@ -341,6 +423,8 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         Message::Pong(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::Goodbye(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::Error(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::MediaCaps(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::MediaSelect(m) => bincode::serde::encode_to_vec(m, codec())?,
     };
     let len = 1 + payload.len();
     if len > MAX_MESSAGE_LEN {
@@ -434,6 +518,14 @@ pub fn decode(buf: &[u8]) -> Result<(Message, usize), ProtocolError> {
         MsgType::Error => {
             let (m, n) = bincode::serde::decode_from_slice::<ErrorMsg, _>(payload, codec())?;
             (Message::Error(m), n)
+        }
+        MsgType::MediaCaps => {
+            let (m, n) = bincode::serde::decode_from_slice::<MediaCaps, _>(payload, codec())?;
+            (Message::MediaCaps(m), n)
+        }
+        MsgType::MediaSelect => {
+            let (m, n) = bincode::serde::decode_from_slice::<MediaSelect, _>(payload, codec())?;
+            (Message::MediaSelect(m), n)
         }
     };
     if consumed != payload.len() {
@@ -566,6 +658,28 @@ mod tests {
                     message: "no loopback".into(),
                 }),
             ),
+            (
+                "media_caps",
+                Message::MediaCaps(MediaCaps {
+                    protocol_version: 2,
+                    codecs: vec![VideoCodec::H264, VideoCodec::Jpeg],
+                    hw_encode: true,
+                    hw_decode: true,
+                    max_width: 1920,
+                    max_height: 1080,
+                    copy_tier: CopyTier::T1,
+                }),
+            ),
+            (
+                "media_select",
+                Message::MediaSelect(MediaSelect {
+                    codec: VideoCodec::H264,
+                    width: 1920,
+                    height: 1080,
+                    copy_tier: CopyTier::T1,
+                    reason: "both peers support H.264".into(),
+                }),
+            ),
         ]
     }
 
@@ -615,7 +729,7 @@ mod tests {
     fn msg_type_ids_are_stable() {
         for (name, msg) in samples() {
             let ty = msg.msg_type() as u8;
-            assert!((1..=13).contains(&ty), "{name}: type id {ty} out of range");
+            assert!((1..=15).contains(&ty), "{name}: type id {ty} out of range");
         }
     }
 
@@ -760,5 +874,63 @@ mod tests {
             }
             let _ = decode(&buf);
         }
+    }
+
+    fn caps(codecs: Vec<VideoCodec>, tier: CopyTier, w: u32, h: u32) -> MediaCaps {
+        MediaCaps {
+            protocol_version: 2,
+            codecs,
+            hw_encode: true,
+            hw_decode: true,
+            max_width: w,
+            max_height: h,
+            copy_tier: tier,
+        }
+    }
+
+    #[test]
+    fn negotiate_picks_h264_when_both_offer_it() {
+        let host = caps(
+            vec![VideoCodec::H264, VideoCodec::Jpeg],
+            CopyTier::T1,
+            1920,
+            1080,
+        );
+        let viewer = caps(
+            vec![VideoCodec::H264, VideoCodec::Jpeg],
+            CopyTier::T2,
+            2560,
+            1440,
+        );
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::H264);
+        assert_eq!((sel.width, sel.height), (1920, 1080));
+        // The lower measured tier is reported, never the optimistic one.
+        assert_eq!(sel.copy_tier, CopyTier::T1);
+    }
+
+    #[test]
+    fn negotiate_demotes_to_jpeg_when_viewer_cannot_decode_h264() {
+        let host = caps(
+            vec![VideoCodec::H264, VideoCodec::Jpeg],
+            CopyTier::T1,
+            1920,
+            1080,
+        );
+        let viewer = caps(vec![VideoCodec::Jpeg], CopyTier::T0, 1280, 720);
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        assert_eq!((sel.width, sel.height), (1280, 720));
+        assert_eq!(sel.copy_tier, CopyTier::T0);
+    }
+
+    #[test]
+    fn negotiate_never_panics_on_empty_or_zero_caps() {
+        let host = caps(vec![], CopyTier::T0, 0, 0);
+        let viewer = caps(vec![], CopyTier::T2, 0, 0);
+        let sel = negotiate(&host, &viewer);
+        assert_eq!(sel.codec, VideoCodec::Jpeg);
+        // Zero dimensions are clamped to the protocol minimum, not passed on.
+        assert_eq!((sel.width, sel.height), (16, 16));
     }
 }

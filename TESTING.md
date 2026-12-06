@@ -189,6 +189,15 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 - A tier claim (T1/T2, SPEC §12.3) requires counters at the claimed value for a full ≥60 s run.
 - Report: `copies{capture_readback, upload, present}/frame` per run; 0 for 60 s is the only
   accepted evidence.
+- Current Windows NVENC path (CPU NV12 input, M8 partial): `ssc-cli media-probe` prints
+  `copies/frame : upload=1 readback=0` — Tier **T0**, not a T1 claim.
+- Hardware test commands (GPU machine only):
+  `cargo test -p ssc-media-hw -- --include-ignored` (session init + 1-frame encode),
+  `ssc-cli media-probe --width 1920 --height 1080 --frames 120 --dump out/media/probe.h264`,
+  then validate the dump with an external decoder (ffmpeg `-f h264 -i probe.h264 -f null -`;
+  ffmpeg is a validator only, never a product dependency).
+- Forced fallback: `SSC_FORCE_NO_HW=1 ssc-cli media-probe` must exit non-zero with a readable
+  `Unavailable` message and no panic.
 
 ### 9.4 Hardware fallback tests (automated where possible)
 

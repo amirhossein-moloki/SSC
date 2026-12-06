@@ -11,6 +11,7 @@ ssc-capture = { path = "../ssc-capture" }
 ssc-net = { path = "../ssc-net" }
 ssc-input = { path = "../ssc-input" }
 ssc-audio = { path = "../ssc-audio" }
+ssc-media-hw = { path = "../ssc-media-hw" }
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }

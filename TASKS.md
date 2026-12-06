@@ -285,18 +285,28 @@
 
 - [ ] M8-T1 Accept/reject ADR-017…ADR-023 (decision + legal input for ADR-022)
   - Acceptance: every ADR has a final status; rejected ones have a recorded alternative chosen.
+  - **Status: PARTIAL (2026-12-06)** — ADR-021 Accepted with implementation evidence; ADR-017
+    annotated (encode leg proven, decode/render not); 018/019/020/022/023 remain Proposed with
+    recorded blockers.
 - [ ] M8-T2 `ssc-media-hw` crate skeleton: safe `VideoEncoder`/`VideoDecoder`/caps traits
   - Deps: M8-T1. Acceptance: crate builds on all 3 OSes; `forbid(unsafe_code)` stays in every
     other crate; empty backends return `Unsupported`; unit test covers trait dispatch.
+  - **Status: PARTIAL (2026-12-06)** — crate exists with NVENC backend + `Unavailable` on other
+    platforms; no generic `VideoEncoder` trait yet.
 - [ ] M8-T3 `ssc-cli media-probe`: adapters + probed encode/decode caps + chosen tier
   - Deps: M8-T2. Acceptance: prints adapter name/LUID, encoder name after a 1-frame probe,
     tier; never prints pixels/codes; mock-backend unit test; no panics on zero adapters.
+  - **Status: PARTIAL (2026-12-06)** — prints encoder, driver API, size, copies/frame, probe
+    frame, N-frame timing and optional bitstream dump; adapter name/LUID and decode caps missing.
 - [ ] M8-T4 Windows capture surface adapter (DXGI Desktop Duplication; WGC interop spike)
   - Deps: M8-T1/T2. Acceptance: delivers `ID3D11Texture2D` with correct dimensions and adapter
     LUID; `capture-test --surface` reports kind; failure falls back to v1 WGC→CPU path.
 - [ ] M8-T5 Windows H.264 hardware encode (NVENC first) on the capture adapter
   - Deps: M8-T4. Acceptance: 1080p30 synthetic + real desktop encode; encode p95 ≤ 8 ms;
     encoder name reported in bench; forced-init-failure demotes cleanly.
+  - **Status: PARTIAL (2026-12-06)** — synthetic 1080p30 NVENC: p50 3.05 / p95 5.70 ms,
+    ffmpeg-clean Main profile, forced failure works; capture-surface input not implemented, so
+    real-desktop encode and the capture-adapter guarantee are unverified.
 - [ ] M8-T6 AMF and oneVPL backends (probe + encode)
   - Deps: M8-T5. Acceptance: each verified on real AMD/Intel hardware or marked env-blocked
     with the exact probe error recorded in `PROGRESS.md`.
@@ -309,6 +319,8 @@
 - [ ] M8-T9 Protocol v2 `MediaCaps` handshake (feature-gated, loopback only)
   - Deps: M8-T1. Acceptance: golden fixtures + round-trip tests; v1 peers unaffected; mismatch
     demotion tested (host without HW ↔ viewer with HW, and vice versa).
+  - **Status: PARTIAL (2026-12-06)** — message types, `negotiate()` and fixtures/tests done;
+    `serve`/`connect` do not exchange them yet.
 - [ ] M8-T10 App integration: HW → SW → JPEG fallback chain with user-readable notices
   - Deps: M8-T5/T7/T9. Acceptance: env kill-switches force each tier; status file exposes
     codec/tier; session never fails due to acceleration.

@@ -3941,6 +3941,7 @@ dependencies = [
  "ssc-capture",
  "ssc-core",
  "ssc-input",
+ "ssc-media-hw",
  "ssc-net",
  "tokio",
  "tracing",
@@ -3962,6 +3963,15 @@ version = "1.0.0"
 dependencies = [
  "enigo",
  "ssc-core",
+]
+
+[[package]]
+name = "ssc-media-hw"
+version = "1.0.0"
+dependencies = [
+ "cc",
+ "thiserror 2.0.21",
+ "windows 0.61.3",
 ]
 
 [[package]]

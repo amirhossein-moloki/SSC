@@ -78,7 +78,7 @@ If step 2/3 fails, fix it before starting the next task. Do not accumulate red s
 | Input | Normalized absolute coords [0,1], ≤120 Hz coalescing, ReleaseAll on teardown (ADR-008) |
 | Observability | tracing + `ssc-cli bench` instrumentation; keep it working (ADR-009) |
 | Dependencies | ARCHITECTURE §10 is the budget; new/substituted dep ⇒ Proposed ADR (ADR-010). The v1.1 candidates in §10.1 are NOT approved until their ADR is Accepted |
-| Unsafe | `#![forbid(unsafe_code)]` in all crates (this file §7). ADR-021 (Proposed) would isolate vendor media FFI in one new crate; until accepted, the ban stands unchanged |
+| Unsafe | `#![forbid(unsafe_code)]` in all crates (this file §7). ADR-021 (Accepted 2026-12-06) isolates vendor media FFI in `ssc-media-hw` only; every other crate, including the app, keeps the ban |
 | Language | Everything in repo is English (ADR-012) |
 
 ## 6. Security invariants (non-negotiable)

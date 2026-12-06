@@ -6,6 +6,7 @@
 
 mod bench;
 mod host;
+mod media;
 mod viewer;
 
 use std::io;
@@ -109,6 +110,24 @@ enum Cmd {
         #[arg(long)]
         mock: bool,
     },
+    /// Probe hardware H.264 encode by really initializing an encoder session
+    MediaProbe {
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Target bitrate in kbit/s (NFR-3 range: 4000-10000)
+        #[arg(long, default_value_t = 6000)]
+        kbps: u32,
+        /// Frames to encode after the probe frame
+        #[arg(long, default_value_t = 30)]
+        frames: u32,
+        /// Write the Annex-B bitstream here (validate with an external decoder)
+        #[arg(long)]
+        dump: Option<PathBuf>,
+    },
 }
 
 #[tokio::main]
@@ -180,6 +199,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
         }
         Cmd::Bench { seconds, fps, mock } => bench::bench(seconds, fps, mock).await,
+        Cmd::MediaProbe {
+            width,
+            height,
+            fps,
+            kbps,
+            frames,
+            dump,
+        } => media::run(width, height, fps, kbps, frames, dump.as_deref()),
     }
 }
 

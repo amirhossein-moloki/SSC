@@ -214,7 +214,10 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ## ADR-017 — Hardware-first video: H.264 with hardware encode/decode (supersedes ADR-004)
 
-- **Status:** Proposed (2026-12-06) — supersedes ADR-004 only after acceptance and the M8 gate
+- **Status:** Proposed (2026-12-06) — supersedes ADR-004 only after acceptance and the M8 gate.
+  Encode leg has evidence as of 2026-12-06 (NVENC 1080p30 encode p50 3.0 / p95 3.5 ms, Main
+  profile, ffmpeg-clean bitstream on RTX 3050); hardware **decode**, GPU presentation and the
+  viewer/encoder streaming integration are still unproven, so the ADR stays Proposed.
 - **Context:** v1.0 ships JPEG-per-frame. Measured on this machine: 26 Mbit/s (packaged smoke) to
   69 Mbit/s (mock bench), encode 19–30 ms/frame at 1080p, CPU-only. This misses NFR-3
   (2–8 Mbit/s) and wastes NIC/CPU headroom. The product goal is interactive remote control, where
@@ -351,7 +354,12 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ## ADR-021 — Narrow `unsafe` FFI exception for vendor media SDKs
 
-- **Status:** Proposed (2026-12-06) — amends AGENTS §7 for one new crate only
+- **Status:** Accepted (2026-12-06) — implemented as `ssc-media-hw`; amends AGENTS §7 for that
+  crate only. Evidence: NVENC H.264 session opened on RTX 3050 from a 640-line C shim over the
+  vendored `nvEncodeAPI.h` 13.1 (MIT `nv-codec-headers`); `cargo test -p ssc-media-hw
+  -- --include-ignored` passes on the real GPU; no other crate lost `forbid(unsafe_code)`.
+  Maintenance check: no usable safe NVENC wrapper exists on crates.io (`nvenc` 0.1.0 is an
+  empty template crate), recorded in `PROGRESS.md`.
 - **Context:** AGENTS §7 requires `#![forbid(unsafe_code)]` in all crates. NVENC, AMF, oneVPL
   and VA-API are C APIs with no complete safe Rust wrapper; VideoToolbox/D3D interop also needs
   FFI. (Note: ADR-010 is the dependency-budget rule; the unsafe ban lives in AGENTS §7 and the

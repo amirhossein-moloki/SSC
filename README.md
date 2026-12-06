@@ -67,6 +67,10 @@ hardware acceleration, zero-copy tiers, or lower bandwidth from this build. No "
 hardware-acceleration claim is made anywhere until a measurement exists in `PROGRESS.md`.
 H.264 distribution is additionally gated on a licensing decision (ADR-022).
 
+Development status: an NVENC H.264 **encode probe** (`ssc-cli media-probe`) and NVENC session
+open/encode were verified on one RTX 3050 machine (see `PROGRESS.md`). This is developer
+tooling only — the app still streams JPEG and contains no H.264 distribution path.
+
 ## Build from source
 
 Requires Rust (see `rust-toolchain.toml`), Node.js only if you edit the UI, and

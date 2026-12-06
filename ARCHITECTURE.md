@@ -254,6 +254,13 @@ ssc-app (UI, session coordinator, role logic)
 `ssc-media-hw` exposes only safe traits (`VideoEncoder`, `VideoDecoder`, `EncoderCaps`) defined
 in `ssc-core`/`ssc-media-hw`; raw handles never cross crate boundaries (ADR-021).
 
+**As built (2026-12-06, M8 partial):** `ssc-media-hw` exists with one backend — NVENC H.264
+behind a vendored `nvEncodeAPI.h` C shim (`native/ssc_nvenc.c`); the safe API is
+`NvencEncoder::{new, encode_nv12}` plus `probe_h264_encoder`. `ssc-view`/`ssc-render` do not
+exist yet, so decode/present and the generic traits remain target state. Protocol ids 14/15
+(`MediaCaps`, `MediaSelect`) are implemented in `ssc-core` with fixtures; `ssc-net` does not
+use them yet.
+
 ### 13.2 Capture adapters (host)
 
 | OS | Primary (v1.1) | Surface | Fallback |
