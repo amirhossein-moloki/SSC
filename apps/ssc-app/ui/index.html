@@ -90,12 +90,68 @@
       }
       .preview-frame { position: relative; }
       #remote:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; }
+      :root[data-theme="light"] {
+        color-scheme: light;
+        --bg: #f4f6fa; --panel: #ffffff; --border: #d5dbe4; --text: #1a2230;
+        --muted: #5b6675; --accent: #2f6fe4;
+      }
+      :root[data-theme="light"] input { background: #ffffff; }
+      :root[data-theme="light"] button { background: #eef1f6; }
+      :root[data-theme="light"] .preview-frame { background: #e6eaf1; }
+      body.hide-stats .stats { display: none; }
+      .preview-frame.actual { align-items: flex-start; justify-content: flex-start; overflow: auto; }
+      .preview-frame.actual #remote { max-width: none; max-height: none; }
+      header .spacer { flex: 1; }
+      #open-settings { min-width: 0; }
+      .settings {
+        position: fixed; inset: 0; z-index: 20; background: rgba(5, 8, 12, 0.55);
+        display: flex; align-items: center; justify-content: center; padding: 24px;
+      }
+      .settings.hidden { display: none; }
+      .settings-box {
+        background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+        width: min(980px, 100%); max-height: 88vh; display: grid;
+        grid-template-columns: 190px 1fr; grid-template-rows: auto 1fr auto;
+        grid-template-areas: "head head" "nav body" "foot foot"; overflow: hidden;
+      }
+      .settings-head { grid-area: head; display: flex; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+      .settings-head h2 { margin: 0; font-size: 16px; }
+      .settings-head .hint { margin: 0; }
+      .settings-head .spacer { flex: 1; }
+      .settings-nav { grid-area: nav; border-right: 1px solid var(--border); padding: 12px; display: flex; flex-direction: column; gap: 4px; }
+      .settings-nav button { text-align: left; background: transparent; border: 1px solid transparent; }
+      .settings-nav button[aria-selected="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+      .settings-body { grid-area: body; padding: 18px 22px; overflow-y: auto; }
+      .settings-body h3 { margin: 0 0 4px; font-size: 14px; }
+      .settings-body .hint { margin: 0 0 14px; }
+      .setting { border-top: 1px solid var(--border); padding: 12px 0; display: grid; gap: 6px; }
+      .setting:first-of-type { border-top: 0; }
+      .setting .top { display: flex; align-items: baseline; gap: 10px; }
+      .setting label { font-size: 13.5px; color: var(--text); font-weight: 600; }
+      .setting .id { color: var(--muted); font-size: 11.5px; font-family: "Cascadia Mono", Consolas, monospace; }
+      .timing { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; }
+      .setting .help { color: var(--muted); font-size: 12px; }
+      .setting input[type="checkbox"] { width: 18px; height: 18px; }
+      .setting select { background: #0d1015; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13.5px; }
+      :root[data-theme="light"] .setting select { background: #fff; }
+      .setting .field-error { color: var(--danger); font-size: 12px; }
+      .settings-foot { grid-area: foot; display: flex; align-items: center; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border); }
+      .settings-foot .spacer { flex: 1; }
+      #settings-status { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      #settings-status.error { color: var(--danger); }
+      .readonly { font-size: 13px; }
+      .readonly table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+      .readonly td { padding: 7px 8px; border-top: 1px solid var(--border); vertical-align: top; }
+      .readonly td:first-child { color: var(--muted); width: 150px; }
+      .badge-ok { color: var(--ok); } .badge-no { color: var(--warn); }
     </style>
   </head>
   <body>
     <header>
       <h1>SSC</h1>
       <span class="sub">LAN screen share &amp; control</span>
+      <span class="spacer"></span>
+      <button id="open-settings">Settings</button>
     </header>
     <main>
       <section id="start-screen" class="start">
@@ -170,7 +226,7 @@
           <span id="viewer-state" class="state" data-state="idle">idle</span>
           <span id="viewer-peer" class="mono"></span>
         </div>
-        <div class="preview-frame">
+        <div id="remote-frame" class="preview-frame">
           <span id="remote-placeholder">Not connected</span>
           <span id="viewer-badge"></span>
           <canvas id="remote" tabindex="0" aria-label="Remote screen — click to control"></canvas>
@@ -209,6 +265,25 @@
         </div>
         <div id="error"></div>
       </section>
+      <div id="settings" class="settings hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="settings-box">
+          <div class="settings-head">
+            <h2 id="settings-title">Settings</h2>
+            <span class="hint">every control below is applied by the host/viewer runtime</span>
+            <span class="spacer"></span>
+            <button id="settings-close">Close</button>
+          </div>
+          <nav id="settings-nav" class="settings-nav" role="tablist"></nav>
+          <div id="settings-body" class="settings-body"></div>
+          <div class="settings-foot">
+            <span id="settings-status"></span>
+            <span class="spacer"></span>
+            <button id="settings-reset">Reset all</button>
+            <button id="settings-cancel">Cancel</button>
+            <button id="settings-apply" class="primary">Apply</button>
+          </div>
+        </div>
+      </div>
     </main>
     <script type="module" src="main.js"></script>
   </body>

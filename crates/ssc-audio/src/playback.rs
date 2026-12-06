@@ -13,7 +13,40 @@ use std::thread::{self, JoinHandle};
 
 use crate::{AudioError, CHANNELS, SAMPLE_RATE};
 
-const MAX_QUEUED_MS: usize = 1_000;
+/// Viewer playback configuration from user settings.
+#[derive(Clone, Debug)]
+pub struct PlaybackOptions {
+    /// Exact output device name, or `None`/`"default"` for the system default.
+    pub device: Option<String>,
+    /// Linear volume, 0-100.
+    pub volume_percent: u8,
+    /// Queue cap; older frames are dropped beyond it.
+    pub max_buffered_ms: u32,
+}
+
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            device: None,
+            volume_percent: 100,
+            max_buffered_ms: 500,
+        }
+    }
+}
+
+/// Names of the output devices currently visible to the platform audio API.
+#[must_use]
+pub fn output_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    host.output_devices()
+        .map(|iter| iter.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default()
+}
+
+fn volume_scale(percent: u8) -> f32 {
+    f32::from(percent.min(100)) / 100.0
+}
 
 struct Shared {
     queue: VecDeque<f32>,
@@ -26,6 +59,8 @@ struct Shared {
     played_frames: u64,
     underruns: u64,
     overflow_drops: u64,
+    volume: f32,
+    max_buffered_frames: usize,
 }
 
 impl Shared {
@@ -56,6 +91,10 @@ pub struct Playback {
 
 impl Playback {
     pub fn start() -> Result<Self, AudioError> {
+        Self::start_with(&PlaybackOptions::default())
+    }
+
+    pub fn start_with(options: &PlaybackOptions) -> Result<Self, AudioError> {
         let (ready_tx, ready_rx) =
             std_mpsc::sync_channel::<Result<(String, u32, usize), String>>(1);
         let shared = Arc::new(Mutex::new(Shared {
@@ -68,13 +107,17 @@ impl Playback {
             played_frames: 0,
             underruns: 0,
             overflow_drops: 0,
+            volume: volume_scale(options.volume_percent),
+            max_buffered_frames: options.max_buffered_ms.max(20) as usize
+                * (SAMPLE_RATE as usize / 1000),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::clone(&shared);
         let flag = Arc::clone(&stop);
+        let device = options.device.clone();
         let join = thread::Builder::new()
             .name("ssc-audio-playback".into())
-            .spawn(move || run_device(state, flag, ready_tx))
+            .spawn(move || run_device(state, flag, device, ready_tx))
             .map_err(AudioError::Io)?;
         match ready_rx.recv() {
             Ok(Ok((device, rate, channels))) => {
@@ -102,13 +145,14 @@ impl Playback {
         }
     }
 
-    /// Queues one decoded 20 ms stereo frame; caps the queue at 1 s.
+    /// Queues one decoded 20 ms stereo frame; caps the queue at the configured
+    /// buffer length by dropping the oldest frames.
     pub fn push(&self, frame: &[f32]) {
         let mut s = self
             .shared
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while s.queue.len() / CHANNELS >= MAX_QUEUED_MS * (SAMPLE_RATE as usize / 1000) {
+        while s.queue.len() / CHANNELS >= s.max_buffered_frames {
             s.queue.pop_front();
             s.queue.pop_front();
             s.overflow_drops += 1;
@@ -151,17 +195,36 @@ impl Drop for Playback {
 fn run_device(
     shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
+    wanted_device: Option<String>,
     ready: std_mpsc::SyncSender<Result<(String, u32, usize), String>>,
 ) {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
     let host = cpal::default_host();
-    let device = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            let _ = ready.send(Err("no default output device".into()));
-            return;
+    let wanted = wanted_device
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("default"));
+    let device = match wanted {
+        Some(name) => {
+            let found = host
+                .output_devices()
+                .ok()
+                .and_then(|mut iter| iter.find(|d| d.name().is_ok_and(|n| n == name)));
+            match found {
+                Some(d) => d,
+                None => {
+                    let _ = ready.send(Err(format!("output device not found: {name}")));
+                    return;
+                }
+            }
         }
+        None => match host.default_output_device() {
+            Some(d) => d,
+            None => {
+                let _ = ready.send(Err("no default output device".into()));
+                return;
+            }
+        },
     };
     let name = device.name().unwrap_or_else(|_| "default output".into());
     let supported = match device.default_output_config() {
@@ -238,8 +301,10 @@ fn fill<T: Copy>(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let frames = data.len() / out_channels.max(1);
+    let volume = s.volume;
     for frame in 0..frames {
         let (left, right) = s.next_frame();
+        let (left, right) = (left * volume, right * volume);
         let base = frame * out_channels;
         if out_channels == 1 {
             data[base] = convert((left + right) * 0.5);
@@ -250,5 +315,26 @@ fn fill<T: Copy>(
                 data[base + ch] = convert(0.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_maps_percent_to_linear_gain() {
+        assert_eq!(volume_scale(0), 0.0);
+        assert_eq!(volume_scale(50), 0.5);
+        assert_eq!(volume_scale(100), 1.0);
+        assert_eq!(volume_scale(255), 1.0);
+    }
+
+    #[test]
+    fn default_options_are_documented_values() {
+        let options = PlaybackOptions::default();
+        assert!(options.device.is_none());
+        assert_eq!(options.volume_percent, 100);
+        assert_eq!(options.max_buffered_ms, 500);
     }
 }

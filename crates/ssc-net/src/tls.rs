@@ -179,10 +179,47 @@ pub async fn connect(
     config: Arc<ClientConfig>,
     server_name: &str,
 ) -> Result<ClientTlsStream<TcpStream>, TlsError> {
+    connect_via(addr, None, config, server_name).await
+}
+
+/// Like [`connect`], but binds the client socket to `local` first. The bind
+/// address must share the destination's address family.
+pub async fn connect_via(
+    addr: std::net::SocketAddr,
+    local: Option<std::net::IpAddr>,
+    config: Arc<ClientConfig>,
+    server_name: &str,
+) -> Result<ClientTlsStream<TcpStream>, TlsError> {
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| TlsError::InvalidServerName(server_name.to_owned()))?;
-    let tcp = TcpStream::connect(addr).await?;
-    tcp.set_nodelay(true)?;
+    let tcp = match local {
+        None => {
+            let tcp = TcpStream::connect(addr).await?;
+            tcp.set_nodelay(true)?;
+            tcp
+        }
+        Some(ip) => {
+            let socket = if addr.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()?
+            } else {
+                tokio::net::TcpSocket::new_v6()?
+            };
+            let bind_ip = match (ip, addr.is_ipv4()) {
+                (std::net::IpAddr::V4(v4), true) => std::net::IpAddr::V4(v4),
+                (std::net::IpAddr::V6(v6), false) => std::net::IpAddr::V6(v6),
+                _ => {
+                    return Err(TlsError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "local bind address does not match the destination address family",
+                    )))
+                }
+            };
+            socket.bind(std::net::SocketAddr::new(bind_ip, 0))?;
+            let tcp = socket.connect(addr).await?;
+            tcp.set_nodelay(true)?;
+            tcp
+        }
+    };
     Ok(TlsConnector::from(config).connect(name, tcp).await?)
 }
 

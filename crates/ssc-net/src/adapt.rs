@@ -22,17 +22,35 @@ pub struct AdaptiveEncoder {
     fps: u16,
     max_fps: u16,
     good_streak: u8,
+    adaptive: bool,
 }
 
 impl AdaptiveEncoder {
     /// Starts at quality 70 and the requested frame rate.
     #[must_use]
     pub fn new(target_fps: u16) -> Self {
+        Self::new_with(target_fps, 70)
+    }
+
+    /// Starts at the configured frame rate and JPEG quality.
+    #[must_use]
+    pub fn new_with(target_fps: u16, quality: u8) -> Self {
         Self {
-            quality: 70,
+            quality: quality.clamp(MIN_QUALITY, MAX_QUALITY),
             fps: target_fps.max(MIN_FPS),
             max_fps: target_fps.max(MIN_FPS),
             good_streak: 0,
+            adaptive: true,
+        }
+    }
+
+    /// Fixed quality and frame rate: reports are acknowledged but never change
+    /// the stream (the user turned adaptation off).
+    #[must_use]
+    pub fn fixed(target_fps: u16, quality: u8) -> Self {
+        Self {
+            adaptive: false,
+            ..Self::new_with(target_fps, quality)
         }
     }
 
@@ -48,6 +66,13 @@ impl AdaptiveEncoder {
 
     /// Applies one viewer report and returns the settings to send back.
     pub fn on_report(&mut self, rtt_ms: f32, render_fps: f32) -> PerfAdjust {
+        if !self.adaptive {
+            return PerfAdjust {
+                target_fps: self.fps,
+                jpeg_quality: self.quality,
+                note: "adaptive off (fixed quality and fps)".into(),
+            };
+        }
         let bad = rtt_ms > BAD_RTT_MS || render_fps < f32::from(self.fps) * 0.8;
         let good = rtt_ms < GOOD_RTT_MS && render_fps >= f32::from(self.fps) * 0.9;
 
@@ -136,5 +161,24 @@ mod tests {
     fn fps_never_below_floor_even_if_requested_lower() {
         let adaptive = AdaptiveEncoder::new(5);
         assert_eq!(adaptive.fps(), MIN_FPS);
+    }
+
+    #[test]
+    fn fixed_mode_never_adapts() {
+        let mut adaptive = AdaptiveEncoder::fixed(40, 65);
+        assert_eq!(adaptive.quality(), 65);
+        assert_eq!(adaptive.fps(), 40);
+        for _ in 0..10 {
+            let adjust = adaptive.on_report(500.0, 1.0);
+            assert_eq!(adjust.jpeg_quality, 65);
+            assert_eq!(adjust.target_fps, 40);
+        }
+    }
+
+    #[test]
+    fn configured_start_quality_is_honored_and_clamped() {
+        assert_eq!(AdaptiveEncoder::new_with(30, 80).quality(), 80);
+        assert_eq!(AdaptiveEncoder::new_with(30, 10).quality(), MIN_QUALITY);
+        assert_eq!(AdaptiveEncoder::new_with(30, 99).quality(), MAX_QUALITY);
     }
 }

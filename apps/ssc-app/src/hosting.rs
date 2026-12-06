@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{
-    AudioFrame, ErrorCode, ErrorMsg, Goodbye, Message, PerfAdjust, Ping, Pong, VideoFrame,
+    AudioFrame, ErrorCode, ErrorMsg, Goodbye, InputBatch, InputEvent, Message, PerfAdjust, Ping,
+    Pong, VideoFrame,
 };
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
@@ -26,8 +27,7 @@ use ssc_net::tls;
 use tokio::net::TcpListener;
 
 use crate::current_platform;
-
-const STREAM_FPS: u32 = 30;
+use crate::settings::{host_bind_addr, HostConfig};
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct HostSnapshot {
@@ -107,10 +107,11 @@ fn update(shared: &HostShared, f: impl FnOnce(&mut HostSnapshot)) {
 /// Starts a host thread; returns the initial snapshot once listening begins.
 pub fn start(
     data_dir: &Path,
-    port: u16,
+    config: HostConfig,
     code: Option<String>,
     shared: Arc<HostShared>,
 ) -> Result<HostSnapshot, String> {
+    let port = config.port;
     if shared
         .status
         .lock()
@@ -151,11 +152,12 @@ pub fn start(
     update(&shared, |s| s.port = port);
 
     let worker = Arc::clone(&shared);
+    let worker_threads = config.worker_threads;
     thread::Builder::new()
         .name("ssc-host".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(worker_threads)
                 .enable_all()
                 .build()
             {
@@ -169,7 +171,7 @@ pub fn start(
                     return;
                 }
             };
-            runtime.block_on(run_host(worker, identity, code, port));
+            runtime.block_on(run_host(worker, identity, code, config));
         })
         .map_err(|e| e.to_string())?;
     Ok(initial)
@@ -195,8 +197,9 @@ async fn run_host(
     shared: Arc<HostShared>,
     identity: ssc_net::cert::HostIdentity,
     code: String,
-    port: u16,
+    config: HostConfig,
 ) {
+    let port = config.port;
     let mut code = code;
     let tls_config = match tls::server_config(&identity) {
         Ok(config) => config,
@@ -209,14 +212,31 @@ async fn run_host(
             return;
         }
     };
-    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+    let bind_addr = match host_bind_addr(
+        config
+            .bind
+            .map_or_else(|| "auto".to_owned(), |ip| ip.to_string())
+            .as_str(),
+        port,
+    ) {
+        Ok(addr) => addr,
+        Err(e) => {
+            update(&shared, |s| {
+                s.running = false;
+                s.state = "error".into();
+                s.last_error = Some(format!("cannot bind {e}"));
+            });
+            return;
+        }
+    };
+    let listener = match TcpListener::bind(bind_addr).await {
         Ok(listener) => listener,
         Err(e) => {
             update(&shared, |s| {
                 s.running = false;
                 s.state = "error".into();
                 s.last_error = Some(format!(
-                    "cannot listen on port {port} — choose another port or allow SSC through the firewall ({e})"
+                    "cannot listen on {bind_addr} — choose another port/interface or allow SSC through the firewall ({e})"
                 ));
             });
             return;
@@ -264,7 +284,7 @@ async fn run_host(
         }
 
         shared.abort_session.store(false, Ordering::SeqCst);
-        let outcome = session(stream, peer, &code, &mut lockout, &shared).await;
+        let outcome = session(stream, peer, &code, &mut lockout, &config, &shared).await;
         let (notice, error, authorized) = match outcome {
             Ok(SessionOutcome::AuthorizedSession(summary)) => (Some(summary), None, true),
             Ok(SessionOutcome::Rejected(notice)) => (Some(notice), None, false),
@@ -311,11 +331,13 @@ async fn session(
     peer: std::net::SocketAddr,
     code: &str,
     lockout: &mut Lockout,
+    config: &HostConfig,
     shared: &Arc<HostShared>,
 ) -> Result<SessionOutcome, String> {
+    let fps = u32::from(config.fps);
     let captured = tokio::task::spawn_blocking(
-        || -> Result<(Box<dyn CaptureSource>, Frame), CaptureError> {
-            let mut source = ssc_capture::primary(STREAM_FPS)?;
+        move || -> Result<(Box<dyn CaptureSource>, Frame), CaptureError> {
+            let mut source = ssc_capture::primary(fps)?;
             let first = source.next_frame()?;
             Ok((source, first))
         },
@@ -370,13 +392,13 @@ async fn session(
         s.control_active = false;
     });
 
-    let input = build_injector(first.width, first.height, shared);
+    let input = build_injector(first.width, first.height, config, shared);
     let audio = if viewer.wants_audio {
-        start_audio(shared, &mut stream).await
+        start_audio(config, shared, &mut stream).await
     } else {
         None
     };
-    stream_video(stream, source, first, input, audio, shared)
+    stream_video(stream, source, first, input, audio, config, shared)
         .await
         .map(SessionOutcome::AuthorizedSession)
 }
@@ -391,9 +413,21 @@ fn audio_mode() -> Result<bool /*mock*/, String> {
 }
 
 async fn start_audio(
+    config: &HostConfig,
     shared: &Arc<HostShared>,
     stream: &mut tls::HostStream,
 ) -> Option<ssc_audio::AudioHandle> {
+    if !config.audio {
+        update(shared, |s| {
+            s.notice = Some("system audio is disabled in settings; video continues".into());
+        });
+        let message = Message::Error(ErrorMsg {
+            code: ErrorCode::AudioUnavailable,
+            message: "system audio is disabled by the host".into(),
+        });
+        let _ = write_message(stream, &message).await;
+        return None;
+    }
     match audio_mode() {
         Err(_) => None,
         Ok(mock) => match ssc_audio::start_session_audio(mock) {
@@ -426,8 +460,15 @@ async fn start_audio(
 fn build_injector(
     monitor_w: u32,
     monitor_h: u32,
+    config: &HostConfig,
     shared: &Arc<HostShared>,
 ) -> Option<InjectorHandle> {
+    if !config.allow_input {
+        update(shared, |s| {
+            s.notice = Some("remote control is disabled in settings (video only)".into());
+        });
+        return None;
+    }
     let mock = std::env::var("SSC_MOCK_INPUT").as_deref() == Ok("1");
     let backend: Box<dyn Injector> = if mock {
         Box::new(MockInjector::new().0)
@@ -465,12 +506,24 @@ async fn stream_video(
     first: Frame,
     mut input: Option<InjectorHandle>,
     mut audio: Option<ssc_audio::AudioHandle>,
+    config: &HostConfig,
     shared: &Arc<HostShared>,
 ) -> Result<String, String> {
     let capture = spawn_capture(source, first);
     let (reader, mut writer) = tokio::io::split(stream);
     let mut session = Session::authenticated(Instant::now());
-    let mut adapt = AdaptiveEncoder::new(u16::try_from(STREAM_FPS).unwrap_or(30));
+    let mut adapt = if config.adaptive {
+        AdaptiveEncoder::new_with(config.fps, config.quality)
+    } else {
+        AdaptiveEncoder::fixed(config.fps, config.quality)
+    };
+    let session_limit = if config.session_limit_min == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(
+            u64::from(config.session_limit_min) * 60,
+        ))
+    };
     let mut last_fps = adapt.fps();
     let mut video_timer =
         tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(last_fps)));
@@ -561,8 +614,9 @@ async fn stream_video(
                         }
                     }
                     Message::InputBatch(batch) => {
+                        let filtered = filter_batch(batch, config.allow_mouse, config.allow_keyboard);
                         if let Some(injector) = &input {
-                            let accepted = injector.submit(&batch);
+                            let accepted = injector.submit(&filtered);
                             if accepted > 0 {
                                 update(shared, |s| s.control_active = true);
                             }
@@ -642,6 +696,15 @@ async fn stream_video(
                 if shared.stop.load(Ordering::SeqCst) {
                     end_reason = String::from("host stopped");
                     break 'session;
+                }
+                if let Some(limit) = session_limit {
+                    if started.elapsed() >= limit {
+                        end_reason = format!(
+                            "session time limit reached ({} min)",
+                            config.session_limit_min
+                        );
+                        break 'session;
+                    }
                 }
                 if shared.abort_session.swap(false, Ordering::SeqCst) {
                     end_reason = String::from("host disconnected the viewer");
@@ -799,7 +862,70 @@ fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle 
     }
 }
 
+/// Drops event categories the host disabled. `ReleaseAll` always survives so a
+/// teardown can never leave a key or button stuck down.
+fn filter_batch(batch: InputBatch, allow_mouse: bool, allow_keyboard: bool) -> InputBatch {
+    InputBatch {
+        first_ts_us: batch.first_ts_us,
+        events: batch
+            .events
+            .into_iter()
+            .filter(|event| match event {
+                InputEvent::MouseMove { .. }
+                | InputEvent::MouseButton { .. }
+                | InputEvent::Wheel { .. } => allow_mouse,
+                InputEvent::Key { .. } | InputEvent::Text { .. } => allow_keyboard,
+                InputEvent::ReleaseAll => true,
+            })
+            .collect(),
+    }
+}
+
 /// Creates the shared host state container (one per app process).
 pub fn shared() -> Arc<HostShared> {
     HostShared::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(events: Vec<InputEvent>) -> InputBatch {
+        InputBatch {
+            first_ts_us: 7,
+            events,
+        }
+    }
+
+    #[test]
+    fn input_filters_drop_disabled_categories_but_keep_release_all() {
+        let all = batch(vec![
+            InputEvent::MouseMove {
+                pos: ssc_core::protocol::NormalizedPos::new(0.5, 0.5).expect("valid pos"),
+            },
+            InputEvent::MouseButton {
+                button: ssc_core::protocol::MouseButton::Left,
+                down: true,
+            },
+            InputEvent::Key {
+                code: 65,
+                down: true,
+            },
+            InputEvent::Text { text: "a".into() },
+            InputEvent::ReleaseAll,
+        ]);
+
+        let no_keyboard = filter_batch(all.clone(), true, false);
+        assert_eq!(no_keyboard.events.len(), 3);
+        assert!(matches!(no_keyboard.events[2], InputEvent::ReleaseAll));
+
+        let no_mouse = filter_batch(all.clone(), false, true);
+        assert_eq!(no_mouse.events.len(), 3);
+        assert!(matches!(no_mouse.events[0], InputEvent::Key { .. }));
+        assert!(matches!(no_mouse.events[2], InputEvent::ReleaseAll));
+
+        let no_input = filter_batch(all, false, false);
+        assert_eq!(no_input.events, vec![InputEvent::ReleaseAll]);
+        assert_eq!(no_input.first_ts_us, 7);
+    }
 }

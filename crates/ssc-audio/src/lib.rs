@@ -18,7 +18,7 @@ pub use capture::{start_session_audio, AudioHandle, EncodedAudio};
 pub use convert::StereoConverter;
 pub use encode::{AudioDecoder, AudioEncoder};
 pub use jitter::JitterBuffer;
-pub use playback::Playback;
+pub use playback::{output_devices, Playback, PlaybackOptions};
 
 use thiserror::Error;
 

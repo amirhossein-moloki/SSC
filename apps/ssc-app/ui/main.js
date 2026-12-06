@@ -65,6 +65,7 @@ async function pullFrame(gen) {
                     canvas.width = bitmap.width;
                     canvas.height = bitmap.height;
                 }
+                context.imageSmoothingEnabled = currentSettings?.display.smoothing ?? true;
                 context.drawImage(bitmap, 0, 0);
                 lastSeq = seq;
                 displayed += 1;
@@ -107,8 +108,9 @@ async function pollStats() {
 startBtn.addEventListener("click", async () => {
     showError(null);
     startBtn.disabled = true;
+    const previewFps = currentSettings?.performance.preview_fps ?? 30;
     try {
-        await invoke("start_preview", { fps: 30 });
+        await invoke("start_preview", { fps: previewFps });
     }
     catch (e) {
         showError(String(e));
@@ -123,7 +125,7 @@ startBtn.addEventListener("click", async () => {
     canvas.style.display = "block";
     placeholder.style.display = "none";
     stopBtn.disabled = false;
-    sourceFpsEl.textContent = "30 fps target";
+    sourceFpsEl.textContent = `${previewFps} fps target`;
     void pullFrame(generation);
     statsTimer = window.setInterval(pollStats, 1000);
 });
@@ -169,6 +171,25 @@ tabViewer.addEventListener("click", () => {
     selectRole("viewer");
     saveSettings("viewer");
 });
+function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+function getPath(obj, path) {
+    return path.split(".").reduce((acc, key) => {
+        if (acc && typeof acc === "object") {
+            return acc[key];
+        }
+        return undefined;
+    }, obj);
+}
+function setPath(obj, path, value) {
+    const keys = path.split(".");
+    let target = obj;
+    for (const key of keys.slice(0, -1)) {
+        target = target[key];
+    }
+    target[keys[keys.length - 1]] = value;
+}
 const startScreen = document.querySelector("#start-screen");
 const startHostBtn = document.querySelector("#start-host");
 const startViewerBtn = document.querySelector("#start-viewer");
@@ -437,6 +458,7 @@ async function pullRemote(gen) {
                     remoteCanvas.width = bitmap.width;
                     remoteCanvas.height = bitmap.height;
                 }
+                remoteContext.imageSmoothingEnabled = currentSettings?.display.smoothing ?? true;
                 remoteContext.drawImage(bitmap, 0, 0);
                 remoteLastSeq = seq;
                 remoteCanvas.style.display = "block";
@@ -460,9 +482,15 @@ function startRemotePump() {
     remotePlaceholder.textContent = "Waiting for frames…";
     void pullRemote(remoteGeneration);
 }
+let lastViewerState = "";
 function renderViewer(snapshot) {
     if (snapshot.running) {
         startScreen.classList.add("hidden");
+    }
+    const becameConnected = snapshot.state === "connected" && lastViewerState !== "connected";
+    lastViewerState = snapshot.running ? snapshot.state : "";
+    if (becameConnected && currentSettings?.display.fullscreen_on_connect) {
+        void remoteCanvas.requestFullscreen().catch(() => undefined);
     }
     setState(viewerStateEl, snapshot.running ? snapshot.state : "idle");
     setText(viewerPeerEl, snapshot.host_fingerprint ? `host ${snapshot.host_fingerprint.slice(0, 16)}…` : snapshot.addr);
@@ -553,14 +581,318 @@ viewerFullscreenBtn.addEventListener("click", async () => {
         setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
     }
 });
+const SETTING_DEFS = [
+    { key: "general.theme", category: "general", label: "Theme", kind: "enum", help: "Applies to this window immediately.", options: [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }] },
+    { key: "general.remember_last_role", category: "general", label: "Remember last role", kind: "bool", help: "Pre-selects Host or Viewer next launch and stores it in config.json." },
+    { key: "general.minimize_to_tray", category: "general", label: "Minimize to tray on close", kind: "bool", help: "Closing the window keeps sharing running in the tray. Quit from the tray menu to exit." },
+    { key: "display.scaling", category: "display", label: "Remote image scaling", kind: "enum", help: "Fit scales the remote screen to the window; Actual shows native pixels with scrollbars.", options: [{ value: "fit", label: "Fit to window" }, { value: "actual", label: "Actual size (scroll)" }] },
+    { key: "display.smoothing", category: "display", label: "Smooth image scaling", kind: "bool", help: "Canvas interpolation for scaled remote frames. Turn off for pixel-exact text." },
+    { key: "display.fullscreen_on_connect", category: "display", label: "Fullscreen on connect", kind: "bool", help: "Requests fullscreen for the remote view once the session is authenticated." },
+    { key: "display.show_stats", category: "display", label: "Show statistics", kind: "bool", help: "Shows frame/fps/quality/audio counters in the panels." },
+    { key: "network.host_bind", category: "network", label: "Host listen interface", kind: "interface", help: "Auto listens on all IPv4 interfaces. A specific address limits the listener to that adapter." },
+    { key: "network.viewer_bind", category: "network", label: "Viewer local interface", kind: "interface", help: "Auto lets the OS choose the source address. A specific address pins the outgoing socket." },
+    { key: "network.host_port", category: "network", label: "Default host port", kind: "number", min: 1, max: 65535, help: "Used by the Host panel and the tray start action." },
+    { key: "performance.stream_fps", category: "performance", label: "Stream frame rate", kind: "number", min: 15, max: 60, help: "Capture/encode target for new sessions. The adaptive floor stays at 15 fps." },
+    { key: "performance.jpeg_quality", category: "performance", label: "JPEG quality", kind: "number", min: 50, max: 85, help: "Starting quality for new sessions (ADR-004 range 50–85)." },
+    { key: "performance.adaptive", category: "performance", label: "Adaptive quality/fps", kind: "bool", help: "On: the host lowers quality then fps under load. Off: quality and fps stay fixed." },
+    { key: "performance.preview_fps", category: "performance", label: "Preview frame rate", kind: "number", min: 1, max: 60, help: "Local diagnostics preview capture rate." },
+    { key: "audio.host_capture", category: "audio", label: "Share system audio (host)", kind: "bool", help: "When off, viewers get a clear 'disabled by host' notice instead of silent audio." },
+    { key: "audio.viewer_playback", category: "audio", label: "Play remote audio (viewer)", kind: "bool", help: "Requests audio from the host and plays it locally." },
+    { key: "audio.output_device", category: "audio", label: "Output device", kind: "audio", help: "The viewer plays decoded audio on this device. A missing device shows an error instead of falling back silently." },
+    { key: "audio.volume", category: "audio", label: "Volume", kind: "number", min: 0, max: 100, help: "Linear gain applied to decoded audio in the playback callback." },
+    { key: "audio.buffer_ms", category: "audio", label: "Audio buffer", kind: "number", min: 250, max: 1000, help: "Maximum queued audio. Older frames are dropped beyond this to cap latency." },
+    { key: "connection.auto_reconnect", category: "connection", label: "Automatic reconnect", kind: "bool", help: "Retries dropped sessions with 0.5/1/2/5 s backoff inside the reconnect window." },
+    { key: "connection.reconnect_window_s", category: "connection", label: "Reconnect window (s)", kind: "number", min: 10, max: 300, help: "How long retries continue before the viewer gives up." },
+    { key: "connection.connect_timeout_s", category: "connection", label: "Connect timeout (s)", kind: "number", min: 3, max: 60, help: "TLS connect deadline per attempt." },
+    { key: "control.host_allow_input", category: "control", label: "Allow remote control (host)", kind: "bool", help: "Off: no injector is created; the session is video-only." },
+    { key: "control.host_allow_mouse", category: "control", label: "Allow mouse", kind: "bool", help: "Drops pointer/button/wheel events while keeping keyboard events." },
+    { key: "control.host_allow_keyboard", category: "control", label: "Allow keyboard", kind: "bool", help: "Drops key/text events while keeping mouse events." },
+    { key: "control.viewer_send_input", category: "control", label: "Send input (viewer)", kind: "bool", help: "Off: the viewer stops submitting events (enforced in the backend too)." },
+    { key: "control.session_limit_min", category: "control", label: "Session time limit (min)", kind: "number", min: 0, max: 1440, help: "0 = unlimited. Otherwise the host ends the session with a visible reason." },
+    { key: "diagnostics.log_level", category: "diagnostics", label: "Log level", kind: "enum", help: "Filter for app logs. Takes effect after restart.", options: [{ value: "off", label: "Off" }, { value: "error", label: "Error" }, { value: "warn", label: "Warn" }, { value: "info", label: "Info" }, { value: "debug", label: "Debug" }] },
+    { key: "diagnostics.status_writer", category: "diagnostics", label: "Write status.txt", kind: "bool", help: "Mirrors host/viewer snapshots (never the pairing code) to status.txt in the config folder every 500 ms." },
+    { key: "advanced.worker_threads", category: "advanced", label: "Worker threads", kind: "number", min: 1, max: 8, help: "Tokio worker threads for the host/viewer runtime of the next session." },
+];
+const SETTINGS_CATEGORIES = [
+    { id: "general", label: "General" },
+    { id: "display", label: "Display & graphics" },
+    { id: "network", label: "Network interfaces" },
+    { id: "performance", label: "Performance" },
+    { id: "audio", label: "Audio" },
+    { id: "connection", label: "Connection" },
+    { id: "control", label: "Remote control" },
+    { id: "security", label: "Security & capabilities" },
+    { id: "diagnostics", label: "Diagnostics" },
+    { id: "advanced", label: "Advanced" },
+];
+const openSettingsBtn = document.querySelector("#open-settings");
+const settingsOverlay = document.querySelector("#settings");
+const settingsNav = document.querySelector("#settings-nav");
+const settingsBody = document.querySelector("#settings-body");
+const settingsStatus = document.querySelector("#settings-status");
+const settingsApplyBtn = document.querySelector("#settings-apply");
+const settingsCancelBtn = document.querySelector("#settings-cancel");
+const settingsResetBtn = document.querySelector("#settings-reset");
+const settingsCloseBtn = document.querySelector("#settings-close");
+const remoteFrame = document.querySelector("#remote-frame");
+let currentSettings = null;
+let settingsPayload = null;
+let settingsDraft = null;
+let activeCategory = "general";
+function timingLabel(field) {
+    const timing = settingsPayload?.apply.find((row) => row.field === field)?.timing;
+    if (timing === "next_session") {
+        return "next session";
+    }
+    if (timing === "restart") {
+        return "after restart";
+    }
+    return "immediate";
+}
+function interfaceOptions() {
+    const auto = { value: "auto", label: "Auto (all interfaces)" };
+    return [auto, ...(settingsPayload?.interfaces ?? []).map((i) => ({
+            value: i.ip,
+            label: `${i.name} · ${i.ip}${i.loopback ? " (loopback)" : ""}`,
+        }))];
+}
+function audioOptions() {
+    const def = { value: "default", label: "System default" };
+    return [def, ...(settingsPayload?.audio_devices ?? []).map((name) => ({ value: name, label: name }))];
+}
+function selectOptions(def) {
+    if (def.kind === "interface") {
+        const options = interfaceOptions();
+        const current = String(getPath(settingsDraft, def.key) ?? "auto");
+        if (!options.some((o) => o.value === current)) {
+            options.push({ value: current, label: `${current} (not detected now)` });
+        }
+        return options;
+    }
+    if (def.kind === "audio") {
+        const options = audioOptions();
+        const current = String(getPath(settingsDraft, def.key) ?? "default");
+        if (!options.some((o) => o.value === current)) {
+            options.push({ value: current, label: `${current} (not detected now)` });
+        }
+        return options;
+    }
+    return def.options ?? [];
+}
+function renderSetting(def) {
+    const wrap = document.createElement("div");
+    wrap.className = "setting";
+    wrap.dataset.field = def.key;
+    const top = document.createElement("div");
+    top.className = "top";
+    const label = document.createElement("label");
+    label.textContent = def.label;
+    const id = document.createElement("span");
+    id.className = "id";
+    id.textContent = def.key;
+    const timing = document.createElement("span");
+    timing.className = "timing";
+    timing.textContent = timingLabel(def.key);
+    top.append(label, id, timing);
+    const value = getPath(settingsDraft, def.key);
+    let input;
+    if (def.kind === "bool") {
+        const checkbox = document.createElement("input");
+        checkbox.type = "checkbox";
+        checkbox.checked = value === true;
+        checkbox.addEventListener("change", () => setPath(settingsDraft, def.key, checkbox.checked));
+        input = checkbox;
+    }
+    else if (def.kind === "number") {
+        input = document.createElement("input");
+        input.type = "number";
+        input.min = String(def.min ?? 0);
+        input.max = String(def.max ?? 99999);
+        input.value = String(value ?? 0);
+        input.addEventListener("input", () => {
+            const parsed = Number.parseInt(input.value, 10);
+            setPath(settingsDraft, def.key, Number.isNaN(parsed) ? 0 : parsed);
+        });
+    }
+    else {
+        input = document.createElement("select");
+        for (const option of selectOptions(def)) {
+            const el = document.createElement("option");
+            el.value = option.value;
+            el.textContent = option.label;
+            el.selected = option.value === value;
+            input.append(el);
+        }
+        input.addEventListener("change", () => setPath(settingsDraft, def.key, input.value));
+    }
+    input.id = `setting-${def.key}`;
+    label.htmlFor = input.id;
+    const help = document.createElement("span");
+    help.className = "help";
+    help.textContent = def.help;
+    wrap.append(top, input, help);
+    return wrap;
+}
+function renderSecurity() {
+    const wrap = document.createElement("div");
+    wrap.className = "readonly";
+    const intro = document.createElement("p");
+    intro.className = "hint";
+    intro.textContent = "These security properties are fixed in this build and cannot be relaxed from settings. Attempting to disable them has no effect.";
+    const table = document.createElement("table");
+    const rows = [
+        ["Transport", "TLS 1.3 only (rustls). No plaintext mode exists, not even for debugging."],
+        ["Pairing code", "6 digits, regenerated for every authorized session, held in memory, constant-time compare, never logged."],
+        ["Failed attempts", "Lockout after 5 failures: 30 s, escalating to 5 minutes per source IP."],
+        ["Input gate", "Injection only while the session is authenticated; every teardown sends ReleaseAll."],
+        ["Outbound network", "Only the host↔viewer session. No telemetry, analytics, or update endpoints."],
+    ];
+    for (const [name, value] of rows) {
+        const tr = document.createElement("tr");
+        const a = document.createElement("td");
+        a.textContent = name;
+        const b = document.createElement("td");
+        b.textContent = value;
+        tr.append(a, b);
+        table.append(tr);
+    }
+    wrap.append(intro, table);
+    const capTitle = document.createElement("h3");
+    capTitle.textContent = "Detected capabilities";
+    capTitle.style.marginTop = "18px";
+    const caps = document.createElement("table");
+    for (const cap of settingsPayload?.capabilities ?? []) {
+        const tr = document.createElement("tr");
+        const a = document.createElement("td");
+        a.textContent = cap.name;
+        const b = document.createElement("td");
+        const status = document.createElement("span");
+        status.className = cap.available ? "badge-ok" : "badge-no";
+        status.textContent = cap.available ? "available" : "unavailable";
+        b.append(status, document.createTextNode(` — ${cap.value}. ${cap.note}`));
+        tr.append(a, b);
+        caps.append(tr);
+    }
+    wrap.append(capTitle, caps);
+    return wrap;
+}
+function renderSettingsBody() {
+    settingsBody.replaceChildren();
+    if (activeCategory === "security") {
+        settingsBody.append(renderSecurity());
+        return;
+    }
+    const heading = document.createElement("h3");
+    heading.textContent = SETTINGS_CATEGORIES.find((c) => c.id === activeCategory)?.label ?? activeCategory;
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "Changes apply according to the badge: immediate, when the next session starts, or after restart.";
+    settingsBody.append(heading, hint);
+    for (const def of SETTING_DEFS.filter((d) => d.category === activeCategory)) {
+        settingsBody.append(renderSetting(def));
+    }
+}
+function renderSettingsNav() {
+    settingsNav.replaceChildren();
+    for (const category of SETTINGS_CATEGORIES) {
+        const button = document.createElement("button");
+        button.textContent = category.label;
+        button.setAttribute("aria-selected", String(category.id === activeCategory));
+        button.addEventListener("click", () => {
+            activeCategory = category.id;
+            renderSettingsNav();
+            renderSettingsBody();
+        });
+        settingsNav.append(button);
+    }
+}
+function applyLiveSettings(settings) {
+    document.documentElement.dataset.theme = settings.general.theme;
+    document.body.classList.toggle("hide-stats", !settings.display.show_stats);
+    remoteFrame.classList.toggle("actual", settings.display.scaling === "actual");
+    if (!hostPort.disabled) {
+        hostPort.value = String(settings.network.host_port);
+    }
+}
+function setSettingsStatus(message, error = false) {
+    settingsStatus.textContent = message;
+    settingsStatus.className = error ? "error" : "";
+}
+function openSettings() {
+    settingsOverlay.classList.remove("hidden");
+    settingsApplyBtn.disabled = false;
+    setSettingsStatus(settingsPayload?.warnings.join(" · ") ?? "");
+    settingsDraft = currentSettings ? clone(currentSettings) : null;
+    renderSettingsNav();
+    renderSettingsBody();
+}
+function closeSettings() {
+    settingsOverlay.classList.add("hidden");
+    settingsDraft = currentSettings ? clone(currentSettings) : null;
+}
+async function refreshSettings() {
+    const payload = await invoke("settings_get");
+    settingsPayload = payload;
+    currentSettings = payload.settings;
+    applyLiveSettings(payload.settings);
+    return payload;
+}
+openSettingsBtn.addEventListener("click", () => {
+    void (async () => {
+        try {
+            await refreshSettings();
+            openSettings();
+        }
+        catch (e) {
+            setSettingsStatus(String(e), true);
+        }
+    })();
+});
+settingsCloseBtn.addEventListener("click", closeSettings);
+settingsCancelBtn.addEventListener("click", () => {
+    setSettingsStatus("changes discarded");
+    closeSettings();
+});
+settingsResetBtn.addEventListener("click", () => {
+    if (!settingsPayload || !settingsDraft) {
+        return;
+    }
+    settingsDraft = clone(settingsPayload.defaults);
+    renderSettingsBody();
+    setSettingsStatus("defaults loaded — Apply to save them");
+});
+settingsApplyBtn.addEventListener("click", () => {
+    if (!settingsDraft) {
+        return;
+    }
+    settingsApplyBtn.disabled = true;
+    setSettingsStatus("applying…");
+    void (async () => {
+        try {
+            const payload = await invoke("settings_apply", { settings: settingsDraft });
+            settingsPayload = payload;
+            currentSettings = payload.settings;
+            settingsDraft = clone(payload.settings);
+            applyLiveSettings(payload.settings);
+            renderSettingsBody();
+            setSettingsStatus("saved");
+        }
+        catch (e) {
+            setSettingsStatus(String(e), true);
+        }
+        finally {
+            settingsApplyBtn.disabled = false;
+        }
+    })();
+});
 void (async () => {
     try {
-        const settings = await invoke("settings_load");
-        if (settings.recent_viewer) {
-            viewerAddr.value = settings.recent_viewer;
+        const payload = await refreshSettings();
+        if (payload.settings.recent_viewer) {
+            viewerAddr.value = payload.settings.recent_viewer;
         }
-        if (settings.last_role) {
-            const role = settings.last_role === "host" ? "Host" : "Viewer";
+        if (payload.settings.last_role) {
+            const role = payload.settings.last_role === "host" ? "Host" : "Viewer";
             startLastEl.textContent = `Last time: ${role}`;
         }
     }

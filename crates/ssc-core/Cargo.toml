@@ -9,3 +9,6 @@ description = "SSC protocol, framing, and message types (no I/O)"
 serde = { workspace = true }
 thiserror = { workspace = true }
 bincode = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

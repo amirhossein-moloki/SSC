@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ssc_audio::{AudioDecoder, JitterBuffer, Playback};
+use ssc_audio::{AudioDecoder, JitterBuffer, Playback, PlaybackOptions};
 use ssc_core::protocol::{
     ErrorCode, Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport,
     Ping, Pong,
@@ -20,9 +20,9 @@ use ssc_net::session::{read_message, viewer_handshake, write_message, SessionErr
 use ssc_net::tls::{self, PinPolicy};
 
 use crate::current_platform;
+use crate::settings::ViewerConfig;
 
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
-const RECONNECT_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ViewerSnapshot {
@@ -53,6 +53,8 @@ pub struct ViewerShared {
     pub status: Mutex<ViewerSnapshot>,
     input: Mutex<Option<tokio::sync::mpsc::UnboundedSender<InputBatch>>>,
     coalescer: Mutex<Coalescer>,
+    /// Mirrors the "send input" setting so the command fails closed.
+    send_input: AtomicBool,
 }
 
 impl ViewerShared {
@@ -64,6 +66,7 @@ impl ViewerShared {
             status: Mutex::new(ViewerSnapshot::default()),
             input: Mutex::new(None),
             coalescer: Mutex::new(Coalescer::default()),
+            send_input: AtomicBool::new(true),
         })
     }
 }
@@ -82,6 +85,9 @@ pub enum RawInput {
 /// Coalesces UI events (≤120 Hz) and enqueues them for the session writer.
 /// Returns how many events were accepted; 0 when no session is connected.
 pub fn submit_input(shared: &ViewerShared, raws: Vec<RawInput>) -> usize {
+    if !shared.send_input.load(Ordering::SeqCst) {
+        return 0;
+    }
     let Some(tx) = shared
         .input
         .lock()
@@ -157,6 +163,7 @@ pub fn start(
     addr: String,
     code: String,
     fingerprint: Option<String>,
+    config: ViewerConfig,
     shared: Arc<ViewerShared>,
 ) -> Result<ViewerSnapshot, String> {
     if shared
@@ -188,12 +195,14 @@ pub fn start(
     };
     *shared.status.lock().unwrap_or_else(PoisonError::into_inner) = initial.clone();
 
+    shared.send_input.store(config.send_input, Ordering::SeqCst);
     let worker = Arc::clone(&shared);
+    let worker_threads = config.worker_threads;
     thread::Builder::new()
         .name("ssc-viewer".into())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(worker_threads)
                 .enable_all()
                 .build()
             {
@@ -207,7 +216,7 @@ pub fn start(
                     return;
                 }
             };
-            runtime.block_on(run(worker, addr, code, pin));
+            runtime.block_on(run(worker, addr, code, pin, config));
         })
         .map_err(|e| e.to_string())?;
     Ok(initial)
@@ -225,10 +234,13 @@ impl Backoff {
         self.attempt = 0;
     }
 
-    fn next_wait(&mut self, now: Instant) -> Result<Duration, String> {
+    fn next_wait(&mut self, now: Instant, window: Duration) -> Result<Duration, String> {
         let window_started = *self.window_started.get_or_insert(now);
-        if now.saturating_duration_since(window_started) >= RECONNECT_WINDOW {
-            return Err("reconnecting failed for 60 s; giving up on this session".into());
+        if now.saturating_duration_since(window_started) >= window {
+            return Err(format!(
+                "reconnecting failed for {} s; giving up on this session",
+                window.as_secs()
+            ));
         }
         let idx = self.attempt.min(RECONNECT_BACKOFF_MS.len() - 1);
         self.attempt += 1;
@@ -243,7 +255,13 @@ enum AttemptEnd {
     Fatal(String),
 }
 
-async fn run(shared: Arc<ViewerShared>, addr: String, code: String, fingerprint: Option<String>) {
+async fn run(
+    shared: Arc<ViewerShared>,
+    addr: String,
+    code: String,
+    fingerprint: Option<String>,
+    config: ViewerConfig,
+) {
     let target = match tokio::net::lookup_host(&addr).await {
         Ok(mut hosts) => match hosts.next() {
             Some(target) => target,
@@ -266,12 +284,16 @@ async fn run(shared: Arc<ViewerShared>, addr: String, code: String, fingerprint:
         if shared.stop.load(Ordering::SeqCst) {
             return finish(&shared, "viewer stopped");
         }
+        let auth = Auth {
+            code: &code,
+            expected,
+        };
         match attempt(
             &shared,
             target,
             &client_config,
-            &code,
-            expected,
+            &auth,
+            &config,
             &mut backoff,
             retrying,
         )
@@ -285,7 +307,13 @@ async fn run(shared: Arc<ViewerShared>, addr: String, code: String, fingerprint:
             AttemptEnd::Fatal(message) => return finish_error(&shared, message),
             AttemptEnd::Dropped(reason) => {
                 let reason = friendly_attempt_reason(&reason);
-                let wait = match backoff.next_wait(Instant::now()) {
+                if !config.auto_reconnect {
+                    return finish_error(
+                        &shared,
+                        format!("{reason}; automatic reconnect is disabled"),
+                    );
+                }
+                let wait = match backoff.next_wait(Instant::now(), config.reconnect_window) {
                     Ok(wait) => wait,
                     Err(give_up) => {
                         return finish_error(&shared, format!("{reason}; {give_up}"));
@@ -339,12 +367,17 @@ async fn sleep_checking_stop(shared: &ViewerShared, total: Duration) -> bool {
     !shared.stop.load(Ordering::SeqCst)
 }
 
+struct Auth<'a> {
+    code: &'a str,
+    expected: Option<&'a str>,
+}
+
 async fn attempt(
     shared: &Arc<ViewerShared>,
     target: std::net::SocketAddr,
     client_config: &ssc_net::tls::ClientTlsConfig,
-    code: &str,
-    expected: Option<&str>,
+    auth: &Auth<'_>,
+    config: &ViewerConfig,
     backoff: &mut Backoff,
     retrying: bool,
 ) -> AttemptEnd {
@@ -352,17 +385,36 @@ async fn attempt(
         s.state = "connecting".into();
         s.notice = None;
     });
-    let stream = match tls::connect(target, Arc::clone(client_config), "ssc-host").await {
-        Ok(stream) => stream,
-        Err(e) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
+    let connecting = tls::connect_via(
+        target,
+        config.local_bind,
+        Arc::clone(client_config),
+        "ssc-host",
+    );
+    let stream = match tokio::time::timeout(config.connect_timeout, connecting).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return AttemptEnd::Dropped(format!("TLS connect: {e}")),
+        Err(_) => {
+            return AttemptEnd::Dropped(format!(
+                "connect timed out after {} s",
+                config.connect_timeout.as_secs()
+            ))
+        }
     };
     let mut stream = stream;
-    let audio_on = !matches!(std::env::var("SSC_AUDIO").as_deref(), Ok("off") | Ok("0"));
-    let host =
-        match viewer_handshake(&mut stream, current_platform(), audio_on, code, expected).await {
-            Ok(host) => host,
-            Err(e) => return classify_handshake(e),
-        };
+    let audio_on = config.audio;
+    let host = match viewer_handshake(
+        &mut stream,
+        current_platform(),
+        audio_on,
+        auth.code,
+        auth.expected,
+    )
+    .await
+    {
+        Ok(host) => host,
+        Err(e) => return classify_handshake(e),
+    };
     backoff.reset();
     update(shared, |s| {
         s.state = "connected".into();
@@ -381,7 +433,7 @@ async fn attempt(
         .unwrap_or_else(PoisonError::into_inner)
         .frames;
     let mut audio = if audio_on {
-        build_viewer_audio(shared)
+        build_viewer_audio(shared, config)
     } else {
         None
     };
@@ -596,7 +648,7 @@ struct ViewerAudio {
     playback: Option<Playback>,
 }
 
-fn build_viewer_audio(shared: &ViewerShared) -> Option<ViewerAudio> {
+fn build_viewer_audio(shared: &ViewerShared, config: &ViewerConfig) -> Option<ViewerAudio> {
     let decoder = match AudioDecoder::new() {
         Ok(decoder) => decoder,
         Err(e) => {
@@ -606,7 +658,12 @@ fn build_viewer_audio(shared: &ViewerShared) -> Option<ViewerAudio> {
             return None;
         }
     };
-    let playback = match Playback::start() {
+    let options = PlaybackOptions {
+        device: config.output_device.clone(),
+        volume_percent: config.volume,
+        max_buffered_ms: u32::from(config.buffer_ms),
+    };
+    let playback = match Playback::start_with(&options) {
         Ok(playback) => Some(playback),
         Err(e) => {
             update(shared, |s| {

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -13,14 +14,14 @@ use std::time::Instant;
 
 use ssc_capture::{CaptureError, CaptureSource};
 use ssc_core::protocol::Platform;
+use ssc_core::settings::{AppSettings, ApplyTiming, LogLevel};
 use tauri::Manager;
 
 mod hosting;
+mod settings;
 mod viewing;
 
 const PREVIEW_QUALITY: u8 = 70;
-const PREVIEW_FPS: u32 = 30;
-const HOST_PORT: u16 = 47600;
 
 struct PreviewShared {
     running: AtomicBool,
@@ -87,7 +88,7 @@ fn start_preview_impl(state: &PreviewState, fps: Option<u32>) -> Result<(), Stri
     if state.shared.running.load(Ordering::SeqCst) {
         return Err("preview is already running".into());
     }
-    let fps = fps.unwrap_or(PREVIEW_FPS).clamp(1, 120);
+    let fps = fps.unwrap_or(30).clamp(1, 120);
     let source = ssc_capture::primary(fps).map_err(|e| e.to_string())?;
 
     *state
@@ -147,18 +148,22 @@ fn current_platform() -> Platform {
 
 #[tauri::command]
 fn host_start(
-    app: tauri::AppHandle,
+    settings_state: tauri::State<'_, SettingsState>,
     state: tauri::State<'_, Arc<hosting::HostShared>>,
     port: Option<u16>,
     code: Option<String>,
 ) -> Result<hosting::HostSnapshot, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    hosting::start(
-        &dir,
-        port.unwrap_or(HOST_PORT),
-        code,
-        Arc::clone(state.inner()),
-    )
+    let dir = settings_state.dir.clone();
+    let snapshot = {
+        let current = settings_state.current();
+        let config = settings::host_config(&current, port)?;
+        hosting::start(&dir, config, code, Arc::clone(state.inner()))?
+    };
+    // Remember the port actually used (next start defaults to it).
+    if let Some(port) = port {
+        settings_state.update(|s| s.network.host_port = port);
+    }
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -177,61 +182,151 @@ fn host_block(state: tauri::State<'_, Arc<hosting::HostShared>>) -> Option<Strin
     state.block_current_peer()
 }
 
-/// Last role and last viewer address (M6-T4). Plain text, two keys, so no
-/// extra serialization dependency is needed.
-#[derive(Clone, Debug, Default, serde::Serialize)]
-struct Settings {
-    last_role: Option<String>,
-    recent_viewer: Option<String>,
+struct SettingsState {
+    dir: PathBuf,
+    current: Mutex<AppSettings>,
+    warnings: Mutex<Vec<String>>,
 }
 
-fn settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir.join("settings.txt"))
-}
-
-#[tauri::command]
-fn settings_load(app: tauri::AppHandle) -> Settings {
-    let Ok(path) = settings_path(&app) else {
-        return Settings::default();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Settings::default();
-    };
-    let mut settings = Settings::default();
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("last_role=") {
-            if value == "host" || value == "viewer" {
-                settings.last_role = Some(value.to_owned());
-            }
-        } else if let Some(value) = line.strip_prefix("recent_viewer=") {
-            if !value.is_empty() {
-                settings.recent_viewer = Some(value.to_owned());
-            }
+impl SettingsState {
+    fn new(dir: PathBuf) -> Self {
+        let (settings, warnings) = settings::load(&dir);
+        Self {
+            dir,
+            current: Mutex::new(settings),
+            warnings: Mutex::new(warnings),
         }
     }
-    settings
+
+    fn current(&self) -> AppSettings {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn replace(&self, next: AppSettings) -> Result<(), String> {
+        settings::save(&self.dir, &next)?;
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = next;
+        Ok(())
+    }
+
+    fn update(&self, f: impl FnOnce(&mut AppSettings)) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut current);
+        let _ = settings::save(&self.dir, &current);
+    }
+}
+
+#[derive(serde::Serialize)]
+struct ApplyRow {
+    field: &'static str,
+    timing: ApplyTiming,
+}
+
+#[derive(serde::Serialize)]
+struct SettingsPayload {
+    settings: AppSettings,
+    defaults: AppSettings,
+    fields: Vec<&'static str>,
+    apply: Vec<ApplyRow>,
+    capabilities: Vec<settings::Capability>,
+    interfaces: Vec<settings::Interface>,
+    audio_devices: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn payload(state: &SettingsState, settings: AppSettings) -> SettingsPayload {
+    let warnings = state
+        .warnings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    SettingsPayload {
+        settings,
+        defaults: AppSettings::default(),
+        fields: AppSettings::FIELDS.to_vec(),
+        apply: AppSettings::FIELDS
+            .iter()
+            .map(|field| ApplyRow {
+                field,
+                timing: AppSettings::apply_timing(field),
+            })
+            .collect(),
+        capabilities: settings::capabilities(),
+        interfaces: settings::interfaces(),
+        audio_devices: ssc_audio::output_devices(),
+        warnings,
+    }
 }
 
 #[tauri::command]
+fn settings_get(state: tauri::State<'_, SettingsState>) -> SettingsPayload {
+    let current = state.current();
+    payload(&state, current)
+}
+
+#[tauri::command]
+fn settings_apply(
+    state: tauri::State<'_, SettingsState>,
+    settings: AppSettings,
+) -> Result<SettingsPayload, String> {
+    let mut next = settings;
+    let errors = next.validate();
+    if !errors.is_empty() {
+        return Err(settings::format_errors(&errors));
+    }
+    next.sanitize();
+    state.replace(next.clone())?;
+    state
+        .warnings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    Ok(payload(&state, next))
+}
+
+#[tauri::command]
+fn settings_reset(state: tauri::State<'_, SettingsState>) -> Result<SettingsPayload, String> {
+    let defaults = AppSettings::default();
+    state.replace(defaults.clone())?;
+    Ok(payload(&state, defaults))
+}
+
+#[tauri::command]
+fn list_interfaces() -> Vec<settings::Interface> {
+    settings::interfaces()
+}
+
+#[tauri::command]
+fn list_audio_devices() -> Vec<String> {
+    ssc_audio::output_devices()
+}
+
+/// Legacy hook kept for the role screen: stores last role (when remembered)
+/// and the most recent viewer address inside the settings document.
+#[tauri::command]
 fn settings_save(
-    app: tauri::AppHandle,
+    state: tauri::State<'_, SettingsState>,
     last_role: Option<String>,
     recent_viewer: Option<String>,
 ) -> Result<(), String> {
-    let path = settings_path(&app)?;
-    let mut body = String::new();
-    if let Some(role) = last_role.filter(|r| r == "host" || r == "viewer") {
-        body.push_str(&format!("last_role={role}\n"));
-    }
-    if let Some(addr) = recent_viewer {
-        let addr: String = addr.trim().chars().take(80).collect();
-        if !addr.is_empty() {
-            body.push_str(&format!("recent_viewer={addr}\n"));
+    let remember = state.current().general.remember_last_role;
+    let role = last_role.filter(|r| r == "host" || r == "viewer");
+    state.update(|s| {
+        if remember {
+            if role.is_some() {
+                s.last_role = role;
+            }
+        } else {
+            s.last_role = None;
         }
-    }
-    std::fs::write(&path, body).map_err(|e| e.to_string())
+        if let Some(addr) = recent_viewer {
+            let addr: String = addr.trim().chars().take(80).collect();
+            s.recent_viewer = if addr.is_empty() { None } else { Some(addr) };
+        }
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -245,12 +340,15 @@ fn host_status(state: tauri::State<'_, Arc<hosting::HostShared>>) -> hosting::Ho
 
 #[tauri::command]
 fn viewer_connect(
+    settings_state: tauri::State<'_, SettingsState>,
     state: tauri::State<'_, Arc<viewing::ViewerShared>>,
     addr: String,
     code: String,
     fingerprint: Option<String>,
 ) -> Result<viewing::ViewerSnapshot, String> {
-    viewing::start(addr, code, fingerprint, Arc::clone(state.inner()))
+    // The volume/buffer/device belong to this connection, so snapshot them now.
+    let config = settings::viewer_config(&settings_state.current())?;
+    viewing::start(addr, code, fingerprint, config, Arc::clone(state.inner()))
 }
 
 #[tauri::command]
@@ -310,7 +408,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "start" => {
                 let state = app.state::<Arc<hosting::HostShared>>();
                 if let Ok(dir) = app.path().app_data_dir() {
-                    let _ = hosting::start(&dir, HOST_PORT, None, Arc::clone(state.inner()));
+                    if let Ok(config) =
+                        settings::host_config(&app.state::<SettingsState>().current(), None)
+                    {
+                        let _ = hosting::start(&dir, config, None, Arc::clone(state.inner()));
+                    }
                 }
             }
             "stop" => {
@@ -339,13 +441,43 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-fn spawn_status_writer(app: &tauri::AppHandle) {
-    let Ok(path) = std::env::var("SSC_STATUS_FILE") else {
-        return;
+fn init_tracing(level: LogLevel) {
+    use tracing::level_filters::LevelFilter;
+    let filter = match level {
+        LogLevel::Off => LevelFilter::OFF,
+        LogLevel::Error => LevelFilter::ERROR,
+        LogLevel::Warn => LevelFilter::WARN,
+        LogLevel::Info => LevelFilter::INFO,
+        LogLevel::Debug => LevelFilter::DEBUG,
     };
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(filter)
+        .with_target(false)
+        .try_init();
+}
+
+fn spawn_status_writer(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let env_path = std::env::var("SSC_STATUS_FILE").ok();
     let host = Arc::clone(app.state::<Arc<hosting::HostShared>>().inner());
     let viewer = app.state::<Arc<viewing::ViewerShared>>().inner().clone();
     thread::spawn(move || loop {
+        let Some(settings_state) = handle.try_state::<SettingsState>() else {
+            thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        };
+        let enabled = env_path.is_some() || settings_state.current().diagnostics.status_writer;
+        let path = env_path
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| settings_state.dir.join("status.txt"));
+        if !enabled {
+            if env_path.is_none() {
+                let _ = std::fs::remove_file(&path);
+            }
+            thread::sleep(std::time::Duration::from_millis(500));
+            continue;
+        }
         let host = host
             .status
             .lock()
@@ -448,32 +580,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .manage(hosting::shared())
         .manage(viewing::ViewerShared::new())
         .setup(|app| {
+            let config_dir = app.path().app_config_dir()?;
+            let settings_state = SettingsState::new(config_dir);
+            init_tracing(settings_state.current().diagnostics.log_level);
+            app.manage(settings_state);
+
             // Verification hook for automated smoke tests (no sharing is started).
             if std::env::var("SSC_AUTOSTART_PREVIEW").as_deref() == Ok("1") {
                 let state = app.state::<PreviewState>();
-                start_preview_impl(&state, None).map_err(std::io::Error::other)?;
+                let fps = app
+                    .state::<SettingsState>()
+                    .current()
+                    .performance
+                    .preview_fps;
+                start_preview_impl(&state, Some(u32::from(fps))).map_err(std::io::Error::other)?;
             }
             // Headless hooks for smoke tests: start a host (env-provided port/code)
             // and/or connect as a viewer ("addr|code").
             if std::env::var("SSC_AUTOSTART_HOST").as_deref() == Ok("1") {
                 let port = std::env::var("SSC_HOST_PORT")
                     .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(HOST_PORT);
+                    .and_then(|value| value.parse().ok());
                 let code = std::env::var("SSC_HOST_CODE").ok();
                 let dir = app.path().app_data_dir()?;
+                let settings_state = app.state::<SettingsState>();
+                let config = settings::host_config(&settings_state.current(), port)
+                    .map_err(std::io::Error::other)?;
                 let state = app.state::<Arc<hosting::HostShared>>();
-                hosting::start(&dir, port, code, Arc::clone(state.inner()))
+                hosting::start(&dir, config, code, Arc::clone(state.inner()))
                     .map_err(std::io::Error::other)?;
             }
             if let Ok(target) = std::env::var("SSC_AUTOCONNECT") {
                 if let Some((addr, code)) = target.split_once('|') {
                     let pin = std::env::var("SSC_PIN").ok();
+                    let config = settings::viewer_config(&app.state::<SettingsState>().current())
+                        .map_err(std::io::Error::other)?;
                     let state = app.state::<Arc<viewing::ViewerShared>>();
                     viewing::start(
                         addr.to_owned(),
                         code.to_owned(),
                         pin,
+                        config,
                         Arc::clone(state.inner()),
                     )
                     .map_err(std::io::Error::other)?;
@@ -536,6 +683,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let hide = app
+                    .try_state::<SettingsState>()
+                    .is_some_and(|state| state.current().general.minimize_to_tray);
+                if hide {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             start_preview,
             stop_preview,
@@ -545,8 +704,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             host_disconnect,
             host_block,
             host_status,
-            settings_load,
+            settings_get,
+            settings_apply,
+            settings_reset,
             settings_save,
+            list_interfaces,
+            list_audio_devices,
             viewer_connect,
             viewer_disconnect,
             viewer_input,

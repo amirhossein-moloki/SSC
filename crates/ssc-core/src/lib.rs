@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod protocol;
+pub mod settings;
 
 /// Crate version (from Cargo metadata).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
