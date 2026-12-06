@@ -1,0 +1,118 @@
+# SSC — Tasks (living backlog)
+
+> **Rules:** This is the work queue for the implementing agent.
+> - Check a box ONLY when the task's Definition of Done is verified (build + tests + manual check where required).
+> - Task IDs are stable; never renumber. Add new tasks at the end of their milestone section.
+> - Milestones and acceptance criteria live in `ROADMAP.md`; this file is the granular breakdown.
+> - After completing any group of tasks, update `PROGRESS.md`.
+
+---
+
+## Documentation (baseline)
+
+- [x] D1 `SPEC.md` — product spec v1.0
+- [x] D2 `ARCHITECTURE.md` — technical architecture v1.0
+- [x] D3 `ROADMAP.md` — milestones M0–M8
+- [x] D4 `TASKS.md` — this file
+- [x] D5 `DECISIONS.md` — ADR log
+- [x] D6 `TESTING.md` — test strategy
+- [x] D7 `PROGRESS.md` — status tracker
+- [x] D8 `AGENTS.md` — agent operating instructions
+- [x] D9 Add `README.md` stub + `.gitignore` (M0)
+- [x] D10 Record version pins in `DECISIONS.md` (M0)
+
+---
+
+## M0 — Repo & tooling
+
+- [x] M0-T1 `git init`, `.gitignore` (Rust/Tauri/OS), initial commit
+- [x] M0-T2 Cargo workspace with crates: `ssc-core`, `ssc-capture`, `ssc-input`, `ssc-audio`, `ssc-net`, `ssc-cli`, `apps/ssc-app`
+- [x] M0-T3 Baseline deps (`serde`/`bincode`/`thiserror` in core; tokio/tracing arrive with their milestone); `cargo build` green
+- [x] M0-T4 `rustfmt.toml` + clippy config; `-D warnings` clean
+- [x] M0-T5 CI workflow: build + fmt + clippy + test on windows/macos/ubuntu
+- [x] M0-T6 Pin toolchain (`rust-toolchain.toml`) and record versions in `DECISIONS.md` note
+- [x] M0-T7 Crate README stubs (≤5 lines each) per ARCHITECTURE §12
+
+## M1 — Core protocol
+
+- [x] M1-T1 `ssc-core::protocol`: framing (u32 len + u8 type + bincode), 8 MiB cap
+- [x] M1-T2 Message structs/enums for ids 1–13 per ARCHITECTURE §4
+- [x] M1-T3 `InputEvent` enum + normalization invariants (x,y ∈ [0,1])
+- [x] M1-T4 Golden fixtures: committed byte fixtures for every message type
+- [x] M1-T5 Round-trip tests for all messages
+- [x] M1-T6 Adversarial decoder tests: truncation, oversize, unknown type, garbage (no panic)
+- [x] M1-T7 Property test (proptest): arbitrary bytes never panic; valid encode→decode identity
+
+## M2 — Capture + preview
+
+- [ ] M2-T1 `ssc-capture`: `Frame` type + backend trait; `scap` backend behind cfg features
+- [ ] M2-T2 `ssc-cli capture-test --out <dir> --count <n>` writes PNGs + prints fps
+- [ ] M2-T3 Tauri role screen + "Preview capture" live view (canvas)
+- [ ] M2-T4 macOS Screen Recording permission detection + user message
+- [ ] M2-T5 Wayland detection + explicit limitation message; X11 path verified
+- [ ] M2-T6 Manual verification on 3 OSes recorded in `PROGRESS.md`
+
+## M3 — LAN session + video
+
+- [ ] M3-T1 `ssc-net`: rcgen cert generation + storage (0600 perms on Unix)
+- [ ] M3-T2 TLS listener + connector (tokio-rustls, TLS 1.3 only)
+- [ ] M3-T3 Handshake: Hello/HelloAck/AuthRequest/AuthResult with constant-time code compare
+- [ ] M3-T4 Lockout: 3 fails → 30 s, 6 fails → 5 min; in-memory per source
+- [ ] M3-T5 Session state machine + Ping/Pong watchdog (10 s) + `Goodbye`
+- [ ] M3-T6 JPEG encoder stage + `VideoFrame` send path with backpressure (drop-oldest)
+- [ ] M3-T7 `PerfReport`/`PerfAdjust` adaptive quality/fps loop
+- [ ] M3-T8 `ssc-cli serve` + `ssc-cli connect --headless --save-frames`
+- [ ] M3-T9 `ssc-cli bench`: loopback p50/p95 latency + fps + bitrate report
+- [ ] M3-T10 Tauri Host screen (IP/code/fingerprint/status) + Viewer render screen
+- [ ] M3-T11 Two-machine LAN test ≥ 10 min; results in `PROGRESS.md`
+- [ ] M3-T12 Reconnect after 5 s drop within same session (backoff per FR-R1)
+
+## M4 — Input
+
+- [ ] M4-T1 Viewer input capture + coalescing (≤120 Hz) + batching
+- [ ] M4-T2 `ssc-input`: injection thread over `enigo`; SendInput/CGEvent/XTest paths
+- [ ] M4-T3 Normalized→pixel mapping with monitor geometry from `HelloAck`
+- [ ] M4-T4 Key code mapping incl. modifiers + F1–F12/Enter/Tab/Esc/arrows
+- [ ] M4-T5 `ReleaseAll` on disconnect + Viewer focus loss; automated test
+- [ ] M4-T6 Host "remote control active" indicator
+- [ ] M4-T7 macOS Accessibility permission flow + actionable message
+- [ ] M4-T8 Cross-OS pair manual matrix run (record in `PROGRESS.md`)
+
+## M5 — Audio
+
+- [ ] M5-T1 `ssc-audio`: loopback capture Windows (WASAPI) behind feature flag
+- [ ] M5-T2 macOS loopback (ScreenCaptureKit audio; BlackHole fallback path documented)
+- [ ] M5-T3 Linux monitor-source capture (Pulse/PipeWire via cpal; clear error if absent)
+- [ ] M5-T4 48 kHz stereo framing (20 ms) + Opus encode/decode pipeline
+- [ ] M5-T5 Viewer jitter buffer (60–120 ms adaptive) + cpal playback
+- [ ] M5-T6 `AudioFrame` integration into session + `AUDIO_UNAVAILABLE` path
+- [ ] M5-T7 A/V offset measurement in `bench`; document results
+- [ ] M5-T8 10-minute stability run (drift/glitch check) recorded
+
+## M6 — Product UI
+
+- [ ] M6-T1 Start screen (Share / Connect)
+- [ ] M6-T2 Host screen complete per SPEC §9 (status, code rotate per session, Disconnect/block)
+- [ ] M6-T3 Viewer screen: form, canvas, fullscreen, quality/latency badges, Disconnect
+- [ ] M6-T4 Settings persistence (last role, recent IPs) via Tauri path API
+- [ ] M6-T5 Tray icon + quick actions for Host
+- [ ] M6-T6 Map every SPEC §11 failure row to a user-readable message
+- [ ] M6-T7 Manual UX checklist (TESTING §5) on 3 OSes
+
+## M7 — Hardening & packaging
+
+- [ ] M7-T1 Windows installer (MSI/NSIS) in CI
+- [ ] M7-T2 macOS DMG (unsigned; document Gatekeeper steps) in CI
+- [ ] M7-T3 Linux AppImage in CI
+- [ ] M7-T4 In-app permission guidance (macOS, Wayland)
+- [ ] M7-T5 README: install, firewall TCP 47600, LAN requirements, limitation table
+- [ ] M7-T6 Fresh-machine smoke test on 3 OSes (recorded)
+
+## Post-MVP (do not start without ADR)
+
+- [ ] P1 Multi-monitor selection
+- [ ] P2 Clipboard sync (text)
+- [ ] P3 Microphone capture
+- [ ] P4 Delta/H.264 video
+- [ ] P5 Internet access decision (Tailscale doc vs WebRTC)
+- [ ] P6 Unattended access

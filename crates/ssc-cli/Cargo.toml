@@ -1,0 +1,9 @@
+[package]
+name = "ssc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SSC headless test and benchmark tools"
+
+[dependencies]
+ssc-core = { path = "../ssc-core" }

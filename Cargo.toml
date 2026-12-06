@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ssc-core",
+    "crates/ssc-capture",
+    "crates/ssc-input",
+    "crates/ssc-audio",
+    "crates/ssc-net",
+    "crates/ssc-cli",
+    "apps/ssc-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+bincode = { version = "2", features = ["serde"] }

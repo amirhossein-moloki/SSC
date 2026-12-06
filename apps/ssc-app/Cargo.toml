@@ -1,0 +1,9 @@
+[package]
+name = "ssc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SSC desktop application (Host/Viewer)"
+
+[dependencies]
+ssc-core = { path = "../../crates/ssc-core" }

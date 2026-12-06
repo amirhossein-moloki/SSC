@@ -1,0 +1,11 @@
+[package]
+name = "ssc-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SSC protocol, framing, and message types (no I/O)"
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+bincode = { workspace = true }

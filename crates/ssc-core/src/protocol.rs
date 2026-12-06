@@ -1,0 +1,764 @@
+//! Wire protocol v1: framing, message types, and payload codecs.
+//!
+//! Wire format (normative, see `ARCHITECTURE.md` §4):
+//!
+//! ```text
+//! ┌──────────┬──────────┬───────────────────────┐
+//! │ u32 BE   │ u8       │ bincode (fixed-int)   │
+//! │ len      │ msg type │ len-1 bytes           │
+//! └──────────┴──────────┴───────────────────────┘
+//! ```
+//!
+//! `len` counts the type byte plus payload. Maximum message size is
+//! [`MAX_MESSAGE_LEN`]. Integers inside payloads use fixed-width little-endian
+//! encoding so wire bytes are stable across releases (golden fixtures depend
+//! on this).
+
+use serde::{Deserialize, Serialize};
+
+/// Current protocol version carried in `Hello` / `HelloAck`.
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Maximum allowed value of the length field (whole message, including type byte).
+pub const MAX_MESSAGE_LEN: usize = 8 * 1024 * 1024;
+
+/// Size of the fixed frame header: u32 length + u8 message type.
+pub const HEADER_LEN: usize = 5;
+
+/// Platform identifier exchanged during the handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Platform {
+    Windows,
+    MacOs,
+    Linux,
+    Other,
+}
+
+/// Stable message type ids on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MsgType {
+    Hello = 1,
+    HelloAck = 2,
+    AuthRequest = 3,
+    AuthResult = 4,
+    VideoFrame = 5,
+    AudioFrame = 6,
+    InputBatch = 7,
+    PerfReport = 8,
+    PerfAdjust = 9,
+    Ping = 10,
+    Pong = 11,
+    Goodbye = 12,
+    Error = 13,
+}
+
+impl TryFrom<u8> for MsgType {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, ProtocolError> {
+        Ok(match value {
+            1 => MsgType::Hello,
+            2 => MsgType::HelloAck,
+            3 => MsgType::AuthRequest,
+            4 => MsgType::AuthResult,
+            5 => MsgType::VideoFrame,
+            6 => MsgType::AudioFrame,
+            7 => MsgType::InputBatch,
+            8 => MsgType::PerfReport,
+            9 => MsgType::PerfAdjust,
+            10 => MsgType::Ping,
+            11 => MsgType::Pong,
+            12 => MsgType::Goodbye,
+            13 => MsgType::Error,
+            other => return Err(ProtocolError::UnknownMessageType(other)),
+        })
+    }
+}
+
+/// Mouse position normalized to the host monitor's visible area.
+///
+/// The invariant `0.0 <= x,y <= 1.0` (and finite) is enforced on construction
+/// and on deserialization, so the input router can rely on it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "PosRaw", into = "PosRaw")]
+pub struct NormalizedPos {
+    x: f32,
+    y: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PosRaw {
+    x: f32,
+    y: f32,
+}
+
+impl NormalizedPos {
+    /// Constructs a position, returning `None` when out of `[0, 1]` or non-finite.
+    #[must_use]
+    pub fn new(x: f32, y: f32) -> Option<Self> {
+        if x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            Some(Self { x, y })
+        } else {
+            None
+        }
+    }
+
+    /// X coordinate in `[0, 1]`.
+    #[must_use]
+    pub fn x(self) -> f32 {
+        self.x
+    }
+
+    /// Y coordinate in `[0, 1]`.
+    #[must_use]
+    pub fn y(self) -> f32 {
+        self.y
+    }
+}
+
+impl From<NormalizedPos> for PosRaw {
+    fn from(p: NormalizedPos) -> Self {
+        PosRaw { x: p.x, y: p.y }
+    }
+}
+
+impl TryFrom<PosRaw> for NormalizedPos {
+    type Error = &'static str;
+
+    fn try_from(raw: PosRaw) -> Result<Self, Self::Error> {
+        Self::new(raw.x, raw.y).ok_or("normalized position out of [0, 1]")
+    }
+}
+
+/// Mouse buttons understood by the input layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// A single input event sent from viewer to host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum InputEvent {
+    MouseMove { pos: NormalizedPos },
+    MouseButton { button: MouseButton, down: bool },
+    Wheel { dx: i16, dy: i16 },
+    Key { code: u16, down: bool },
+    Text { text: String },
+    ReleaseAll,
+}
+
+/// Error codes carried in an [`Message::Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ErrorCode {
+    Protocol,
+    Auth,
+    CaptureLost,
+    AudioUnavailable,
+    Internal,
+}
+
+/// Handshake: viewer → host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol_version: u16,
+    pub viewer_platform: Platform,
+    pub wants_audio: bool,
+}
+
+/// Handshake: host → viewer, includes monitor geometry and cert fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub protocol_version: u16,
+    pub host_platform: Platform,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
+    pub fingerprint: String,
+}
+
+/// Pairing code exchange, inside the TLS channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRequest {
+    pub code: String,
+    pub client_nonce: [u8; 16],
+}
+
+/// Result of the pairing attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthResult {
+    Ok { server_nonce: [u8; 16] },
+    Reject { attempts_left: u8, lockout_ms: u64 },
+}
+
+/// One encoded video frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFrame {
+    pub frame_id: u64,
+    pub capture_ts_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Vec<u8>,
+}
+
+/// One Opus packet (20 ms stereo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFrame {
+    pub seq: u64,
+    pub ts_us: u64,
+    pub opus: Vec<u8>,
+}
+
+/// Batched input events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputBatch {
+    pub first_ts_us: u64,
+    pub events: Vec<InputEvent>,
+}
+
+/// Viewer → host quality feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PerfReport {
+    pub rtt_ms: f32,
+    pub render_fps: f32,
+    pub dropped_frames: u32,
+    pub audio_buf_ms: u32,
+}
+
+/// Host → viewer encoder adjustments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfAdjust {
+    pub target_fps: u16,
+    pub jpeg_quality: u8,
+    pub note: String,
+}
+
+/// Keep-alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ping {
+    pub ts_us: u64,
+}
+
+/// Keep-alive reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pong {
+    pub ts_us: u64,
+}
+
+/// Session end notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Goodbye {
+    pub reason: String,
+}
+
+/// Error notification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorMsg {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+/// Any protocol message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    Hello(Hello),
+    HelloAck(HelloAck),
+    AuthRequest(AuthRequest),
+    AuthResult(AuthResult),
+    VideoFrame(VideoFrame),
+    AudioFrame(AudioFrame),
+    InputBatch(InputBatch),
+    PerfReport(PerfReport),
+    PerfAdjust(PerfAdjust),
+    Ping(Ping),
+    Pong(Pong),
+    Goodbye(Goodbye),
+    Error(ErrorMsg),
+}
+
+impl Message {
+    /// Wire type id for this message.
+    #[must_use]
+    pub fn msg_type(&self) -> MsgType {
+        match self {
+            Message::Hello(_) => MsgType::Hello,
+            Message::HelloAck(_) => MsgType::HelloAck,
+            Message::AuthRequest(_) => MsgType::AuthRequest,
+            Message::AuthResult(_) => MsgType::AuthResult,
+            Message::VideoFrame(_) => MsgType::VideoFrame,
+            Message::AudioFrame(_) => MsgType::AudioFrame,
+            Message::InputBatch(_) => MsgType::InputBatch,
+            Message::PerfReport(_) => MsgType::PerfReport,
+            Message::PerfAdjust(_) => MsgType::PerfAdjust,
+            Message::Ping(_) => MsgType::Ping,
+            Message::Pong(_) => MsgType::Pong,
+            Message::Goodbye(_) => MsgType::Goodbye,
+            Message::Error(_) => MsgType::Error,
+        }
+    }
+}
+
+/// Protocol-level failures. All decode failures are recoverable values, never panics.
+#[derive(Debug, thiserror::Error)]
+pub enum ProtocolError {
+    #[error("incomplete frame: need at least {needed} bytes")]
+    Incomplete { needed: usize },
+    #[error("message length {len} exceeds maximum of {max}")]
+    Oversize { len: usize, max: usize },
+    #[error("invalid message length {0}")]
+    InvalidLength(u32),
+    #[error("unknown message type {0}")]
+    UnknownMessageType(u8),
+    #[error("payload encode failed: {0}")]
+    Encode(#[from] bincode::error::EncodeError),
+    #[error("payload decode failed: {0}")]
+    Decode(#[from] bincode::error::DecodeError),
+    #[error("{0} trailing bytes after payload")]
+    TrailingBytes(usize),
+}
+
+/// The single payload configuration used for every message (fixed little-endian ints).
+fn codec() -> bincode::config::Configuration<bincode::config::LittleEndian, bincode::config::Fixint>
+{
+    bincode::config::standard().with_fixed_int_encoding()
+}
+
+/// Serializes one message into a complete wire frame (header + payload).
+pub fn encode(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
+    let ty = msg.msg_type();
+    let payload = match msg {
+        Message::Hello(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::HelloAck(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::AuthRequest(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::AuthResult(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::VideoFrame(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::AudioFrame(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::InputBatch(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::PerfReport(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::PerfAdjust(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::Ping(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::Pong(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::Goodbye(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::Error(m) => bincode::serde::encode_to_vec(m, codec())?,
+    };
+    let len = 1 + payload.len();
+    if len > MAX_MESSAGE_LEN {
+        return Err(ProtocolError::Oversize {
+            len,
+            max: MAX_MESSAGE_LEN,
+        });
+    }
+    let mut out = Vec::with_capacity(4 + len);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.push(ty as u8);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Decodes one frame from the front of `buf`.
+///
+/// On success returns the message and the number of bytes consumed, so callers
+/// can drain a stream boundary-by-boundary. Incomplete input yields
+/// [`ProtocolError::Incomplete`]; the buffer is left untouched.
+pub fn decode(buf: &[u8]) -> Result<(Message, usize), ProtocolError> {
+    if buf.len() < HEADER_LEN {
+        return Err(ProtocolError::Incomplete { needed: HEADER_LEN });
+    }
+    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if len < 1 {
+        return Err(ProtocolError::InvalidLength(len));
+    }
+    let len = len as usize;
+    if len > MAX_MESSAGE_LEN {
+        return Err(ProtocolError::Oversize {
+            len,
+            max: MAX_MESSAGE_LEN,
+        });
+    }
+    let total = 4 + len;
+    if buf.len() < total {
+        return Err(ProtocolError::Incomplete { needed: total });
+    }
+    let ty = MsgType::try_from(buf[4])?;
+    let payload = &buf[HEADER_LEN..total];
+    let (msg, consumed) = match ty {
+        MsgType::Hello => {
+            let (m, n) = bincode::serde::decode_from_slice::<Hello, _>(payload, codec())?;
+            (Message::Hello(m), n)
+        }
+        MsgType::HelloAck => {
+            let (m, n) = bincode::serde::decode_from_slice::<HelloAck, _>(payload, codec())?;
+            (Message::HelloAck(m), n)
+        }
+        MsgType::AuthRequest => {
+            let (m, n) = bincode::serde::decode_from_slice::<AuthRequest, _>(payload, codec())?;
+            (Message::AuthRequest(m), n)
+        }
+        MsgType::AuthResult => {
+            let (m, n) = bincode::serde::decode_from_slice::<AuthResult, _>(payload, codec())?;
+            (Message::AuthResult(m), n)
+        }
+        MsgType::VideoFrame => {
+            let (m, n) = bincode::serde::decode_from_slice::<VideoFrame, _>(payload, codec())?;
+            (Message::VideoFrame(m), n)
+        }
+        MsgType::AudioFrame => {
+            let (m, n) = bincode::serde::decode_from_slice::<AudioFrame, _>(payload, codec())?;
+            (Message::AudioFrame(m), n)
+        }
+        MsgType::InputBatch => {
+            let (m, n) = bincode::serde::decode_from_slice::<InputBatch, _>(payload, codec())?;
+            (Message::InputBatch(m), n)
+        }
+        MsgType::PerfReport => {
+            let (m, n) = bincode::serde::decode_from_slice::<PerfReport, _>(payload, codec())?;
+            (Message::PerfReport(m), n)
+        }
+        MsgType::PerfAdjust => {
+            let (m, n) = bincode::serde::decode_from_slice::<PerfAdjust, _>(payload, codec())?;
+            (Message::PerfAdjust(m), n)
+        }
+        MsgType::Ping => {
+            let (m, n) = bincode::serde::decode_from_slice::<Ping, _>(payload, codec())?;
+            (Message::Ping(m), n)
+        }
+        MsgType::Pong => {
+            let (m, n) = bincode::serde::decode_from_slice::<Pong, _>(payload, codec())?;
+            (Message::Pong(m), n)
+        }
+        MsgType::Goodbye => {
+            let (m, n) = bincode::serde::decode_from_slice::<Goodbye, _>(payload, codec())?;
+            (Message::Goodbye(m), n)
+        }
+        MsgType::Error => {
+            let (m, n) = bincode::serde::decode_from_slice::<ErrorMsg, _>(payload, codec())?;
+            (Message::Error(m), n)
+        }
+    };
+    if consumed != payload.len() {
+        return Err(ProtocolError::TrailingBytes(payload.len() - consumed));
+    }
+    Ok((msg, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn samples() -> Vec<(&'static str, Message)> {
+        vec![
+            (
+                "hello",
+                Message::Hello(Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    viewer_platform: Platform::Linux,
+                    wants_audio: true,
+                }),
+            ),
+            (
+                "hello_ack",
+                Message::HelloAck(HelloAck {
+                    protocol_version: PROTOCOL_VERSION,
+                    host_platform: Platform::Windows,
+                    monitor_w: 1920,
+                    monitor_h: 1080,
+                    fingerprint: "a1b2c3d4".into(),
+                }),
+            ),
+            (
+                "auth_request",
+                Message::AuthRequest(AuthRequest {
+                    code: "123456".into(),
+                    client_nonce: [1; 16],
+                }),
+            ),
+            (
+                "auth_result_ok",
+                Message::AuthResult(AuthResult::Ok {
+                    server_nonce: [2; 16],
+                }),
+            ),
+            (
+                "auth_result_reject",
+                Message::AuthResult(AuthResult::Reject {
+                    attempts_left: 2,
+                    lockout_ms: 30_000,
+                }),
+            ),
+            (
+                "video_frame",
+                Message::VideoFrame(VideoFrame {
+                    frame_id: 7,
+                    capture_ts_us: 123_456_789,
+                    width: 1920,
+                    height: 1080,
+                    jpeg: vec![0xFF, 0xD8, 0xFF, 0xE0],
+                }),
+            ),
+            (
+                "audio_frame",
+                Message::AudioFrame(AudioFrame {
+                    seq: 42,
+                    ts_us: 987_654_321,
+                    opus: vec![1, 2, 3],
+                }),
+            ),
+            (
+                "input_batch",
+                Message::InputBatch(InputBatch {
+                    first_ts_us: 5,
+                    events: vec![
+                        InputEvent::MouseMove {
+                            pos: NormalizedPos::new(0.25, 0.75).expect("valid"),
+                        },
+                        InputEvent::MouseButton {
+                            button: MouseButton::Left,
+                            down: true,
+                        },
+                        InputEvent::Wheel { dx: 0, dy: -1 },
+                        InputEvent::Key {
+                            code: 30,
+                            down: true,
+                        },
+                        InputEvent::Text {
+                            text: "héllo".into(),
+                        },
+                        InputEvent::ReleaseAll,
+                    ],
+                }),
+            ),
+            (
+                "perf_report",
+                Message::PerfReport(PerfReport {
+                    rtt_ms: 12.5,
+                    render_fps: 29.97,
+                    dropped_frames: 2,
+                    audio_buf_ms: 80,
+                }),
+            ),
+            (
+                "perf_adjust",
+                Message::PerfAdjust(PerfAdjust {
+                    target_fps: 30,
+                    jpeg_quality: 75,
+                    note: "ok".into(),
+                }),
+            ),
+            (
+                "ping",
+                Message::Ping(Ping {
+                    ts_us: 0x0102_0304_0506_0708,
+                }),
+            ),
+            ("pong", Message::Pong(Pong { ts_us: 99 })),
+            (
+                "goodbye",
+                Message::Goodbye(Goodbye {
+                    reason: "user".into(),
+                }),
+            ),
+            (
+                "error",
+                Message::Error(ErrorMsg {
+                    code: ErrorCode::AudioUnavailable,
+                    message: "no loopback".into(),
+                }),
+            ),
+        ]
+    }
+
+    fn fixtures_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wire")
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+
+    fn hex_decode(s: &str) -> Vec<u8> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(s.len().is_multiple_of(2), "odd-length hex fixture");
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+            .collect()
+    }
+
+    #[test]
+    fn normalized_pos_enforces_range() {
+        assert!(NormalizedPos::new(0.0, 1.0).is_some());
+        assert!(NormalizedPos::new(-0.01, 0.5).is_none());
+        assert!(NormalizedPos::new(1.01, 0.5).is_none());
+        assert!(NormalizedPos::new(0.5, f32::NAN).is_none());
+        let p = NormalizedPos::new(0.25, 0.75).expect("valid");
+        assert_eq!((p.x(), p.y()), (0.25, 0.75));
+    }
+
+    #[test]
+    fn roundtrip_all_messages() {
+        for (name, msg) in samples() {
+            let bytes = encode(&msg).unwrap_or_else(|e| panic!("{name}: encode failed: {e}"));
+            let (decoded, consumed) =
+                decode(&bytes).unwrap_or_else(|e| panic!("{name}: decode failed: {e}"));
+            assert_eq!(consumed, bytes.len(), "{name}: consumed != frame length");
+            assert_eq!(decoded, msg, "{name}: roundtrip mismatch");
+        }
+    }
+
+    #[test]
+    fn msg_type_ids_are_stable() {
+        for (name, msg) in samples() {
+            let ty = msg.msg_type() as u8;
+            assert!((1..=13).contains(&ty), "{name}: type id {ty} out of range");
+        }
+    }
+
+    #[test]
+    fn golden_ping_bytes() {
+        let msg = Message::Ping(Ping {
+            ts_us: 0x0102_0304_0506_0708,
+        });
+        let expected: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x09, // len = 1 + 8
+            0x0A, // MsgType::Ping
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // u64 LE
+        ];
+        assert_eq!(encode(&msg).unwrap(), expected);
+        let (decoded, consumed) = decode(&expected).unwrap();
+        assert_eq!(consumed, expected.len());
+        assert_eq!(decoded, msg);
+    }
+
+    /// Regenerates the committed wire fixtures. Run once when the protocol
+    /// changes and the change is intentional:
+    /// `cargo test -p ssc-core gen_fixtures -- --ignored`
+    #[test]
+    #[ignore = "writes fixture files; run explicitly when wire format changes"]
+    fn gen_fixtures() {
+        let dir = fixtures_dir();
+        std::fs::create_dir_all(&dir).expect("create fixtures dir");
+        for (name, msg) in samples() {
+            let bytes = encode(&msg).expect("encode");
+            std::fs::write(dir.join(format!("{name}.hex")), hex_encode(&bytes))
+                .expect("write fixture");
+        }
+    }
+
+    #[test]
+    fn committed_golden_fixtures_match() {
+        let dir = fixtures_dir();
+        for (name, msg) in samples() {
+            let path = dir.join(format!("{name}.hex"));
+            let fixture = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{name}: missing fixture {path:?}: {e}"));
+            let expected = hex_decode(&fixture);
+            let bytes = encode(&msg).expect("encode");
+            assert_eq!(
+                bytes, expected,
+                "{name}: wire bytes drifted from committed fixture"
+            );
+            let (decoded, consumed) = decode(&expected).expect("decode fixture");
+            assert_eq!(consumed, expected.len());
+            assert_eq!(decoded, msg);
+        }
+    }
+
+    #[test]
+    fn decode_empty_is_incomplete() {
+        assert!(matches!(
+            decode(&[]),
+            Err(ProtocolError::Incomplete { needed: 5 })
+        ));
+    }
+
+    #[test]
+    fn decode_zero_length_is_invalid() {
+        let buf = [0, 0, 0, 0, 10];
+        assert!(matches!(decode(&buf), Err(ProtocolError::InvalidLength(0))));
+    }
+
+    #[test]
+    fn decode_oversize_rejected() {
+        let len = (MAX_MESSAGE_LEN + 1) as u32;
+        let mut buf = Vec::from(len.to_be_bytes());
+        buf.push(10);
+        assert!(matches!(decode(&buf), Err(ProtocolError::Oversize { .. })));
+    }
+
+    #[test]
+    fn decode_truncated_payload_is_incomplete() {
+        let bytes = encode(&Message::Pong(Pong { ts_us: 7 })).unwrap();
+        for cut in 1..bytes.len() {
+            match decode(&bytes[..cut]) {
+                Err(ProtocolError::Incomplete { .. }) => {}
+                other => panic!("cut {cut}: expected Incomplete, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn decode_unknown_type_rejected() {
+        let buf = [0, 0, 0, 1, 200];
+        assert!(matches!(
+            decode(&buf),
+            Err(ProtocolError::UnknownMessageType(200))
+        ));
+    }
+
+    #[test]
+    fn decode_garbage_payload_is_error_not_panic() {
+        // Valid header, type Ping, garbage body.
+        let buf = [0, 0, 0, 3, 10, 0xFF, 0xFF];
+        assert!(decode(&buf).is_err());
+    }
+
+    #[test]
+    fn decode_trailing_bytes_rejected() {
+        let mut bytes = encode(&Message::Pong(Pong { ts_us: 7 })).unwrap();
+        // Manually grow the declared payload by one byte.
+        let len = (bytes.len() - 4 + 1) as u32;
+        bytes[..4].copy_from_slice(&len.to_be_bytes());
+        bytes.push(0);
+        assert!(matches!(
+            decode(&bytes),
+            Err(ProtocolError::TrailingBytes(1))
+        ));
+    }
+
+    #[test]
+    fn decoder_survives_random_input() {
+        // Deterministic LCG: 10k arbitrary buffers, decode must never panic.
+        let mut state: u64 = 0x5EED_5EED_5EED_5EED;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state
+        };
+        for _ in 0..10_000 {
+            let len = (next() % 64) as usize;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                buf.push((next() & 0xFF) as u8);
+            }
+            let _ = decode(&buf);
+        }
+        // Structured garbage: valid length + random type + random payload.
+        for _ in 0..2_000 {
+            let payload_len = (next() % 32) as usize;
+            let mut buf = Vec::with_capacity(5 + payload_len);
+            buf.extend_from_slice(&((1 + payload_len) as u32).to_be_bytes());
+            buf.push((next() & 0xFF) as u8);
+            for _ in 0..payload_len {
+                buf.push((next() & 0xFF) as u8);
+            }
+            let _ = decode(&buf);
+        }
+    }
+}
