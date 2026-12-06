@@ -45,6 +45,21 @@ impl Frame {
         }
         (min, max)
     }
+
+    /// Encodes the frame as a JPEG (quality 1–100; the session uses 50–85).
+    ///
+    /// The encoder consumes BGRA directly, so no RGB conversion buffer is built.
+    pub fn encode_jpeg(&self, quality: u8) -> Result<Vec<u8>, CaptureError> {
+        let width = u16::try_from(self.width)
+            .map_err(|_| CaptureError::UnexpectedFormat("width exceeds 65535"))?;
+        let height = u16::try_from(self.height)
+            .map_err(|_| CaptureError::UnexpectedFormat("height exceeds 65535"))?;
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, quality)
+            .encode(&self.bgra, width, height, jpeg_encoder::ColorType::Bgra)
+            .map_err(|e| CaptureError::Encode(e.to_string()))?;
+        Ok(out)
+    }
 }
 
 /// Capture failures. All are recoverable values; the session decides policy.
@@ -62,6 +77,8 @@ pub enum CaptureError {
     SizeMismatch(&'static str),
     #[error("capture backend error: {0}")]
     Backend(String),
+    #[error("JPEG encoding failed: {0}")]
+    Encode(String),
 }
 
 /// A blocking source of frames.
@@ -211,7 +228,12 @@ mod windows_impl {
         pub fn new(fps: u32) -> Result<Self, CaptureError> {
             let monitor = Monitor::primary().map_err(|e| CaptureError::Backend(e.to_string()))?;
             let slot = FrameSlot::new();
-            let interval = Duration::from_millis((1000 / u64::from(fps.max(1))).max(1));
+            // WGC counts the update interval between completed deliveries, so the
+            // achieved rate is 1/(interval + per-frame processing). Requesting 2x the
+            // target keeps the slot fed faster than the consumer drains it; the
+            // drop-oldest slot and the sender's timer enforce the target rate.
+            let target = u64::from(fps.max(1)) * 2;
+            let interval = Duration::from_millis((1000 / target).max(1));
             let settings = Settings::new(
                 monitor,
                 CursorCaptureSettings::WithCursor,
@@ -364,4 +386,20 @@ pub use windows_impl::WinCapture as NativeCapture;
 /// Builds the native primary-monitor capture source for this platform.
 pub fn primary(fps: u32) -> Result<Box<dyn CaptureSource>, CaptureError> {
     Ok(Box::new(NativeCapture::new(fps)?))
+}
+
+#[cfg(test)]
+mod encode_tests {
+    use super::mock::MockCapture;
+    use super::CaptureSource;
+
+    #[test]
+    fn jpeg_encode_produces_soi_and_eoi() {
+        let mut source = MockCapture::new(320, 200, 1);
+        let frame = source.next_frame().expect("frame");
+        let jpeg = frame.encode_jpeg(75).expect("encode");
+        assert!(jpeg.len() > 1000, "jpeg too small: {}", jpeg.len());
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "missing SOI marker");
+        assert_eq!(&jpeg[jpeg.len() - 2..], &[0xFF, 0xD9], "missing EOI marker");
+    }
 }

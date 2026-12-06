@@ -79,10 +79,26 @@
   - `Session` (Authenticated/Closed, `can_inject_input` gate) + `Watchdog` (ping every 2 s,
     dead after 10 s of silence); `Goodbye` is carried by the CLI session loop (M3-T8).
     Unit tests for ping cadence, liveness reset, death, and the input gate.
-- [ ] M3-T6 JPEG encoder stage + `VideoFrame` send path with backpressure (drop-oldest)
-- [ ] M3-T7 `PerfReport`/`PerfAdjust` adaptive quality/fps loop
-- [ ] M3-T8 `ssc-cli serve` + `ssc-cli connect --headless --save-frames`
-- [ ] M3-T9 `ssc-cli bench`: loopback p50/p95 latency + fps + bitrate report
+- [x] M3-T6 JPEG encoder stage + `VideoFrame` send path with backpressure (drop-oldest)
+  - `Frame::encode_jpeg` feeds jpeg-encoder BGRA directly (no RGB copy). Host loop: capture thread
+    keeps a latest-frame slot (drop-oldest), a tick timer picks the newest frame, and a dedicated
+    encoder task (bounded channel, capacity 1) JPEG-encodes off the tick loop so a slow encode never
+    stretches the send period; `Skip` pacing keeps ticks on their grid. Verified: mock bench
+    29.5 fps / p95 67 ms; real 1080p capture (animated screen) 26.7 fps / p50 51 ms / p95 102 ms.
+- [x] M3-T7 `PerfReport`/`PerfAdjust` adaptive quality/fps loop
+  - `ssc-net::adapt::AdaptiveEncoder`: quality 70→50 (step 10) before fps (step 5, floor 15),
+    recovery +5 quality after 3 good reports then fps up to target, all changes echoed as
+    `PerfAdjust` and logged. Unit tests cover degrade order, recovery, ceiling, floor; live bench
+    log shows degrade under load and quality recovery (`steady`) afterwards.
+- [x] M3-T8 `ssc-cli serve` + `ssc-cli connect --headless --save-frames`
+  - Two processes over real TLS: `serve --mock --port 47610 --code 123456 --once` + `connect
+    --fingerprint <64-hex> --save-frames`: pinned handshake, 143 frames (28.6 fps) written as JPEG,
+    clean `Goodbye` both sides. Fixed during verification: serve printed the short fingerprint by
+    feeding the hex pin to the PEM helper (EmptyCertificate).
+- [x] M3-T9 `ssc-cli bench`: loopback p50/p95 latency + fps + bitrate report
+  - In-process loopback over TLS with a temp identity and self-pinning; prints fps, Mbit/s,
+    capture→receive p50/p95 and the final adjust. Measured: mock 1080p 29.5 fps / p95 67 ms;
+    real capture 26.7 fps / p95 102 ms (AC ≥25 fps @1080p, p95 ≤150 ms).
 - [ ] M3-T10 Tauri Host screen (IP/code/fingerprint/status) + Viewer render screen
 - [ ] M3-T11 Two-machine LAN test ≥ 10 min; results in `PROGRESS.md`
 - [ ] M3-T12 Reconnect after 5 s drop within same session (backoff per FR-R1)

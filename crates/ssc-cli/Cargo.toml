@@ -6,6 +6,11 @@ license.workspace = true
 description = "SSC headless test and benchmark tools"
 
 [dependencies]
+ssc-core = { path = "../ssc-core" }
 ssc-capture = { path = "../ssc-capture" }
+ssc-net = { path = "../ssc-net" }
 clap = { version = "4", features = ["derive"] }
 png = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

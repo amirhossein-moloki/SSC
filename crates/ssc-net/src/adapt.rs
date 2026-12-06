@@ -1,0 +1,140 @@
+//! Encoder adaptation loop driven by viewer `PerfReport`s (ARCHITECTURE §4).
+//!
+//! Degrade order is quality first, then frame rate (floor 15); recovery raises
+//! quality first, then frame rate, and only after three consecutive good reports.
+
+use ssc_core::protocol::PerfAdjust;
+
+pub const MIN_QUALITY: u8 = 50;
+pub const MAX_QUALITY: u8 = 85;
+pub const MIN_FPS: u16 = 15;
+const QUALITY_STEP: u8 = 10;
+const QUALITY_RECOVER_STEP: u8 = 5;
+const FPS_STEP: u16 = 5;
+const BAD_RTT_MS: f32 = 150.0;
+const GOOD_RTT_MS: f32 = 80.0;
+const RECOVER_STREAK: u8 = 3;
+
+/// Host-side adaptive encoder settings.
+#[derive(Debug, Clone)]
+pub struct AdaptiveEncoder {
+    quality: u8,
+    fps: u16,
+    max_fps: u16,
+    good_streak: u8,
+}
+
+impl AdaptiveEncoder {
+    /// Starts at quality 70 and the requested frame rate.
+    #[must_use]
+    pub fn new(target_fps: u16) -> Self {
+        Self {
+            quality: 70,
+            fps: target_fps.max(MIN_FPS),
+            max_fps: target_fps.max(MIN_FPS),
+            good_streak: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn quality(&self) -> u8 {
+        self.quality
+    }
+
+    #[must_use]
+    pub fn fps(&self) -> u16 {
+        self.fps
+    }
+
+    /// Applies one viewer report and returns the settings to send back.
+    pub fn on_report(&mut self, rtt_ms: f32, render_fps: f32) -> PerfAdjust {
+        let bad = rtt_ms > BAD_RTT_MS || render_fps < f32::from(self.fps) * 0.8;
+        let good = rtt_ms < GOOD_RTT_MS && render_fps >= f32::from(self.fps) * 0.9;
+
+        let note = if bad {
+            self.good_streak = 0;
+            if self.quality > MIN_QUALITY {
+                self.quality = self.quality.saturating_sub(QUALITY_STEP).max(MIN_QUALITY);
+                "lower quality (congestion or slow render)"
+            } else if self.fps > MIN_FPS {
+                self.fps = self.fps.saturating_sub(FPS_STEP).max(MIN_FPS);
+                "quality at floor: lower fps"
+            } else {
+                "at floor: quality 50, fps 15"
+            }
+        } else if good {
+            self.good_streak += 1;
+            if self.good_streak < RECOVER_STREAK {
+                "steady"
+            } else {
+                self.good_streak = 0;
+                if self.quality < MAX_QUALITY {
+                    self.quality = (self.quality + QUALITY_RECOVER_STEP).min(MAX_QUALITY);
+                    "raise quality"
+                } else if self.fps < self.max_fps {
+                    self.fps = (self.fps + FPS_STEP).min(self.max_fps);
+                    "quality at ceiling: raise fps"
+                } else {
+                    "at ceiling"
+                }
+            }
+        } else {
+            "steady"
+        };
+
+        PerfAdjust {
+            target_fps: self.fps,
+            jpeg_quality: self.quality,
+            note: note.to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn degrades_quality_before_fps() {
+        let mut adaptive = AdaptiveEncoder::new(30);
+        assert_eq!(adaptive.on_report(200.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(200.0, 30.0).jpeg_quality, 50);
+        let adjust = adaptive.on_report(200.0, 30.0);
+        assert_eq!(adjust.jpeg_quality, 50);
+        assert_eq!(adjust.target_fps, 25);
+
+        for _ in 0..10 {
+            adaptive.on_report(500.0, 1.0);
+        }
+        assert_eq!(adaptive.fps(), MIN_FPS);
+        assert_eq!(adaptive.quality(), MIN_QUALITY);
+    }
+
+    #[test]
+    fn recovers_quality_after_three_good_reports() {
+        let mut adaptive = AdaptiveEncoder::new(30);
+        adaptive.on_report(200.0, 10.0); // quality 60
+        assert_eq!(adaptive.quality(), 60);
+
+        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 65);
+        assert_eq!(adaptive.fps(), 30);
+    }
+
+    #[test]
+    fn never_exceeds_ceiling() {
+        let mut adaptive = AdaptiveEncoder::new(30);
+        for _ in 0..50 {
+            adaptive.on_report(10.0, 30.0);
+        }
+        assert_eq!(adaptive.quality(), MAX_QUALITY);
+        assert_eq!(adaptive.fps(), 30);
+    }
+
+    #[test]
+    fn fps_never_below_floor_even_if_requested_lower() {
+        let adaptive = AdaptiveEncoder::new(5);
+        assert_eq!(adaptive.fps(), MIN_FPS);
+    }
+}

@@ -1,0 +1,70 @@
+//! `ssc-cli bench`: host + viewer loopback over TLS, reporting p50/p95 latency,
+//! fps, and bitrate (ARCHITECTURE §8; acceptance numbers in SPEC §10).
+
+use std::io;
+
+use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
+use ssc_net::session::{generate_pairing_code, Lockout};
+use ssc_net::tls;
+use tokio::net::TcpListener;
+
+use crate::host::{accept_one_session, StreamSettings};
+use crate::viewer;
+
+pub async fn bench(seconds: u64, fps: u32, mock: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if seconds == 0 {
+        return Err(io::Error::other("--seconds must be at least 1").into());
+    }
+    let identity_dir = std::env::temp_dir().join(format!(
+        "ssc-bench-{}-{}",
+        std::process::id(),
+        ssc_capture::now_us()
+    ));
+    let identity = load_or_create(&identity_dir)?;
+    let fingerprint = cert_fingerprint_hex(&identity.cert_pem)?;
+    let tls_config = tls::server_config(&identity)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
+    let code = generate_pairing_code()?;
+    let code_for_host = code.clone();
+    let pin = fingerprint.clone();
+
+    let host = tokio::spawn(async move {
+        let mut lockout = Lockout::new();
+        accept_one_session(
+            &listener,
+            tls_config,
+            &pin,
+            &code_for_host,
+            StreamSettings { fps, mock },
+            &mut lockout,
+        )
+        .await
+    });
+
+    // Give the listener a moment to be ready is unnecessary: it is bound and the
+    // host task only waits for accept.
+    let stats = viewer::run(&addr.to_string(), &code, seconds, None, Some(&fingerprint)).await?;
+    let host_result = host.await?;
+    if let Err(e) = host_result {
+        return Err(format!("host side failed: {e}").into());
+    }
+
+    let (p50, p95) = stats.percentiles();
+    println!(
+        "bench {seconds}s loopback (TLS): {} frames, {:.1} fps, {:.1} Mbit/s",
+        stats.frames,
+        stats.fps(),
+        stats.mbit()
+    );
+    println!(
+        "frame latency capture→receive: p50 {p50:.0} ms, p95 {p95:.0} ms (n={})",
+        stats.frames
+    );
+    if let (Some(quality), Some(adjusted_fps)) = (stats.adjusted_quality, stats.adjusted_fps) {
+        println!("final PerfAdjust: quality {quality}, fps {adjusted_fps}");
+    }
+
+    let _ = std::fs::remove_dir_all(&identity_dir);
+    Ok(())
+}

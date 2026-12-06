@@ -1,8 +1,12 @@
 //! SSC headless CLI: capture tests, host/viewer harness, and benchmarks.
 //!
-//! Subcommands are added per milestone (M2: `capture-test`, M3: `serve`,
-//! `connect`, `bench`). See `TESTING.md` §4.
+//! Subcommands: `capture-test` (M2), `serve` / `connect` / `bench` (M3).
+//! See `TESTING.md` §4.
 #![forbid(unsafe_code)]
+
+mod bench;
+mod host;
+mod viewer;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,6 +15,7 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use ssc_capture::mock::MockCapture;
 use ssc_capture::CaptureSource;
+use ssc_core::protocol::Platform;
 
 #[derive(Parser)]
 #[command(
@@ -43,9 +48,63 @@ enum Cmd {
         #[arg(long)]
         mock: bool,
     },
+    /// Host a session: TLS listener, pairing code, JPEG video stream
+    Serve {
+        #[arg(long, default_value = "0.0.0.0")]
+        bind: String,
+        #[arg(long, default_value_t = 47600)]
+        port: u16,
+        /// Fixed pairing code (default: random 6 digits per run)
+        #[arg(long)]
+        code: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        /// Use the synthetic capture backend
+        #[arg(long)]
+        mock: bool,
+        /// Directory for the self-signed identity (cert.pem/key.pem)
+        #[arg(long, default_value = "./out/ssc-host")]
+        data_dir: PathBuf,
+        /// Exit after the first session (scripted tests)
+        #[arg(long)]
+        once: bool,
+    },
+    /// Connect to a host, authenticate, and report received-frame statistics
+    Connect {
+        /// host:port of the SSC host
+        addr: String,
+        #[arg(long)]
+        code: String,
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        /// Write received JPEG frames to this directory
+        #[arg(long)]
+        save_frames: Option<PathBuf>,
+        /// Pinned SHA-256 fingerprint (64 hex); omit for trust on first use
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+    /// Loopback host+viewer benchmark over TLS (p50/p95 latency, fps, bitrate)
+    Bench {
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        #[arg(long, default_value_t = 30)]
+        fps: u32,
+        #[arg(long)]
+        mock: bool,
+    },
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("SSC_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::CaptureTest {
@@ -58,6 +117,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(seconds) => pacing_test(seconds, fps, mock),
             None => capture_test(&out, count.unwrap_or(10), fps, mock),
         },
+        Cmd::Serve {
+            bind,
+            port,
+            code,
+            fps,
+            mock,
+            data_dir,
+            once,
+        } => {
+            host::serve(host::ServeConfig {
+                bind,
+                port,
+                code,
+                fps,
+                mock,
+                data_dir,
+                once,
+            })
+            .await
+        }
+        Cmd::Connect {
+            addr,
+            code,
+            seconds,
+            save_frames,
+            fingerprint,
+        } => {
+            viewer::connect(viewer::ConnectConfig {
+                addr,
+                code,
+                seconds,
+                save_frames,
+                fingerprint,
+            })
+            .await
+        }
+        Cmd::Bench { seconds, fps, mock } => bench::bench(seconds, fps, mock).await,
+    }
+}
+
+pub(crate) fn current_platform() -> Platform {
+    if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::MacOs
+    } else if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else {
+        Platform::Other
     }
 }
 

@@ -21,6 +21,13 @@ use tokio_rustls::{
 
 use crate::cert::{self, CertError, HostIdentity};
 
+/// Host-side TLS stream over TCP (re-exported so binaries need no rustls dep).
+pub type HostStream = ServerTlsStream<TcpStream>;
+/// Viewer-side TLS stream over TCP.
+pub type ViewerStream = ClientTlsStream<TcpStream>;
+/// Shared host-side TLS configuration.
+pub type TlsServerConfig = Arc<ServerConfig>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
     #[error("I/O error: {0}")]
@@ -182,9 +189,19 @@ pub async fn accept(
     listener: &TcpListener,
     config: Arc<ServerConfig>,
 ) -> Result<ServerTlsStream<TcpStream>, TlsError> {
-    let (tcp, _peer) = listener.accept().await?;
+    let (stream, _peer) = accept_with_peer(listener, config).await?;
+    Ok(stream)
+}
+
+/// Like [`accept`], but also reports the peer address (lockout is per source IP).
+pub async fn accept_with_peer(
+    listener: &TcpListener,
+    config: Arc<ServerConfig>,
+) -> Result<(ServerTlsStream<TcpStream>, std::net::SocketAddr), TlsError> {
+    let (tcp, peer) = listener.accept().await?;
     tcp.set_nodelay(true)?;
-    Ok(TlsAcceptor::from(config).accept(tcp).await?)
+    let stream = TlsAcceptor::from(config).accept(tcp).await?;
+    Ok((stream, peer))
 }
 
 #[cfg(test)]

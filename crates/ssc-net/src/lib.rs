@@ -4,6 +4,7 @@
 //! normative in `ARCHITECTURE.md` §4.
 #![forbid(unsafe_code)]
 
+pub mod adapt;
 pub mod cert;
 pub mod session;
 pub mod tls;

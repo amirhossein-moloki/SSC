@@ -98,6 +98,14 @@ fn random_nonce() -> Result<[u8; 16], SessionError> {
     Ok(nonce)
 }
 
+/// Generates a fresh 6-digit pairing code (memory-only; never logged by the library).
+pub fn generate_pairing_code() -> Result<String, SessionError> {
+    let mut bytes = [0u8; 4];
+    getrandom::fill(&mut bytes).map_err(SessionError::Entropy)?;
+    let value = u32::from_le_bytes(bytes) % 1_000_000;
+    Ok(format!("{value:06}"))
+}
+
 /// Host-side identity advertised during HelloAck.
 #[derive(Debug, Clone)]
 pub struct HostInfo {
@@ -122,6 +130,7 @@ pub struct HostSession {
     pub host_platform: Platform,
     pub monitor_w: u32,
     pub monitor_h: u32,
+    pub fingerprint: String,
     pub client_nonce: [u8; 16],
     pub server_nonce: [u8; 16],
 }
@@ -283,6 +292,7 @@ where
             host_platform: ack.host_platform,
             monitor_w: ack.monitor_w,
             monitor_h: ack.monitor_h,
+            fingerprint: ack.fingerprint,
             client_nonce,
             server_nonce,
         }),
@@ -576,6 +586,7 @@ mod tests {
         assert_eq!(host.client_nonce, viewer.client_nonce);
         assert_eq!(host.server_nonce, viewer.server_nonce);
         assert_eq!(viewer.monitor_w, 1920);
+        assert_eq!(viewer.fingerprint, "AB".repeat(32));
         assert_ne!(viewer.server_nonce, viewer.client_nonce);
     }
 
@@ -747,5 +758,14 @@ mod tests {
         session.close();
         assert!(!session.can_inject_input());
         assert_eq!(session.tick(now + DEAD_AFTER * 2), WatchdogAction::Idle);
+    }
+
+    #[test]
+    fn pairing_code_is_six_digits() {
+        for _ in 0..10 {
+            let code = generate_pairing_code().unwrap();
+            assert_eq!(code.len(), 6);
+            assert!(code.chars().all(|c| c.is_ascii_digit()));
+        }
     }
 }
