@@ -542,30 +542,47 @@ async fn stream_video(
         }
     });
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(Frame, u8)>(1);
-    let (encoded_tx, mut encoded_rx) = tokio::sync::mpsc::channel::<Result<Encoded, String>>(1);
-    let encoder_task = tokio::spawn(async move {
-        while let Some((frame, quality)) = frame_rx.recv().await {
-            let (width, height, ts_us) = (frame.width, frame.height, frame.captured_at_us);
-            let result = tokio::task::spawn_blocking(move || frame.encode_jpeg(quality))
-                .await
-                .map_err(|e| format!("encoder task failed: {e}"))
-                .and_then(|r| r.map_err(|e| format!("JPEG encode failed: {e}")));
-            let out = result.map(|jpeg| Encoded {
-                width,
-                height,
-                ts_us,
-                jpeg,
-            });
-            if encoded_tx.send(out).await.is_err() {
-                break;
+    // Two JPEG workers keep 1080p60 fed: one encoder cannot always finish a
+    // frame inside the 16.7 ms budget, and the extra slot absorbs that jitter.
+    const ENCODER_WORKERS: usize = 2;
+    let (frame_tx, frame_rx) = tokio::sync::mpsc::channel::<(Frame, u8, u64)>(ENCODER_WORKERS);
+    let (encoded_tx, mut encoded_rx) =
+        tokio::sync::mpsc::channel::<(u64, Result<Encoded, String>)>(2);
+    let frame_rx = Arc::new(tokio::sync::Mutex::new(frame_rx));
+    let mut encoders = Vec::with_capacity(ENCODER_WORKERS);
+    for _ in 0..ENCODER_WORKERS {
+        let rx = Arc::clone(&frame_rx);
+        let tx = encoded_tx.clone();
+        encoders.push(tokio::spawn(async move {
+            loop {
+                let job = { rx.lock().await.recv().await };
+                let Some((frame, quality, seq)) = job else {
+                    break;
+                };
+                let (width, height, ts_us) = (frame.width, frame.height, frame.captured_at_us);
+                let result = tokio::task::spawn_blocking(move || frame.encode_jpeg(quality))
+                    .await
+                    .map_err(|e| format!("encoder task failed: {e}"))
+                    .and_then(|r| r.map_err(|e| format!("JPEG encode failed: {e}")));
+                let out = result.map(|jpeg| Encoded {
+                    width,
+                    height,
+                    ts_us,
+                    jpeg,
+                });
+                if tx.send((seq, out)).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        }));
+    }
+    drop(encoded_tx);
 
     let started = Instant::now();
     let mut frames = 0u64;
     let mut frame_id = 0u64;
+    let mut next_seq = 0u64;
+    let mut last_sent_seq = 0u64;
     let mut window_frames = 0u64;
     let mut window_started = started;
     let mut audio_frames = 0u64;
@@ -636,16 +653,26 @@ async fn stream_video(
             _ = video_timer.tick() => {
                 let maybe = capture.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let Some(frame) = maybe else { continue; };
-                if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _))) =
-                    frame_tx.try_send((frame, adapt.quality()))
+                let seq = next_seq;
+                next_seq += 1;
+                if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _, _))) =
+                    frame_tx.try_send((frame, adapt.quality(), seq))
                 {
                     *capture.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                 }
             }
             encoded = encoded_rx.recv() => {
                 let encoded = match encoded {
-                    Some(Ok(encoded)) => encoded,
-                    Some(Err(e)) => {
+                    Some((seq, Ok(encoded))) => {
+                        if seq <= last_sent_seq {
+                            // A second worker finished an older frame late; the newer
+                            // frame already went out, so stale output is dropped.
+                            continue;
+                        }
+                        last_sent_seq = seq;
+                        encoded
+                    }
+                    Some((_, Err(e))) => {
                         end_reason = e;
                         break 'session;
                     }
@@ -763,7 +790,9 @@ async fn stream_video(
     reader_task.abort();
     drop(frame_tx);
     drop(encoded_rx);
-    encoder_task.abort();
+    for encoder in encoders {
+        encoder.abort();
+    }
     capture.stop.store(true, Ordering::Relaxed);
     if capture.thread.join().is_err() {
         tracing::warn!("capture thread panicked");

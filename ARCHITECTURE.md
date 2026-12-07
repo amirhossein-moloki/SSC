@@ -27,7 +27,8 @@
 ```
 
 v1.0 media is JPEG-per-frame over one TLS/TCP stream; the WebView is both decoder and renderer
-(`winit` is not used). The v1.1 target separates control (TCP/TLS) from media (QUIC/TLS
+(`winit` is not used). The WebView keeps only the latest frame and re-polls immediately after a
+draw (8 ms idle backoff), so 60 fps arrivals are not serialized behind a fixed poll delay. The v1.1 target separates control (TCP/TLS) from media (QUIC/TLS
 datagrams) and moves video to hardware codecs and a GPU surface (§13).
 
 Both roles run the **same binary** (`ssc-app`, Tauri 2). A headless CLI (`ssc-cli`) exposes the
@@ -61,7 +62,10 @@ everything. No crate may depend on the Tauri app.
 - Global runtime: **tokio** (multi-threaded). Each network session = one task group.
 - **Capture thread:** OS threads (not tokio) — `scap` capture is blocking; push frames into a
   bounded channel (`tokio::sync::mpsc`, capacity 2, drop-oldest) to apply backpressure.
-- **Encoder:** runs on a small blocking pool (JPEG is CPU-bound); never on the tokio core threads.
+- **Encoder:** two JPEG workers on the small blocking pool (JPEG is CPU-bound) fed by a bounded
+  channel; never on the tokio core threads. Results carry a capture sequence and stale encodes
+  (`seq <= last_sent`) are dropped, so a slow older frame cannot overwrite a newer one
+  (60 fps at 1080p, `FPS_60_VALIDATION.md`).
 - **Input injection:** single dedicated host thread with a command queue — injection calls must be
   serialized and off the async runtime.
 - **Audio:** capture in OS callback → ring buffer → 20 ms framing task → Opus encode task; playback

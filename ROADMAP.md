@@ -285,7 +285,7 @@ dialogs, clear host/viewer workflows, honest states, keyboard/theme/responsive c
 - HEVC / AV1 codecs (explicitly outside Media v2).
 - Internet access: document Tailscale path and/or WebRTC (ADR-002 follow-up).
 - Unattended access with persistent credentials.
-- HDR / 4K / 60 fps.
+- HDR / 4K (60 fps is supported in v1.0 since 2026-12-07, `FPS_60_VALIDATION.md`).
 
 ---
 

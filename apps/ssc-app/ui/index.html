@@ -211,7 +211,7 @@
       .state[data-state="connecting"], .state[data-state="waiting"], .state[data-state="starting"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 55%, transparent); background: var(--warn-soft); }
 
       .stats { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); margin-top: var(--space-4); }
-      .stat { display: grid; gap: 1px; }
+      .stat { display: grid; gap: 1px; min-width: 0; }
       .stat dt { font-size: var(--text-xs); color: var(--muted); }
       .stat dd { margin: 0; font-size: var(--text-sm); font-weight: 600; font-variant-numeric: tabular-nums; }
 
@@ -246,7 +246,7 @@
         padding: 3px 12px; font-size: var(--text-xs); color: var(--text);
         font-variant-numeric: tabular-nums;
       }
-      body.hide-stats .stats { display: none; }
+      body.hide-stats .stats:not(.host-identity) { display: none; }
 
       /* ------------------------------------------------------ start screen */
       .start {
@@ -361,6 +361,7 @@
         .settings-nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); }
         .settings-nav button { white-space: nowrap; }
         .settings-head .hint { display: none; }
+        .host-identity { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-2) var(--space-4); }
       }
       @media (max-width: 620px) {
         .brand-text .sub { display: none; }
@@ -457,7 +458,7 @@
           <button id="host-disconnect">Disconnect viewer</button>
           <button id="host-block" class="danger">Block peer</button>
         </div>
-        <dl class="stats">
+        <dl class="stats host-identity">
           <div class="stat"><dt>Status</dt><dd><span class="status-line"><span id="host-state" class="state" data-state="idle">idle</span><span id="host-peer" class="hint"></span></span></dd></div>
           <div class="stat"><dt>Pairing code</dt><dd id="host-code" class="code" aria-live="polite">–</dd></div>
           <div class="stat"><dt>Address</dt><dd id="host-addr" class="mono">–</dd></div>
@@ -516,6 +517,7 @@
           <div class="stat"><dt>size</dt><dd id="viewer-size">–</dd></div>
           <div class="stat"><dt>frames</dt><dd id="viewer-frames">–</dd></div>
           <div class="stat"><dt>fps</dt><dd id="viewer-fps">–</dd></div>
+          <div class="stat"><dt>render</dt><dd id="viewer-render">–</dd></div>
           <div class="stat"><dt>rtt</dt><dd id="viewer-rtt">–</dd></div>
           <div class="stat"><dt>reconnects</dt><dd id="viewer-reconnects">–</dd></div>
           <div class="stat"><dt>quality</dt><dd id="viewer-quality">–</dd></div>

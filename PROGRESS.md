@@ -6,6 +6,18 @@
 
 ---
 
+## Snapshot — 2026-12-07 (60 fps video path)
+
+| Item | State |
+|---|---|
+| Phase | Video pipeline raised from the 30 fps default to a working 60 fps mode at 1920×1080; audio untouched (out of scope, no audio test or setting change). |
+| Root cause of the 30 fps ceiling | Default target was 30; with a 60 target the serial single JPEG worker held the host at ~56 fps, and the app viewer's fixed 16 ms poll capped draws near ~53 fps. Capture (82.5 fps arrival at a 60 request) and the network were not limiting. |
+| Change | Two parallel JPEG workers with sequence-tagged stale-frame dropping + bounded ingress (`apps/ssc-app/src/hosting.rs`); viewer pump re-polls immediately after a consumed frame and only backs off 8 ms when idle, with a new honest `render` (drawn) fps stat (`ui/main.ts`, `ui/index.html`). 15–60 fps remains selectable; 30 remains the default. |
+| Verification | 5-min runs on the real LAN address (single machine), fixed q70, adaptive off: 1080p30 = 30.0 fps, 28.9 Mbit/s, p50 27/p95 36 ms, ~0.76 cores; 1080p60 = 59.9 fps (host 60.0), 56.2 Mbit/s, p50 25/p95 30 ms, ~1.42 cores, 0 reconnects, RSS/handles flat (73–81 MB, 592–608). NVENC 0 % in every sample (app path is software JPEG; ADR-017 still Proposed). App viewer vs CLI host: received 52.3–54.7 fps, rendered 52.7–54.2 fps (render keeps pace; residual gap is the CLI host harness). Evidence: `out/release-validation/fps-*`, `FPS_60_VALIDATION.md`. |
+| Gates | `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (112 passed, 4 ignored), `tsc` — all PASS. 1080p30 regression clean. |
+| Git | Changes uncommitted; no commit/push (per instruction). Files: `hosting.rs`, `ui/main.ts`, `ui/index.html`, `ui/main.js` (build), docs `SPEC.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `PROGRESS.md`, new `FPS_60_VALIDATION.md`. |
+| Not covered | Two-machine app↔app at 60 fps (no second PC); 720p60 (capture is full-screen native, no resolution setting); q85@60 (encode-bound risk on slower CPUs); 30/60-min soaks (priority changed; 5-min only); adaptive-at-60 measured only logically, runs used fixed settings. |
+
 ## Snapshot — 2026-12-06 (session 6, UI/UX professionalization)
 
 | Item | State |
@@ -244,6 +256,18 @@ preview flows were exercised through the new dev harness (`node tools/ui-harness
 captured into `out/m11/` once the Browser surface returned. Remaining for M11: a packaged Tauri
 click-through and macOS/Linux + screen-reader/forced-colors passes (M11-T8/T9). No Rust code,
 commands, protocol, or security behavior changed.
+
+**Real-machine test fixes (2026-12-06, session 7):** the defects in
+`TEST_RESULTS_REAL_MACHINE.md` D1–D5 were fixed and re-verified on this machine:
+D1/D5 `index.html` (host identity separated from `hide-stats`, `.stat` min-width, 860 px
+auto-fit grid); D2 security text in `main.ts` + `settings.rs` `capabilities()` with a new unit
+test; D3 `AudioUnavailable` now continues video in `viewing.rs` and the CLI viewer; D4 the
+host-port field is no longer clobbered by the settings poller. Re-tests PASS (see report §20,
+`out/real-machine/`), plus a fresh hardware run: NVENC probe 120 frames p50 3.03 ms, T1
+DXGI+NVENC 163 fps with 0 copies (encoder util ≤64 %), matrix 4/4 OK, both bitstreams fully
+decoded by ffmpeg. A 600 s Host+CLI session (audio on) ran clean (11 641 frames, 0 reconnects,
+RSS 78–86 MB). One 176 s spontaneous "host stopped" did not reproduce and is recorded with D6
+as UNVERIFIED. Gates: fmt/clippy/test/tsc green; config restored; changes uncommitted.
 
 Next session (v1.0 track): attach a GitHub remote, let CI build the mac/linux artifacts, then
 run the two-machine LAN checklist (TESTING §5) on real hardware.

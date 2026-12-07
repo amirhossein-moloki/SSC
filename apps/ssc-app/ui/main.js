@@ -504,6 +504,7 @@ const remotePlaceholder = document.querySelector("#remote-placeholder");
 const viewerSizeEl = document.querySelector("#viewer-size");
 const viewerFramesEl = document.querySelector("#viewer-frames");
 const viewerFpsEl = document.querySelector("#viewer-fps");
+const viewerRenderEl = document.querySelector("#viewer-render");
 const viewerRttEl = document.querySelector("#viewer-rtt");
 const viewerReconnectsEl = document.querySelector("#viewer-reconnects");
 const viewerQualityEl = document.querySelector("#viewer-quality");
@@ -602,11 +603,15 @@ function stopRemotePump() {
     remoteCanvas.style.display = "none";
     remotePlaceholder.style.display = "inline";
     remotePlaceholder.textContent = "Not connected";
+    viewerRenderEl.textContent = "–";
 }
+let remoteDrawn = 0;
+let remoteDrawStart = performance.now();
 async function pullRemote(gen) {
     if (!remoteRunning || gen !== remoteGeneration) {
         return;
     }
+    let consumed = false;
     try {
         const response = await fetch(`${remoteBase}?t=${Date.now()}`, { cache: "no-store" });
         const seqHeader = response.headers.get("X-Frame-Seq");
@@ -623,6 +628,15 @@ async function pullRemote(gen) {
                 remoteLastSeq = seq;
                 remoteCanvas.style.display = "block";
                 remotePlaceholder.style.display = "none";
+                remoteDrawn += 1;
+                const drawNow = performance.now();
+                const drawElapsed = drawNow - remoteDrawStart;
+                if (drawElapsed >= 1000) {
+                    viewerRenderEl.textContent = `${((remoteDrawn * 1000) / drawElapsed).toFixed(1)} fps`;
+                    remoteDrawn = 0;
+                    remoteDrawStart = drawNow;
+                }
+                consumed = true;
             }
             bitmap.close();
         }
@@ -630,14 +644,19 @@ async function pullRemote(gen) {
     catch {
         // Transient while frames are not flowing yet.
     }
+    // A frame is already waiting in the latest-frame slot after a draw; only idle
+    // polling pays the backoff so 60 fps is not cut to ~50 by a fixed 16 ms wait.
     setTimeout(() => {
         void pullRemote(gen);
-    }, 16);
+    }, consumed ? 0 : 8);
 }
 function startRemotePump() {
     remoteRunning = true;
     remoteGeneration += 1;
     remoteLastSeq = 0;
+    remoteDrawn = 0;
+    remoteDrawStart = performance.now();
+    viewerRenderEl.textContent = "–";
     remotePlaceholder.style.display = "inline";
     remotePlaceholder.textContent = "Waiting for frames…";
     void pullRemote(remoteGeneration);
@@ -989,7 +1008,7 @@ function renderSecurity() {
     const rows = [
         ["Transport", "TLS 1.3 only (rustls). No plaintext mode exists, not even for debugging."],
         ["Pairing code", "6 digits, regenerated for every authorized session, held in memory, constant-time compare, never logged."],
-        ["Failed attempts", "Lockout after 5 failures: 30 s, escalating to 5 minutes per source IP."],
+        ["Failed attempts", "Lockout after 3 failures: 30 s, escalating to 5 minutes after 6 failures, per source IP."],
         ["Input gate", "Injection only while the session is authenticated; every teardown sends ReleaseAll."],
         ["Outbound network", "Only the host↔viewer session. No telemetry, analytics, or update endpoints."],
     ];
@@ -1112,7 +1131,7 @@ function applyLiveSettings(settings) {
     document.documentElement.dataset.theme = settings.general.theme;
     document.body.classList.toggle("hide-stats", !settings.display.show_stats);
     remoteFrame.classList.toggle("actual", settings.display.scaling === "actual");
-    if (!hostPort.disabled) {
+    if (!hostPort.disabled || document.activeElement !== hostPort) {
         hostPort.value = String(settings.network.host_port);
     }
 }

@@ -23,7 +23,7 @@ MVP target: personal use between a user's own devices (e.g. laptop → desktop n
 | # | Goal | Success metric (MVP) |
 |---|------|----------------------|
 | G1 | Useful interactive remote control over LAN | End-to-end video latency ≤ 150 ms on wired Gigabit LAN |
-| G2 | Smooth, readable image | ≥ 25 fps sustained at 1920×1080; adaptive quality, never freezes > 1 s |
+| G2 | Smooth, readable image | ≥ 25 fps sustained at 1920×1080 (30 fps default; 60 fps selectable — measured 59.9 fps, 2026-12-07); adaptive quality, never freezes > 1 s |
 | G3 | Usable audio | Host system audio audible on Viewer; A/V offset ≤ 80 ms; no drift > 20 ms/min |
 | G4 | Safe by default | Encrypted transport, pairing-code auth, lockout after repeated failures |
 | G5 | Works on all three desktop OSes | Full feature parity on Windows 10+, macOS 13+, Linux (X11; Wayland best-effort) |
@@ -52,7 +52,8 @@ Primary scenario:
 ### In scope (v1.0 — shipped baseline)
 - Role selection: **Host** or **Viewer** in one app.
 - Capture of the **primary monitor only**, native resolution.
-- Video streaming: JPEG-per-frame, adaptive quality/fps, 30 fps target.
+- Video streaming: JPEG-per-frame, adaptive quality/fps, 30 fps default target with 15–60 fps
+  selectable per session (`FPS_60_VALIDATION.md`).
 - Mouse and keyboard **control** from Viewer to Host (absolute mouse mapping).
 - **System audio** captured on Host and played on Viewer (per-OS support matrix in §7).
 - Pairing via 6-digit code + TLS with pinned self-signed certificate.
@@ -128,10 +129,10 @@ Anything not listed under "In scope" must not be built in v1.0 without a new ADR
 | # | Requirement | Target |
 |---|-------------|--------|
 | NFR-1 | End-to-end video latency (LAN, 1080p) | p95 ≤ 150 ms — **loopback verified** (38–102 ms); **two-machine Target** (never run) |
-| NFR-2 | Frame rate | 25–30 fps sustained; adaptive down to 15 fps under load — **loopback verified** |
+| NFR-2 | Frame rate | 15–60 fps selectable (30 default); adaptive floor 15 fps. Measured 2026-12-07: 30.0 fps @1080p30 and 59.9 fps @1080p60 for 5 min each, single machine, p95 capture→receive 36/30 ms (`FPS_60_VALIDATION.md`) |
 | NFR-3 | Video bitrate | 2–8 Mbps typical at 1080p (adaptive) — **not met by v1.0 JPEG** (measured 26–69 Mbit/s); hard **v1.1 acceptance criterion** |
 | NFR-4 | Audio | Opus 96 kbps CBR; A/V offset ≤ 80 ms; no drift > 20 ms/min — **stream skew verified**, presentation sync is v1.1 (ADR-023) |
-| NFR-5 | Host CPU (capture+encode, 1080p30) | ≤ 15% of a modern 4-core CPU — **Target; never instrumented** |
+| NFR-5 | Host CPU (capture+encode, 1080p30) | ≤ 15% of a modern 4-core CPU — **not met by v1.0 JPEG**: measured ~0.76 core at 1080p30 and ~1.42 cores at 1080p60 (2026-12-07, software JPEG, `FPS_60_VALIDATION.md`) |
 | NFR-6 | Startup time | ≤ 2 s to interactive window |
 | NFR-7 | Memory | ≤ 300 MB RSS both roles steady-state — **Target; never instrumented** |
 | NFR-8 | Security | TLS 1.3 + pinning + code auth; no telemetry, no cloud calls |
