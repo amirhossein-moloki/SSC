@@ -67,6 +67,8 @@ pub struct ViewerStats {
     pub av_skew_ms: Vec<f64>,
     /// `audio_buf_ms` samples from the 1 s perf reports (buffer stability).
     pub audio_buf_samples_ms: Vec<f64>,
+    /// The host reported AUDIO_UNAVAILABLE; the session continued video-only.
+    pub audio_unavailable: bool,
 }
 
 impl ViewerStats {
@@ -189,6 +191,8 @@ pub async fn connect(cfg: ConnectConfig) -> Result<(), Box<dyn std::error::Error
             stats.audio_fps(),
             stats.audio_kbit()
         );
+    } else if stats.audio_unavailable {
+        println!("audio: host reported AUDIO_UNAVAILABLE; video continued");
     } else {
         println!("audio: no frames received");
     }
@@ -629,11 +633,21 @@ async fn receive_loop(
                         break 'session AttemptEnd::HostLeft(goodbye.reason);
                     }
                     Message::Error(err) => {
-                        break 'session AttemptEnd::Fatal(format!(
-                            "host error [{}]: {}",
-                            err_code(&err.code),
-                            err.message
-                        ));
+                        if err.code == ssc_core::protocol::ErrorCode::AudioUnavailable {
+                            if !stats.audio_unavailable {
+                                eprintln!(
+                                    "audio unavailable: {}; video continues",
+                                    err.message
+                                );
+                                stats.audio_unavailable = true;
+                            }
+                        } else {
+                            break 'session AttemptEnd::Fatal(format!(
+                                "host error [{}]: {}",
+                                err_code(&err.code),
+                                err.message
+                            ));
+                        }
                     }
                     _ => {}
                 }

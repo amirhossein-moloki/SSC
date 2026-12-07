@@ -176,7 +176,7 @@ pub fn capabilities() -> Vec<Capability> {
             name: "Pairing".into(),
             value: "6-digit per-session code".into(),
             available: true,
-            note: "lockout 30 s after 5 failures, escalating to 5 min (ADR-005)".into(),
+            note: "lockout 30 s after 3 failures, escalating to 5 min after 6 (ADR-005)".into(),
         },
     ]
 }
@@ -426,5 +426,13 @@ mod tests {
             .expect("video");
         assert!(video.value.contains("JPEG"));
         assert!(!video.value.contains("H.264"));
+    }
+
+    #[test]
+    fn capabilities_match_the_three_failure_lockout() {
+        let caps = capabilities();
+        let pairing = caps.iter().find(|c| c.name == "Pairing").expect("pairing");
+        assert!(pairing.note.contains("3 failures"));
+        assert!(!pairing.note.contains("5 failures"));
     }
 }

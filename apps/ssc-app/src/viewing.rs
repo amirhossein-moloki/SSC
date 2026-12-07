@@ -528,15 +528,24 @@ async fn attempt(
                         break 'session AttemptEnd::HostLeft(goodbye.reason);
                     }
                     Message::Error(err) => {
-                        let message = if err.code == ErrorCode::CaptureLost {
-                            format!(
-                                "host lost screen capture ({}); ask the host to restart sharing",
-                                err.message
-                            )
+                        if err.code == ErrorCode::AudioUnavailable {
+                            update(shared, |s| {
+                                s.notice = Some(format!(
+                                    "audio unavailable: {}; video continues",
+                                    err.message
+                                ));
+                            });
                         } else {
-                            format!("host error: {}", err.message)
-                        };
-                        break 'session AttemptEnd::Fatal(message);
+                            let message = if err.code == ErrorCode::CaptureLost {
+                                format!(
+                                    "host lost screen capture ({}); ask the host to restart sharing",
+                                    err.message
+                                )
+                            } else {
+                                format!("host error: {}", err.message)
+                            };
+                            break 'session AttemptEnd::Fatal(message);
+                        }
                     }
                     _ => {}
                 }
