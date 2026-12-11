@@ -3904,7 +3904,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "if-addrs",
  "jpeg-encoder",
@@ -3914,6 +3914,7 @@ dependencies = [
  "ssc-capture",
  "ssc-core",
  "ssc-input",
+ "ssc-media-hw",
  "ssc-net",
  "tauri",
  "tauri-build",
@@ -3924,7 +3925,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "audiopus",
  "cpal",
@@ -3936,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-capture"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "jpeg-encoder",
  "scap",
@@ -3946,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "png",
@@ -3963,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "bincode",
  "serde",
@@ -3973,7 +3974,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-input"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "enigo",
  "ssc-core",
@@ -3981,7 +3982,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-media-hw"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cc",
  "thiserror 2.0.21",
@@ -3990,7 +3991,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-net"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "getrandom 0.3.4",
  "rcgen",

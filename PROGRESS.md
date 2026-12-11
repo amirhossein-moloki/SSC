@@ -6,6 +6,30 @@
 
 ---
 
+## Snapshot — 2026-12-07 (virtual LAN FPS drop diagnosis: stalled session)
+
+| Item | State |
+|---|---|
+| Phase | Diagnose low FPS on a two-machine virtual LAN (TAP-Windows V9 "Ethernet 2" 10.100.0.3/24 ↔ 10.100.0.4/24 via Arman VPN relay; host also on physical 1 Gbps Ethernet). |
+| What the live session showed (observed, this machine) | Not slow but **deadlocked**: host panel counters frozen at 741 video / 22813 audio frames across a 60 s window while a motion window ran (`ui/main.ts` polls reported the same values); displayed fps 1.9, quality 50 (floor), target fps 15 (floor). TCP Established 10.100.0.4:11235 → 10.100.0.3:47600, retransmits ≈1–2.4 %, app CPU ≈5 %. ICMP to the peer is blocked, so no ping/RTT measurement was possible. |
+| Diagnosis | Large (~150 KB) JPEG frames are not traversing the TAP/relay path (MTU black hole under tunnel encapsulation or relay bandwidth ≪ stream rate), and the host's single writer had no send deadline, so one blocked TLS write parked the whole session loop — no video, no watchdog, no timeouts. A second defect made it permanent: viewer render fps collapsed to ~2 with a static-mostly screen, which the old adaptive rule (`render_fps < fps*0.8`) read as congestion and pinned quality/fps to the floor. |
+| Change (uncommitted) | (1) `send_bounded` (10 s) on every host and viewer session write, viewer `INBOUND_SILENCE` (10 s) ends the attempt with a reason, Goodbye gets a 1 s timeout — a stalled peer now yields a visible error and reconnect instead of a freeze (`apps/ssc-app/src/hosting.rs`, `apps/ssc-app/src/viewing.rs`). (2) Host measures frame availability per report window and `AdaptiveEncoder::on_report` takes it as a third input; low availability returns "steady (low screen activity)" and never degrades (`crates/ssc-net/src/adapt.rs`, wired in `crates/ssc-cli/src/host.rs`). ARCHITECTURE §3 updated. |
+| Verification | `cargo fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` — PASS (114 passed, 0 failed). Release rebuilt: `cargo tauri build` → MSI 4.44 MiB, NSIS 3.08 MiB. Portable r2 package: `dist/SSC-1.0.0-portable-r2/`, zip SHA-256 `90B0A68A46D3040706276E58C0FFFFC83257CF51B310FF4DEBEB28D08DF576A4`; NSIS SHA-256 `47290EDD852FCA526E441672593135D8BFCB38E2D86AA6D327D6121CB923FA78`; MSI SHA-256 `88A4156819119B72141E145F2BDBFC423C9366FEB87ED906C255DE06DEBC2F98`. |
+| Not verified | The live session was **not** re-run: the user's running portable exe still locks `dist/SSC-1.0.0-portable/ssc-app.exe`, so the new binary is only in `-r2`/installers. Actual virtual-LAN throughput, relay mode and per-path MTU are UNVERIFIED; an MTU 1280 experiment on "Ethernet 2" is proposed but not applied (out-of-repo system change, needs approval). JPEG/TCP at the QoS a relay-class virtual LAN can carry may remain below 30 fps regardless — the H.264 and QUIC paths are ADR-017/ADR-018 (Proposed). |
+| Version / artifacts (1.0.1) | Workspace + `tauri.conf.json` + README bumped to **1.0.1**. Gates re-run after the bump: fmt/clippy/tests PASS. `cargo tauri build` → `dist` equivalents: NSIS `SSC_1.0.1_x64-setup.exe` SHA-256 `c7914378…94f881d`, MSI `SSC_1.0.1_x64_en-US.msi` SHA-256 `cc236221…256e33`. Portable folder `dist/SSC-1.0.1-portable/` (exe FileVersion 1.0.1, cli, README with 1.0.1 changes) zipped as `dist/SSC-1.0.1-portable-win64.zip` SHA-256 `1ac2b4e8…45eb320`. Smoke test launched the portable exe, window title "SSC", then closed it. |
+| Git | These changes plus the 1.0.1/setup builds are uncommitted; no push. |
+
+## Snapshot — 2026-12-07 (virtual LAN address display + portable build)
+
+| Item | State |
+|---|---|
+| Phase | Hosts on a virtual LAN (VPN adapter) must see the virtual adapter's address; portable (no-install) Windows build produced. |
+| Change | `hosting::local_ipv4s` now starts from the default-route address and then appends every other non-loopback IPv4 interface (via `settings::interfaces`), so the host panel lists all usable addresses with the port, e.g. `10.100.0.2:47600 · 192.168.100.11:47600`. Listener bind is unchanged (`auto` = 0.0.0.0, i.e. all interfaces). Unit test asserts uniqueness and no loopback. |
+| Verification (2026-12-07, this machine) | Adapters: `Ethernet 2` = 10.100.0.2/24 (virtual), `Ethernet` = 192.168.100.11/24. App host started via UI; panel showed both addresses with port. `ssc-cli connect 10.100.0.2:47600` completed TLS 1.3/TOFU handshake and received 289 frames in 15 s, 0 reconnects (evidence `out/release-validation/vlan-check-viewer.txt`). Same-host connection: a second physical machine over the virtual LAN and Windows Firewall behavior remain UNVERIFIED. |
+| Gates | `cargo fmt`, `clippy -D warnings`, `cargo test --workspace` — PASS. |
+| Portable | `dist/SSC-1.0.0-portable/` (`ssc-app.exe` rebuilt from this tree, `ssc-cli.exe`, `README.txt`); `dist/SSC-1.0.0-portable-win64.zip` SHA-256 `15ADDB2D81C19B85FB680E550BEBB88E7C5BB90B573A50EBA092295D5ADED1F0`; smoke test launched a window titled "SSC". Settings/identity stay in `%APPDATA%\com.ssc.desktop`. |
+| Git | These changes are uncommitted; no push. |
+
 ## Snapshot — 2026-12-07 (60 fps video path)
 
 | Item | State |

@@ -13,21 +13,40 @@ use std::time::{Duration, Instant};
 
 use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{
-    AudioFrame, ErrorCode, ErrorMsg, Goodbye, InputBatch, InputEvent, Message, PerfAdjust, Ping,
-    Pong, VideoFrame,
+    negotiate, AudioFrame, ErrorCode, ErrorMsg, Goodbye, InputBatch, InputEvent, MediaSelect,
+    MediaSwitch, Message, PerfAdjust, Ping, Pong, VideoFrame, VideoFrameV2, VideoCodec,
+    MEDIA_PROTOCOL_VERSION,
 };
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
 use ssc_net::session::{
-    generate_pairing_code, host_handshake, read_message, write_message, HostInfo, Lockout, Session,
-    WatchdogAction,
+    generate_pairing_code, host_handshake, host_media_handshake, host_media_switch, read_message,
+    write_message, HostInfo, Lockout, Session, WatchdogAction,
 };
 use ssc_net::tls;
 use tokio::net::TcpListener;
 
 use crate::current_platform;
 use crate::settings::{host_bind_addr, HostConfig};
+
+/// A viewer that stops consuming leaves every write blocked forever, freezing
+/// video and audio with no way for the watchdog to run; bound the wait.
+const SEND_STALL: Duration = Duration::from_secs(10);
+
+async fn send_bounded<W>(writer: &mut W, message: &Message) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(SEND_STALL, write_message(writer, message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "stream send stalled {} s — viewer stopped consuming",
+            SEND_STALL.as_secs()
+        )),
+    }
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct HostSnapshot {
@@ -50,6 +69,10 @@ pub struct HostSnapshot {
     /// Encoded system-audio frames sent this session (M5-T6).
     pub audio_frames: u64,
     pub audio_active: bool,
+    /// Video wire codec and hardware flag of the live session (ADR-026);
+    /// honest runtime facts only, never capability claims (AGENTS §13).
+    pub video_codec: String,
+    pub hw_encode: bool,
 }
 
 pub struct HostShared {
@@ -177,8 +200,10 @@ pub fn start(
     Ok(initial)
 }
 
-/// Asking the OS to route to a link-local address yields the primary LAN IPv4
-/// without sending any packet (`connect` on UDP only selects a route).
+/// Every non-loopback IPv4 interface, default-route address first. The route
+/// trick (`connect` on UDP only selects a route) covers the primary LAN;
+/// enumerating interfaces adds virtual adapters such as a VPN/LAN bridge whose
+/// address is what the viewer must type.
 fn local_ipv4s() -> Vec<std::net::IpAddr> {
     let mut out = Vec::new();
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
@@ -187,6 +212,16 @@ fn local_ipv4s() -> Vec<std::net::IpAddr> {
                 if !addr.ip().is_unspecified() {
                     out.push(addr.ip());
                 }
+            }
+        }
+    }
+    for iface in crate::settings::interfaces() {
+        if iface.loopback || iface.ipv6 {
+            continue;
+        }
+        if let Ok(ip) = iface.ip.parse::<std::net::IpAddr>() {
+            if !out.contains(&ip) {
+                out.push(ip);
             }
         }
     }
@@ -390,17 +425,128 @@ async fn session(
         s.quality = None;
         s.target_fps = None;
         s.control_active = false;
+        s.video_codec = "jpeg".into();
+        s.hw_encode = false;
     });
 
+    // Optional media negotiation (ADR-024): new viewers announce `MediaCaps`
+    // right after authentication; v1 viewers send nothing, so the read is
+    // time-boxed and the session falls back to exact v1.0 JPEG semantics.
+    let media = negotiate_with_viewer(&mut stream, first.width, first.height, fps, shared).await;
     let input = build_injector(first.width, first.height, config, shared);
     let audio = if viewer.wants_audio {
         start_audio(config, shared, &mut stream).await
     } else {
         None
     };
-    stream_video(stream, source, first, input, audio, config, shared)
+    stream_video(stream, source, Some(first), media, input, audio, config, shared)
         .await
         .map(SessionOutcome::AuthorizedSession)
+}
+
+/// What the host streams after the (optional) media handshake.
+enum MediaMode {
+    /// v1 viewer: no media messages were exchanged; behave exactly like v1.0.
+    V1Jpeg,
+    /// Negotiated JPEG (media handshake happened).
+    Jpeg(MediaSelect),
+    /// Negotiated H.264 with the accelerated encoder running.
+    H264(MediaSelect, crate::media_host::MediaRx),
+    /// Demotion was announced but the viewer refused it; nothing to stream.
+    Dead,
+}
+
+impl MediaMode {
+    fn codec_label(&self) -> (&'static str, bool) {
+        match self {
+            MediaMode::V1Jpeg | MediaMode::Jpeg(_) => ("jpeg", false),
+            MediaMode::H264(_, _) => ("h264", true),
+        }
+    }
+}
+
+async fn negotiate_with_viewer(
+    stream: &mut tls::HostStream,
+    width: u32,
+    height: u32,
+    fps: u32,
+    shared: &Arc<HostShared>,
+) -> MediaMode {
+    let viewer_caps = match tokio::time::timeout(
+        Duration::from_secs(1),
+        read_message(stream),
+    )
+    .await
+    {
+        Ok(Ok(Message::MediaCaps(caps))) => Some(caps),
+        // v1 peer, timeout, or a dead connection the session loop will surface.
+        _ => None,
+    };
+    let Some(viewer_caps) = viewer_caps else {
+        return MediaMode::V1Jpeg;
+    };
+    let host_caps = crate::media_host::host_caps(width, height, fps);
+    let selected = negotiate(&host_caps, &viewer_caps);
+    let (codec, hw) = (selected.codec, host_caps.hw_encode);
+    if write_message(stream, &Message::MediaSelect(selected.clone()))
+        .await
+        .is_err()
+    {
+        return MediaMode::V1Jpeg; // connection is dying; the loop reports it
+    }
+    update(shared, |s| {
+        s.video_codec = match codec {
+            VideoCodec::H264 => "h264".into(),
+            VideoCodec::Jpeg => "jpeg".into(),
+        };
+        s.hw_encode = hw && codec == VideoCodec::H264;
+    });
+    tracing::info!(reason = %selected.reason, "media negotiated");
+    match codec {
+        VideoCodec::H264 => match crate::media_host::spawn_encoder(u32::from(selected.fps.max(1))) {
+            Ok(rx) => MediaMode::H264(selected, rx),
+            Err(e) => demote_to_jpeg(stream, &selected, e, shared).await,
+        },
+        VideoCodec::Jpeg => MediaMode::Jpeg(selected),
+    }
+}
+
+/// Runtime or startup demotion: announce the JPEG selection and require the
+/// viewer's acceptance (ADR-024) before the JPEG pipeline takes over.
+async fn demote_to_jpeg(
+    stream: &mut tls::HostStream,
+    selected: &MediaSelect,
+    cause: String,
+    shared: &Arc<HostShared>,
+) -> MediaMode {
+    tracing::warn!(cause = %cause, "demoting session to JPEG");
+    let jpeg = jpeg_fallback_select(selected, &cause);
+    let switch = MediaSwitch {
+        protocol_version: MEDIA_PROTOCOL_VERSION,
+        select: jpeg.clone(),
+        reason: cause,
+    };
+    match tokio::time::timeout(Duration::from_secs(2), host_media_switch(stream, &switch)).await {
+        Ok(Ok(ack)) if ack.accepted => {
+            update(shared, |s| {
+                s.video_codec = "jpeg".into();
+                s.hw_encode = false;
+            });
+            MediaMode::Jpeg(jpeg)
+        }
+        _ => {
+            tracing::warn!("viewer did not accept the JPEG switch; ending session");
+            let _ = send_bounded(
+                stream,
+                &Message::Error(ErrorMsg {
+                    code: ErrorCode::Protocol,
+                    message: "hardware encoder lost and viewer rejected the JPEG switch".into(),
+                }),
+            )
+            .await;
+            MediaMode::Dead
+        }
+    }
 }
 
 /// `SSC_AUDIO=off|mock` overrides the real loopback backend for scripted tests.
@@ -503,19 +649,46 @@ fn format_auth_rejection(attempts_left: u8, lockout_ms: u64) -> String {
 async fn stream_video(
     stream: tls::HostStream,
     source: Box<dyn CaptureSource>,
-    first: Frame,
+    first: Option<Frame>,
+    media: MediaMode,
     mut input: Option<InjectorHandle>,
     mut audio: Option<ssc_audio::AudioHandle>,
     config: &HostConfig,
     shared: &Arc<HostShared>,
 ) -> Result<String, String> {
-    let capture = spawn_capture(source, first);
+    let (selected, mut media_rx) = match media {
+        MediaMode::Dead => {
+            return Err("media demotion was rejected by the viewer".into());
+        }
+        MediaMode::V1Jpeg => (None, None),
+        MediaMode::Jpeg(sel) => (Some(sel), None),
+        MediaMode::H264(sel, rx) => (Some(sel), Some(rx)),
+    };
+    let h264_active = media_rx.is_some();
+    // The accelerated path does not consume the WGC source; keep it warm so a
+    // mid-session demotion can switch to JPEG without a cold start.
+    let mut pending_capture: Option<(Box<dyn CaptureSource>, Frame)> = None;
+    let mut capture = if h264_active {
+        pending_capture = Some((source, first.expect("first frame present")));
+        None
+    } else {
+        Some(spawn_capture(source, first.expect("first frame present")))
+    };
+    let mut jpeg_active = !h264_active;
+    let media_dims = media_rx
+        .as_ref()
+        .map_or((0u32, 0u32), |m| (m.width, m.height));
+    let media_dead = media_rx.as_ref().map(|m| Arc::clone(&m.dead));
+    let media_reason = media_rx.as_ref().map(|m| Arc::clone(&m.death_reason));
     let (reader, mut writer) = tokio::io::split(stream);
     let mut session = Session::authenticated(Instant::now());
+    let negotiated_fps = selected
+        .as_ref()
+        .map_or(u32::from(config.fps), |s| u32::from(s.fps.max(1)));
     let mut adapt = if config.adaptive {
-        AdaptiveEncoder::new_with(config.fps, config.quality)
+        AdaptiveEncoder::new_with(negotiated_fps, config.quality)
     } else {
-        AdaptiveEncoder::fixed(config.fps, config.quality)
+        AdaptiveEncoder::fixed(negotiated_fps, config.quality)
     };
     let session_limit = if config.session_limit_min == 0 {
         None
@@ -525,6 +698,7 @@ async fn stream_video(
         ))
     };
     let mut last_fps = adapt.fps();
+    let mut demotion: Option<MediaDemotion> = None;
     let mut video_timer =
         tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(last_fps)));
     video_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -584,9 +758,11 @@ async fn stream_video(
     let mut next_seq = 0u64;
     let mut last_sent_seq = 0u64;
     let mut window_frames = 0u64;
+    let mut available_frames = 0u64;
+    let mut available_fps = 0.0f32;
     let mut window_started = started;
     let mut audio_frames = 0u64;
-    let mut end_reason = String::from("host closed the session");
+    let end_reason: String;
 
     'session: loop {
         tokio::select! {
@@ -605,7 +781,13 @@ async fn stream_video(
                 session.observe_inbound(Instant::now());
                 match message {
                     Message::PerfReport(report) => {
-                        let adjust = adapt.on_report(report.rtt_ms, report.render_fps);
+                        if !jpeg_active {
+                            // H.264 runs at a fixed bitrate/fps; the report only
+                            // feeds RTT statistics (adaptive JPEG is not applied).
+                            continue;
+                        }
+                        let adjust =
+                            adapt.on_report(report.rtt_ms, report.render_fps, available_fps);
                         if adjust.target_fps != last_fps {
                             last_fps = adjust.target_fps;
                             video_timer = tokio::time::interval(Duration::from_micros(
@@ -616,17 +798,21 @@ async fn stream_video(
                             );
                         }
                         publish_adjust(shared, &adjust);
-                        if write_message(&mut writer, &Message::PerfAdjust(adjust)).await.is_err() {
-                            end_reason = String::from("viewer went away while adjusting");
+                        if let Err(e) =
+                            send_bounded(&mut writer, &Message::PerfAdjust(adjust)).await
+                        {
+                            end_reason = e;
                             break 'session;
                         }
                     }
                     Message::Ping(ping) => {
-                        if write_message(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
-                            .await
-                            .is_err()
+                        if let Err(e) = send_bounded(
+                            &mut writer,
+                            &Message::Pong(Pong { ts_us: ping.ts_us }),
+                        )
+                        .await
                         {
-                            end_reason = String::from("viewer went away on ping");
+                            end_reason = e;
                             break 'session;
                         }
                     }
@@ -643,6 +829,34 @@ async fn stream_video(
                         end_reason = format!("viewer left: {}", goodbye.reason);
                         break 'session;
                     }
+                    Message::MediaSwitchAck(ack) => {
+                        if let MediaDemotion::Pending(jpeg, _) = demotion.take() {
+                            if ack.accepted {
+                                let (source, first) = pending_capture
+                                    .take()
+                                    .expect("pending capture present for demotion");
+                                capture = Some(spawn_capture(source, first));
+                                jpeg_active = true;
+                                last_fps = jpeg.fps.max(1);
+                                video_timer = tokio::time::interval(Duration::from_micros(
+                                    1_000_000 / u64::from(last_fps),
+                                ));
+                                video_timer
+                                    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                update(shared, |s| {
+                                    s.video_codec = "jpeg".into();
+                                    s.hw_encode = false;
+                                });
+                                tracing::info!("session demoted to the JPEG path");
+                            } else {
+                                end_reason = format!(
+                                    "viewer rejected the JPEG switch: {}",
+                                    ack.reason
+                                );
+                                break 'session;
+                            }
+                        }
+                    }
                     Message::Error(err) => {
                         end_reason = format!("viewer reported an error: {}", err.message);
                         break 'session;
@@ -651,8 +865,11 @@ async fn stream_video(
                 }
             }
             _ = video_timer.tick() => {
+                if !jpeg_active { continue; }
+                let Some(capture) = capture.as_ref() else { continue; };
                 let maybe = capture.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let Some(frame) = maybe else { continue; };
+                available_frames += 1;
                 let seq = next_seq;
                 next_seq += 1;
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _, _))) =
@@ -691,9 +908,36 @@ async fn stream_video(
                     height: encoded.height as u16,
                     jpeg: encoded.jpeg,
                 });
-                if write_message(&mut writer, &message).await.is_err() {
-                    end_reason = String::from("write failed (viewer disconnected)");
+                if let Err(e) = send_bounded(&mut writer, &message).await {
+                    end_reason = e;
                     break 'session;
+                }
+            }
+            packet = async {
+                match media_rx.as_mut() {
+                    Some(rx) => rx.packets.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match packet {
+                    Some(pkt) => {
+                        frame_id += 1;
+                        frames += 1;
+                        window_frames += 1;
+                        let message = Message::VideoFrameV2(VideoFrameV2 {
+                            frame_id,
+                            capture_ts_us: pkt.ts_us,
+                            width: media_dims.0 as u16,
+                            height: media_dims.1 as u16,
+                            codec: VideoCodec::H264,
+                            payload: pkt.data,
+                        });
+                        if let Err(e) = send_bounded(&mut writer, &message).await {
+                            end_reason = e;
+                            break 'session;
+                        }
+                    }
+                    None => media_rx = None, // encoder thread exited; watchdog demotes
                 }
             }
             item = async {
@@ -714,8 +958,8 @@ async fn stream_video(
                     ts_us: item.capture_ts_us,
                     opus: item.bytes,
                 });
-                if write_message(&mut writer, &message).await.is_err() {
-                    end_reason = String::from("write failed (viewer disconnected)");
+                if let Err(e) = send_bounded(&mut writer, &message).await {
+                    end_reason = e;
                     break 'session;
                 }
             }
@@ -737,8 +981,12 @@ async fn stream_video(
                     end_reason = String::from("host disconnected the viewer");
                     break 'session;
                 }
-                if capture.dead.load(Ordering::SeqCst) {
-                    let _ = write_message(
+                if jpeg_active
+                    && capture
+                        .as_ref()
+                        .is_some_and(|c| c.dead.load(Ordering::SeqCst))
+                {
+                    let _ = send_bounded(
                         &mut writer,
                         &Message::Error(ErrorMsg {
                             code: ErrorCode::CaptureLost,
@@ -749,10 +997,45 @@ async fn stream_video(
                     end_reason = String::from("capture lost");
                     break 'session;
                 }
+                if let (Some(dead), None, Some(selected)) =
+                    (media_dead.as_ref(), demotion.as_ref(), selected.as_ref())
+                {
+                    if dead.load(Ordering::SeqCst) {
+                        let cause = media_reason
+                            .as_ref()
+                            .and_then(|r| {
+                                r.lock().unwrap_or_else(PoisonError::into_inner).clone()
+                            })
+                            .unwrap_or_else(|| "hardware encoder lost".into());
+                        tracing::warn!(cause = %cause, "demoting live session to JPEG");
+                        let jpeg = jpeg_fallback_select(selected, &cause);
+                        let switch = MediaSwitch {
+                            protocol_version: MEDIA_PROTOCOL_VERSION,
+                            select: jpeg.clone(),
+                            reason: cause,
+                        };
+                        if let Err(e) = send_bounded(&mut writer, &Message::MediaSwitch(switch))
+                            .await
+                        {
+                            end_reason = e;
+                            break 'session;
+                        }
+                        demotion = Some(MediaDemotion::Pending(jpeg, Instant::now()));
+                        media_rx = None; // the encoder thread exits once the queue closes
+                    }
+                }
+                if let Some(MediaDemotion::Pending(_, started)) = demotion.as_ref() {
+                    if started.elapsed() > Duration::from_secs(2) {
+                        end_reason = String::from("viewer did not answer the JPEG switch");
+                        break 'session;
+                    }
+                }
                 let window = window_started.elapsed().as_secs_f64();
                 if window >= 1.0 {
                     let fps = window_frames as f64 / window;
+                    available_fps = (available_frames as f64 / window) as f32;
                     window_frames = 0;
+                    available_frames = 0;
                     window_started = Instant::now();
                     update(shared, |s| {
                         s.frames = frames;
@@ -768,7 +1051,8 @@ async fn stream_video(
                         let ping = Message::Ping(Ping {
                             ts_us: ssc_capture::now_us(),
                         });
-                        if write_message(&mut writer, &ping).await.is_err() {
+                        if let Err(e) = send_bounded(&mut writer, &ping).await {
+                            end_reason = e;
                             break 'session;
                         }
                     }
@@ -778,11 +1062,14 @@ async fn stream_video(
         }
     }
 
-    let _ = write_message(
-        &mut writer,
-        &Message::Goodbye(Goodbye {
-            reason: end_reason.clone(),
-        }),
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        write_message(
+            &mut writer,
+            &Message::Goodbye(Goodbye {
+                reason: end_reason.clone(),
+            }),
+        ),
     )
     .await;
     drop(writer);
@@ -793,9 +1080,11 @@ async fn stream_video(
     for encoder in encoders {
         encoder.abort();
     }
-    capture.stop.store(true, Ordering::Relaxed);
-    if capture.thread.join().is_err() {
-        tracing::warn!("capture thread panicked");
+    if let Some(capture) = capture.take() {
+        capture.stop.store(true, Ordering::Relaxed);
+        if capture.thread.join().is_err() {
+            tracing::warn!("capture thread panicked");
+        }
     }
     if let Some(mut injector) = input.take() {
         // Teardown releases every held key/button (ADR-008).
@@ -835,6 +1124,25 @@ struct Encoded {
     height: u32,
     ts_us: u64,
     jpeg: Vec<u8>,
+}
+
+/// Mid-session demotion state for the accelerated path (ADR-026 §8).
+enum MediaDemotion {
+    Pending(MediaSelect, Instant),
+}
+
+/// Builds the JPEG reselection allowed by the negotiated H.264 bundle
+/// (`selection_is_allowed` permits only demotions, ADR-024).
+fn jpeg_fallback_select(selected: &MediaSelect, cause: &str) -> MediaSelect {
+    MediaSelect {
+        codec: VideoCodec::Jpeg,
+        h264_profile: None,
+        pixel_format: ssc_core::protocol::PixelFormat::Bgra,
+        media_features: 0,
+        copy_tier: ssc_core::protocol::CopyTier::T0,
+        reason: format!("JPEG fallback ({cause})"),
+        ..selected.clone()
+    }
 }
 
 struct CaptureHandle {
@@ -924,6 +1232,18 @@ mod tests {
             first_ts_us: 7,
             events,
         }
+    }
+
+    #[test]
+    fn local_ipv4s_are_unique_non_loopback_ipv4() {
+        let ips = local_ipv4s();
+        for ip in &ips {
+            assert!(ip.is_ipv4(), "{ip} is not IPv4");
+            assert!(!ip.is_loopback(), "{ip} is loopback");
+        }
+        let mut deduped = ips.clone();
+        deduped.dedup();
+        assert_eq!(ips, deduped, "duplicate addresses in {ips:?}");
     }
 
     #[test]

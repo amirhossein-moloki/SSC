@@ -18,6 +18,7 @@ use ssc_core::settings::{AppSettings, ApplyTiming, LogLevel};
 use tauri::Manager;
 
 mod hosting;
+mod media_host;
 mod settings;
 mod viewing;
 

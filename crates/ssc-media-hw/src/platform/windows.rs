@@ -214,8 +214,7 @@ impl NvencEncoder {
         &mut self,
         nv12: &[u8],
         out: &mut [u8],
-    ) -> Result<EncodedPacket, MediaError> {
-        if nv12.len() < self.nv12_len() {
+    ) -> Result<EncodedPacket, MediaError> {        if nv12.len() < self.nv12_len() {
             return Err(MediaError::InvalidInput(format!(
                 "NV12 buffer {} bytes, need {}",
                 nv12.len(),
@@ -252,6 +251,17 @@ impl NvencEncoder {
             timestamp: pts,
             is_keyframe_hint: pts == 0,
         })
+    }
+
+    /// Encode one duplicated desktop frame without exposing D3D11 types to
+    /// callers outside this crate (Tier T1: the encoder reads the surface on
+    /// the GPU).
+    pub fn encode_surface(
+        &mut self,
+        frame: &SurfaceFrame,
+        out: &mut [u8],
+    ) -> Result<EncodedPacket, MediaError> {
+        self.encode_texture(&frame.texture, out)
     }
 
     /// Encode a BGRA D3D11 texture without a CPU copy (Tier T1): NVENC reads

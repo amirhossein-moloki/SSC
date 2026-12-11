@@ -65,7 +65,12 @@ impl AdaptiveEncoder {
     }
 
     /// Applies one viewer report and returns the settings to send back.
-    pub fn on_report(&mut self, rtt_ms: f32, render_fps: f32) -> PerfAdjust {
+    ///
+    /// `available_fps` is how many captured frames the host had to send in the
+    /// report window. A static desktop yields almost none, and a viewer cannot
+    /// render frames that were never produced, so low render fps with low
+    /// availability says nothing about congestion and must not degrade.
+    pub fn on_report(&mut self, rtt_ms: f32, render_fps: f32, available_fps: f32) -> PerfAdjust {
         if !self.adaptive {
             return PerfAdjust {
                 target_fps: self.fps,
@@ -73,8 +78,19 @@ impl AdaptiveEncoder {
                 note: "adaptive off (fixed quality and fps)".into(),
             };
         }
-        let bad = rtt_ms > BAD_RTT_MS || render_fps < f32::from(self.fps) * 0.8;
-        let good = rtt_ms < GOOD_RTT_MS && render_fps >= f32::from(self.fps) * 0.9;
+        let low_motion = available_fps < f32::from(self.fps) * 0.5;
+        let expected = f32::from(self.fps).min(available_fps.max(1.0));
+        let bad = rtt_ms > BAD_RTT_MS || (!low_motion && render_fps < expected * 0.8);
+        let good = !low_motion && rtt_ms < GOOD_RTT_MS && render_fps >= expected * 0.9;
+
+        if low_motion {
+            self.good_streak = 0;
+            return PerfAdjust {
+                target_fps: self.fps,
+                jpeg_quality: self.quality,
+                note: "steady (low screen activity)".into(),
+            };
+        }
 
         let note = if bad {
             self.good_streak = 0;
@@ -122,28 +138,37 @@ mod tests {
     #[test]
     fn degrades_quality_before_fps() {
         let mut adaptive = AdaptiveEncoder::new(30);
-        assert_eq!(adaptive.on_report(200.0, 30.0).jpeg_quality, 60);
-        assert_eq!(adaptive.on_report(200.0, 30.0).jpeg_quality, 50);
-        let adjust = adaptive.on_report(200.0, 30.0);
+        assert_eq!(adaptive.on_report(200.0, 30.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(200.0, 30.0, 30.0).jpeg_quality, 50);
+        let adjust = adaptive.on_report(200.0, 30.0, 30.0);
         assert_eq!(adjust.jpeg_quality, 50);
         assert_eq!(adjust.target_fps, 25);
 
         for _ in 0..10 {
-            adaptive.on_report(500.0, 1.0);
+            adaptive.on_report(500.0, 1.0, 30.0);
         }
         assert_eq!(adaptive.fps(), MIN_FPS);
         assert_eq!(adaptive.quality(), MIN_QUALITY);
     }
 
     #[test]
+    fn static_screen_does_not_trigger_degradation() {
+        let mut adaptive = AdaptiveEncoder::new(30);
+        let adjust = adaptive.on_report(20.0, 2.0, 2.0);
+        assert_eq!(adjust.jpeg_quality, 70);
+        assert_eq!(adjust.target_fps, 30);
+        assert!(adjust.note.contains("low screen activity"));
+    }
+
+    #[test]
     fn recovers_quality_after_three_good_reports() {
         let mut adaptive = AdaptiveEncoder::new(30);
-        adaptive.on_report(200.0, 10.0); // quality 60
+        adaptive.on_report(200.0, 10.0, 30.0); // quality 60
         assert_eq!(adaptive.quality(), 60);
 
-        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 60);
-        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 60);
-        assert_eq!(adaptive.on_report(20.0, 30.0).jpeg_quality, 65);
+        assert_eq!(adaptive.on_report(20.0, 30.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(20.0, 30.0, 30.0).jpeg_quality, 60);
+        assert_eq!(adaptive.on_report(20.0, 30.0, 30.0).jpeg_quality, 65);
         assert_eq!(adaptive.fps(), 30);
     }
 
@@ -151,7 +176,7 @@ mod tests {
     fn never_exceeds_ceiling() {
         let mut adaptive = AdaptiveEncoder::new(30);
         for _ in 0..50 {
-            adaptive.on_report(10.0, 30.0);
+            adaptive.on_report(10.0, 30.0, 30.0);
         }
         assert_eq!(adaptive.quality(), MAX_QUALITY);
         assert_eq!(adaptive.fps(), 30);
@@ -169,7 +194,7 @@ mod tests {
         assert_eq!(adaptive.quality(), 65);
         assert_eq!(adaptive.fps(), 40);
         for _ in 0..10 {
-            let adjust = adaptive.on_report(500.0, 1.0);
+            let adjust = adaptive.on_report(500.0, 1.0, 30.0);
             assert_eq!(adjust.jpeg_quality, 65);
             assert_eq!(adjust.target_fps, 40);
         }

@@ -14,6 +14,7 @@ ssc-core = { path = "../../crates/ssc-core" }
 ssc-net = { path = "../../crates/ssc-net" }
 ssc-input = { path = "../../crates/ssc-input" }
 ssc-audio = { path = "../../crates/ssc-audio" }
+ssc-media-hw = { path = "../../crates/ssc-media-hw" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { workspace = true }
 jpeg-encoder = "0.6"

@@ -66,6 +66,13 @@ everything. No crate may depend on the Tauri app.
   channel; never on the tokio core threads. Results carry a capture sequence and stale encodes
   (`seq <= last_sent`) are dropped, so a slow older frame cannot overwrite a newer one
   (60 fps at 1080p, `FPS_60_VALIDATION.md`).
+- **Send deadline / liveness:** every session write (media, control, Ping/Pong, `PerfAdjust`) is
+  bounded by a 10 s timeout on both roles. A peer that stops consuming (blocked TLS/TCP write on a
+  constrained virtual LAN) ends the attempt with a visible reason instead of freezing the session
+  forever; the viewer likewise ends the attempt after 10 s without any inbound message.
+- **Adaptation input:** `ssc-net` `AdaptiveEncoder` receives the host's measured frame
+  availability per report window in addition to RTT and viewer render fps. Low availability (static
+  screen) never degrades quality or fps — only congestion or a viewer that cannot keep up does.
 - **Input injection:** single dedicated host thread with a command queue — injection calls must be
   serialized and off the async runtime.
 - **Audio:** capture in OS callback → ring buffer → 20 ms framing task → Opus encode task; playback

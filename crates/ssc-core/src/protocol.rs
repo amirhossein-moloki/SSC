@@ -55,6 +55,7 @@ pub enum MsgType {
     MediaSelect = 15,
     MediaSwitch = 16,
     MediaSwitchAck = 17,
+    VideoFrameV2 = 18,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -79,6 +80,7 @@ impl TryFrom<u8> for MsgType {
             15 => MsgType::MediaSelect,
             16 => MsgType::MediaSwitch,
             17 => MsgType::MediaSwitchAck,
+            18 => MsgType::VideoFrameV2,
             other => return Err(ProtocolError::UnknownMessageType(other)),
         })
     }
@@ -208,6 +210,22 @@ pub struct VideoFrame {
     pub width: u16,
     pub height: u16,
     pub jpeg: Vec<u8>,
+}
+
+/// One encoded video frame on the media-extension wire (ADR-026 §1).
+///
+/// Unlike [`VideoFrame`], the payload is codec-tagged, so H.264 access units
+/// (Annex-B) travel in a honestly named field. JPEG frames keep using id 5;
+/// a peer only sends/receives this message for a codec negotiated via
+/// `MediaSelect`. v1 peers never encounter it (they cannot select H.264).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFrameV2 {
+    pub frame_id: u64,
+    pub capture_ts_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub codec: VideoCodec,
+    pub payload: Vec<u8>,
 }
 
 /// One Opus packet (20 ms stereo).
@@ -373,15 +391,31 @@ pub struct MediaSwitchAck {
     pub reason: String,
 }
 
-/// True when `select` is a valid outcome of [`negotiate`] for these caps,
-/// i.e. it only ever removes or lowers a negotiated leg, never raises one.
+/// True when `select` never raises any leg negotiated for these caps
+/// (ADR-024: a reselection may only lower — e.g. H.264 → JPEG after an
+/// encoder loss — never upgrade codec, profile, resolution, fps, audio, or
+/// the measured copy tier).
 #[must_use]
 pub fn selection_is_allowed(host: &MediaCaps, viewer: &MediaCaps, select: &MediaSelect) -> bool {
     let expected = negotiate(host, viewer);
-    select.codec == expected.codec
-        && select.h264_profile == expected.h264_profile
-        && select.pixel_format == expected.pixel_format
-        && select.audio == expected.audio
+    let codec_ok = match expected.codec {
+        VideoCodec::Jpeg => select.codec == VideoCodec::Jpeg,
+        VideoCodec::H264 => true, // JPEG is a demotion of H.264.
+    };
+    let profile_ok = if select.codec == VideoCodec::H264 {
+        select.h264_profile == expected.h264_profile
+    } else {
+        select.h264_profile.is_none()
+    };
+    let pixel_ok = if select.codec == VideoCodec::H264 {
+        select.pixel_format == expected.pixel_format
+    } else {
+        select.pixel_format == PixelFormat::Bgra
+    };
+    codec_ok
+        && profile_ok
+        && pixel_ok
+        && select.audio <= expected.audio
         && select.fps <= expected.fps
         && select.width <= expected.width
         && select.height <= expected.height
@@ -484,6 +518,7 @@ pub enum Message {
     MediaSelect(MediaSelect),
     MediaSwitch(MediaSwitch),
     MediaSwitchAck(MediaSwitchAck),
+    VideoFrameV2(VideoFrameV2),
 }
 
 impl Message {
@@ -508,6 +543,7 @@ impl Message {
             Message::MediaSelect(_) => MsgType::MediaSelect,
             Message::MediaSwitch(_) => MsgType::MediaSwitch,
             Message::MediaSwitchAck(_) => MsgType::MediaSwitchAck,
+            Message::VideoFrameV2(_) => MsgType::VideoFrameV2,
         }
     }
 }
@@ -558,6 +594,7 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         Message::MediaSelect(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::MediaSwitch(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::MediaSwitchAck(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::VideoFrameV2(m) => bincode::serde::encode_to_vec(m, codec())?,
     };
     let len = 1 + payload.len();
     if len > MAX_MESSAGE_LEN {
@@ -667,6 +704,10 @@ pub fn decode(buf: &[u8]) -> Result<(Message, usize), ProtocolError> {
         MsgType::MediaSwitchAck => {
             let (m, n) = bincode::serde::decode_from_slice::<MediaSwitchAck, _>(payload, codec())?;
             (Message::MediaSwitchAck(m), n)
+        }
+        MsgType::VideoFrameV2 => {
+            let (m, n) = bincode::serde::decode_from_slice::<VideoFrameV2, _>(payload, codec())?;
+            (Message::VideoFrameV2(m), n)
         }
     };
     if consumed != payload.len() {
@@ -859,6 +900,17 @@ mod tests {
                     reason: "within negotiated caps".into(),
                 }),
             ),
+            (
+                "video_frame_v2",
+                Message::VideoFrameV2(VideoFrameV2 {
+                    frame_id: 8,
+                    capture_ts_us: 234_567_890,
+                    width: 1920,
+                    height: 1080,
+                    codec: VideoCodec::H264,
+                    payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E],
+                }),
+            ),
         ]
     }
 
@@ -908,7 +960,7 @@ mod tests {
     fn msg_type_ids_are_stable() {
         for (name, msg) in samples() {
             let ty = msg.msg_type() as u8;
-            assert!((1..=17).contains(&ty), "{name}: type id {ty} out of range");
+            assert!((1..=18).contains(&ty), "{name}: type id {ty} out of range");
         }
     }
 
@@ -1240,6 +1292,27 @@ mod tests {
 
     #[test]
     fn reselection_may_lower_but_never_raise_the_negotiated_bundle() {
+        let host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let expected = negotiate(&host, &viewer);
+        assert_eq!(expected.codec, VideoCodec::H264);
+        // Runtime encoder loss: dropping to JPEG is a demotion and must pass.
+        let jpeg = MediaSelect {
+            codec: VideoCodec::Jpeg,
+            h264_profile: None,
+            pixel_format: PixelFormat::Bgra,
+            ..expected.clone()
+        };
+        assert!(selection_is_allowed(&host, &viewer, &jpeg));
+        // Raising audio on a video-only negotiation is still rejected.
+        let mut quiet_viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        quiet_viewer.audio.opus_48k_stereo = false;
+        let with_audio = negotiate(&host, &viewer);
+        assert!(!selection_is_allowed(&host, &quiet_viewer, &with_audio));
+    }
+
+    #[test]
+    fn reselection_within_one_negotiation_still_validated() {
         let host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
         let viewer = caps(Endpoint::CpuOnly, CopyTier::T0, 1280, 720);
         let mut sel = negotiate(&host, &viewer);

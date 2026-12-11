@@ -277,7 +277,34 @@ dialogs, clear host/viewer workflows, honest states, keyboard/theme/responsive c
 
 ---
 
-## Unscheduled backlog (needs its own milestone + ADR)
+## M12 — GPU-first in-app video pipeline (directive 2026-12-11, ADR-026/027)
+
+**Goal:** the real Host and Viewer app paths — not the CLI benchmarks — become GPU-first:
+DXGI capture → NVENC H.264 texture encode (T1) → H.264 over TLS → MF/D3D11VA decode →
+native D3D11 GPU renderer, with the shipped JPEG/canvas path retained as the universal
+fallback and CPU-only configuration. Zero-copy is measured in-app (Z tiers, ADR-027).
+
+| Stage | Content | Depends on |
+|---|---|---|
+| M12-S1 | Protocol: `VideoFrameV2` (id 18, codec-tagged payload), fixtures + round-trip/adversarial tests | — |
+| M12-S2 | Host: `MediaCaps`/`MediaSelect` in the app, DXGI+NVENC T1 encode path, JPEG fallback, counters | S1 |
+| M12-S3 | Decode: Media Foundation H.264 MFT → NV12 texture (+ CPU test path) in `ssc-media-hw` | S1 |
+| M12-S4 | Render: `ssc-render` D3D11 swap chain + VideoProcessor child window, input pass-through | S3 |
+| M12-S5 | Viewer wiring: negotiation, decode→render pipeline, `MediaSwitch` ack, canvas fallback | S2,S3,S4 |
+| M12-S6 | Telemetry Z-tier + stats UI + validation runs + docs/reports sync | S5 |
+
+**Exit criteria**
+
+- Real-app 1080p60 H.264 session on this machine: host encoder util > 0 (nvidia-smi samples),
+  wire payload verified H.264 (not JPEG), counters prove Z0/T1 host leg and Z0/Z1/T2 viewer leg
+  for a ≥60 s release run (TESTING §9.3).
+- Every forced-failure demotion (`SSC_FORCE_NO_HW`, missing decoder, renderer failure) lands on
+  the JPEG/canvas path without session loss; matrix 1080p30/1080p60/CPU-only recorded.
+- Frame-count identity across capture→encode→sent→received→decoded→rendered for a test run.
+- All eight docs updated; honest capability rows (AGENTS §13); AMD/Intel/macOS/Linux recorded
+  as unimplemented-until-measured, never advertised.
+
+
 
 - Multi-monitor selection (SPEC Q3).
 - Clipboard sync (text first).

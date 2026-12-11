@@ -23,6 +23,24 @@ use crate::current_platform;
 use crate::settings::ViewerConfig;
 
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
+/// Stop waiting on a host that stopped sending: a healthy host answers pings
+/// within 2 s, so 10 s of silence means the session is dead.
+const INBOUND_SILENCE: Duration = Duration::from_secs(10);
+const SEND_STALL: Duration = Duration::from_secs(10);
+
+async fn send_bounded<W>(writer: &mut W, message: &Message) -> Result<(), String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(SEND_STALL, write_message(writer, message)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "send stalled {} s — host stopped consuming",
+            SEND_STALL.as_secs()
+        )),
+    }
+}
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct ViewerSnapshot {
@@ -471,6 +489,7 @@ async fn attempt(
     let mut width = 0u16;
     let mut height = 0u16;
 
+    let mut last_inbound = Instant::now();
     let outcome = 'session: loop {
         tokio::select! {
             incoming = rx.recv() => {
@@ -483,6 +502,7 @@ async fn attempt(
                         break 'session AttemptEnd::Dropped(format!("connection ended: {e}"));
                     }
                 };
+                last_inbound = Instant::now();
                 match message {
                     Message::VideoFrame(frame) => {
                         frames += 1;
@@ -508,11 +528,11 @@ async fn attempt(
                         }
                     }
                     Message::Ping(ping) => {
-                        if write_message(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
-                            .await
-                            .is_err()
+                        if let Err(e) =
+                            send_bounded(&mut writer, &Message::Pong(Pong { ts_us: ping.ts_us }))
+                                .await
                         {
-                            break 'session AttemptEnd::Dropped("write failed".into());
+                            break 'session AttemptEnd::Dropped(e);
                         }
                     }
                     Message::Pong(_) => {
@@ -552,11 +572,10 @@ async fn attempt(
             }
             _ = ping_timer.tick() => {
                 last_ping_us = ssc_capture::now_us();
-                if write_message(&mut writer, &Message::Ping(Ping { ts_us: last_ping_us }))
-                    .await
-                    .is_err()
+                if let Err(e) =
+                    send_bounded(&mut writer, &Message::Ping(Ping { ts_us: last_ping_us })).await
                 {
-                    break 'session AttemptEnd::Dropped("write failed".into());
+                    break 'session AttemptEnd::Dropped(e);
                 }
             }
             _ = report_timer.tick() => {
@@ -589,17 +608,19 @@ async fn attempt(
                                 .map_or(sink.jitter.depth_ms(), |p| p.buffered_ms())
                         }),
                     };
-                    if write_message(&mut writer, &Message::PerfReport(report))
-                        .await
-                        .is_err()
-                    {
-                        break 'session AttemptEnd::Dropped("write failed".into());
+                    if let Err(e) = send_bounded(&mut writer, &Message::PerfReport(report)).await {
+                        break 'session AttemptEnd::Dropped(e);
                     }
                 }
             }
             _ = tick.tick() => {
                 if shared.stop.load(Ordering::SeqCst) {
                     break 'session AttemptEnd::Stop;
+                }
+                if last_inbound.elapsed() > INBOUND_SILENCE {
+                    break 'session AttemptEnd::Dropped(
+                        "host stopped sending (10 s of silence)".into(),
+                    );
                 }
             }
             _ = audio_timer.tick() => {
@@ -612,11 +633,8 @@ async fn attempt(
                 }
             }
             Some(batch) = input_rx.recv() => {
-                if write_message(&mut writer, &Message::InputBatch(batch))
-                    .await
-                    .is_err()
-                {
-                    break 'session AttemptEnd::Dropped("write failed".into());
+                if let Err(e) = send_bounded(&mut writer, &Message::InputBatch(batch)).await {
+                    break 'session AttemptEnd::Dropped(e);
                 }
             }
         }
@@ -626,12 +644,15 @@ async fn attempt(
     drop(audio);
     update(shared, |s| s.audio_active = false);
     // Teardown always tells the host to release held input (ADR-008).
-    let _ = write_message(
-        &mut writer,
-        &Message::InputBatch(InputBatch {
-            first_ts_us: ssc_capture::now_us(),
-            events: vec![InputEvent::ReleaseAll],
-        }),
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        write_message(
+            &mut writer,
+            &Message::InputBatch(InputBatch {
+                first_ts_us: ssc_capture::now_us(),
+                events: vec![InputEvent::ReleaseAll],
+            }),
+        ),
     )
     .await;
 
@@ -639,11 +660,14 @@ async fn attempt(
         AttemptEnd::Stop | AttemptEnd::HostLeft(_) => "viewer left",
         _ => "viewer connection lost",
     };
-    let _ = write_message(
-        &mut writer,
-        &Message::Goodbye(Goodbye {
-            reason: goodbye.into(),
-        }),
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        write_message(
+            &mut writer,
+            &Message::Goodbye(Goodbye {
+                reason: goodbye.into(),
+            }),
+        ),
     )
     .await;
     drop(rx);

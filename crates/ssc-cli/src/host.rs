@@ -262,6 +262,9 @@ async fn stream_video(
     let mut session = Session::authenticated(Instant::now());
     let mut adapt = AdaptiveEncoder::new(fps);
     let mut last_fps = adapt.fps();
+    let mut available_frames = 0u64;
+    let mut available_fps = 0.0f32;
+    let mut available_window = Instant::now();
     let mut video_timer = tokio::time::interval(std::time::Duration::from_micros(
         1_000_000 / u64::from(last_fps),
     ));
@@ -340,7 +343,7 @@ async fn stream_video(
                 session.observe_inbound(Instant::now());
                 match message {
                     Message::PerfReport(report) => {
-                        let adjust = adapt.on_report(report.rtt_ms, report.render_fps);
+                        let adjust = adapt.on_report(report.rtt_ms, report.render_fps, available_fps);
                         if adjust.target_fps != last_fps {
                             last_fps = adjust.target_fps;
                             video_timer = tokio::time::interval(std::time::Duration::from_micros(
@@ -394,6 +397,13 @@ async fn stream_video(
             _ = video_timer.tick() => {
                 let maybe = latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let Some(frame) = maybe else { continue; };
+                available_frames += 1;
+                let window = available_window.elapsed().as_secs_f64();
+                if window >= 1.0 {
+                    available_fps = (available_frames as f64 / window) as f32;
+                    available_frames = 0;
+                    available_window = Instant::now();
+                }
                 let quality = adapt.quality();
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _))) =
                     frame_tx.try_send((frame, quality))

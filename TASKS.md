@@ -486,6 +486,31 @@
 - [ ] M11-T9 Cross-platform UI: Windows DPI scaling, macOS/Linux WebView behavior, forced-colors
   and screen-reader (NVDA/VoiceOver/Orca) passes. **Unverified** (environment).
 
+## M12 — GPU-first in-app video pipeline (ADR-026/027, directive 2026-12-11)
+
+- [ ] M12-T1 Protocol: `VideoFrameV2` (MsgType 18, codec-tagged `payload`), encode/decode,
+      golden fixture, round-trip + adversarial tests; ARCHITECTURE §4 + SPEC §12 updated.
+- [ ] M12-T2 Host negotiation in the app: `MediaCaps` exchange after auth, `MediaSelect`
+      applied, `FEATURE_H264_WIRE` set only when the encoder probe succeeds, `MediaSwitch`
+      send/ack path; JPEG-only behavior unchanged when HW absent.
+- [ ] M12-T3 Host accelerated path: DXGI `DesktopDuplicator` → NVENC ARGB texture encode
+      worker (bounded queues, drop-oldest, keyframe on join), counters (readback/upload/gpu/
+      cpu bytes), fallback to WGC+JPEG on any failure; forced-failure switches.
+- [ ] M12-T4 `ssc-media-hw` decoder: Media Foundation H.264 MFT + DXGI device manager → NV12
+      D3D11 texture output (+ CPU BGRA path for tools/tests); probe extends to a real decode.
+- [ ] M12-T5 `ssc-render`: D3D11 flip-model swap chain + `ID3D11VideoProcessor` NV12→RGB on a
+      child window (hit-test transparent to the WebView), resize/aspect/vsync/frame pacing,
+      fullscreen; safe public API per ADR-021 discipline.
+- [ ] M12-T6 Viewer wiring: decode→render thread, `MediaSwitchAck` validation, canvas fallback
+      for JPEG selection, decoder/renderer loss demotion; JS: activate native plane on H.264.
+- [ ] M12-T7 Telemetry: per-stage Z0–Z3 + copy counters through tracing + stats UI rows;
+      capabilities panel reflects the real runtime path only (AGENTS §13).
+- [ ] M12-T8 Verification: unit + integration tests green; real-machine matrix 1080p30/60,
+      CPU-only, NVIDIA (AMD/Intel/macOS/Linux recorded UNVERIFIED); frame-count identity
+      capture→encode→send→recv→decode→render; ≥60 s release evidence for tier claims;
+      reports `ZERO_COPY_IMPLEMENTATION.md`, `GPU_VALIDATION.md`, `FPS_60_VALIDATION.md`.
+- [ ] M12-T9 Docs sync: SPEC/ARCHITECTURE/TESTING/README/PROGRESS + honest settings rows.
+
 ## Post-M9 backlog (do not start without a milestone + ADR)
 
 - [ ] P1 Multi-monitor selection
