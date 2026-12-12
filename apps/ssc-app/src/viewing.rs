@@ -67,6 +67,11 @@ pub struct ViewerSnapshot {
     pub native_video: bool,
     pub decoded_frames: u64,
     pub presented_fps: f64,
+    /// Capture timestamp → presented frame, per second window (same clock:
+    /// meaningful for a loopback or clock-synced pair).
+    pub e2e_ms_p50: f64,
+    pub e2e_ms_p95: f64,
+    pub e2e_ms_p99: f64,
     pub dropped_frames: u64,
     pub decode_ms: f64,
     pub present_ms: f64,
@@ -79,6 +84,9 @@ pub struct ViewerSnapshot {
     pub cpu_to_gpu_bytes: u64,
     pub gpu_to_gpu_bytes: u64,
     pub cpu_copy_bytes: u64,
+    /// Rectangle the native video surface is told to cover (`WxH+X+Y`, empty
+    /// while hidden). Diagnostics only: it explains a zero presented rate.
+    pub video_rect: String,
     /// Host system-audio frames rendered this session (M5).
     pub audio_frames: u64,
     pub audio_buf_ms: u32,
@@ -279,11 +287,11 @@ fn start_native(shared: &Arc<ViewerShared>, select: &MediaSelect) -> Result<(), 
     }
     shared.stop_native();
     shared.native_stats.reset();
-    let mut pipeline = crate::media_decode::NativePipeline::start(
+    let pipeline = crate::media_decode::NativePipeline::start(
         parent,
         Arc::clone(&shared.native_stats),
-        u32::from(select.width),
-        u32::from(select.height),
+        select.width,
+        select.height,
     )?;
     pipeline.set_rect(
         *shared
@@ -504,6 +512,9 @@ async fn run(
             }
             AttemptEnd::Fatal(message) => return finish_error(&shared, message),
             AttemptEnd::Dropped(reason) => {
+                // Every attempt end is logged: a demotion to JPEG and a plain
+                // network drop look identical in the UI otherwise.
+                tracing::warn!(reason = %reason, "viewer attempt ended");
                 let reason = friendly_attempt_reason(&reason);
                 if !config.auto_reconnect {
                     return finish_error(
@@ -975,11 +986,24 @@ async fn attempt(
                         s.native_video = native_active;
                         s.decoded_frames = native.decoded_frames;
                         s.presented_fps = native.presented_fps;
+                        s.e2e_ms_p50 = native.e2e_ms_p50;
+                        s.e2e_ms_p95 = native.e2e_ms_p95;
+                        s.e2e_ms_p99 = native.e2e_ms_p99;
                         s.dropped_frames = native.dropped_frames;
                         s.decode_ms = native.decode_ms;
                         s.present_ms = native.present_ms;
                         s.decoder_backend = native.decoder_backend;
                         s.renderer_backend = native.renderer_backend;
+                        {
+                            let rect = *shared
+                                .native_rect
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            s.video_rect = format!(
+                                "{}x{}+{}+{}",
+                                rect.width, rect.height, rect.x, rect.y
+                            );
+                        }
                         s.gpu_to_cpu_bytes = native.gpu_to_cpu_bytes;
                         s.cpu_to_gpu_bytes = native.cpu_to_gpu_bytes;
                         s.gpu_to_gpu_bytes = native.gpu_to_gpu_bytes;

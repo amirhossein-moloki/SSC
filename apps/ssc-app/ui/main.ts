@@ -464,6 +464,14 @@ function enterRole(role: "host" | "viewer"): void {
 startHostBtn.addEventListener("click", () => enterRole("host"));
 startViewerBtn.addEventListener("click", () => enterRole("viewer"));
 
+// Automation hook (`SSC_AUTOTAB` in main.rs): enter a role without a click so
+// scripted smoke tests observe the same panel a user would. It never bypasses
+// pairing, permissions or the input gate.
+window.addEventListener("ssc-auto-role", (event) => {
+  const role = (event as CustomEvent<string>).detail;
+  enterRole(role === "host" ? "host" : "viewer");
+});
+
 function setState(el: HTMLElement, state: string): void {
   el.textContent = state;
   el.dataset.state = state;
@@ -990,7 +998,10 @@ async function reportVideoRect(): Promise<void> {
   // connects, so the rect must flow before the backend string arrives.
   const active =
     snapshot !== null && snapshot.state === "connected" && snapshot.native_video;
-  const rect = remoteCanvas.getBoundingClientRect();
+  // The native plane covers the video area, not the canvas element: on the
+  // H.264 path the canvas is hidden (no JPEG pump runs) and its own rectangle
+  // is zero-sized, which would leave the native surface invisible.
+  const rect = (active ? remoteStage : remoteCanvas).getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
   const payload = active
     ? {
@@ -1081,7 +1092,11 @@ function renderViewer(snapshot: ViewerSnapshot): void {
   setText(viewerStageZEl, snapshot.running ? snapshot.stage_z : "–");
   setText(viewerFallbackEl, snapshot.running ? (snapshot.fallback_reason ?? "none") : "–");
   remoteCanvas.style.opacity = externalPlane ? "0" : "";
-  scheduleVideoRect();
+  // Directly, not via requestAnimationFrame: a background or occluded window
+  // has its rAF paused, and the native surface would then never learn its
+  // rectangle (video invisible, zero presented frames). The key check inside
+  // makes the repeated call cheap.
+  void reportVideoRect();
   if (snapshot.running) {
     const quality = snapshot.quality !== null ? `q${snapshot.quality}` : "q–";
     const rtt = snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–";
@@ -1295,6 +1310,8 @@ const settingsCancelBtn = document.querySelector<HTMLButtonElement>("#settings-c
 const settingsResetBtn = document.querySelector<HTMLButtonElement>("#settings-reset")!;
 const settingsCloseBtn = document.querySelector<HTMLButtonElement>("#settings-close")!;
 const remoteFrame = document.querySelector<HTMLElement>("#remote-frame")!;
+// The native video plane covers the whole video frame, not just the canvas.
+const remoteStage = remoteFrame;
 
 let currentSettings: SettingsDoc | null = null;
 let settingsPayload: SettingsPayload | null = null;

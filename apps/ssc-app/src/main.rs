@@ -382,6 +382,24 @@ fn viewer_video_rect(
             height.min(16384.0) as u32,
         )
     };
+    // One line per change: a rectangle that never arrives explains a zero
+    // presented-frame count without needing a debugger.
+    {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(i32, i32, u32, u32)>> = Mutex::new(None);
+        let key = (rect.x, rect.y, rect.width, rect.height);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != Some(key) {
+            *last = Some(key);
+            tracing::info!(
+                width = rect.width,
+                height = rect.height,
+                x = rect.x,
+                y = rect.y,
+                "viewer video rect reported"
+            );
+        }
+    }
     state.set_video_rect(rect);
 }
 
@@ -545,7 +563,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
              viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n\
              host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n\
-             viewer-media video_codec={} stage_z={:?} native_video={} decoder_backend={:?} renderer_backend={:?} decoded_frames={} presented_fps={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
+             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
             host.running,
             host.state,
             host.port,
@@ -587,10 +605,15 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.video_codec,
             viewer.stage_z,
             viewer.native_video,
+            viewer.video_rect,
             viewer.decoder_backend,
             viewer.renderer_backend,
+            viewer.fallback_reason,
             viewer.decoded_frames,
             viewer.presented_fps,
+            viewer.e2e_ms_p50,
+            viewer.e2e_ms_p95,
+            viewer.e2e_ms_p99,
             viewer.dropped_frames,
             viewer.decode_ms,
             viewer.present_ms,
@@ -693,14 +716,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let config = settings::viewer_config(&app.state::<SettingsState>().current())
                         .map_err(std::io::Error::other)?;
                     let state = app.state::<Arc<viewing::ViewerShared>>();
-                    viewing::start(
-                        addr.to_owned(),
-                        code.to_owned(),
-                        pin,
-                        config,
-                        Arc::clone(state.inner()),
-                    )
-                    .map_err(std::io::Error::other)?;
+                    // The native video surface needs the application window, and
+                    // the window does not exist yet inside the setup hook. Wait
+                    // for it and use the same handle source as `viewer_connect`,
+                    // or the H.264 leg would demote on a missing parent.
+                    let shared = Arc::clone(state.inner());
+                    let handle = app.handle().clone();
+                    let (addr, code) = (addr.to_owned(), code.to_owned());
+                    std::thread::spawn(move || {
+                        for _ in 0..40 {
+                            if let Some(window) = handle.get_webview_window("main") {
+                                if let Ok(hwnd) = window.hwnd() {
+                                    #[cfg(windows)]
+                                    shared.set_parent(hwnd.0 as isize);
+                                    let _ = &hwnd;
+                                    break;
+                                }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        if let Err(e) = viewing::start(addr, code, pin, config, shared) {
+                            tracing::warn!(error = %e, "autoconnect failed");
+                        }
+                    });
                 }
             }
             // Debug hook for automated UI evidence: enter Host/Viewer without

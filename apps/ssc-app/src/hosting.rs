@@ -489,17 +489,6 @@ enum MediaMode {
     Dead,
 }
 
-impl MediaMode {
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    fn codec_label(&self) -> (&'static str, bool) {
-        match self {
-            MediaMode::V1Jpeg | MediaMode::Jpeg(_) => ("jpeg", false),
-            MediaMode::H264(_, _) => ("h264", true),
-            MediaMode::Dead => ("none", false),
-        }
-    }
-}
-
 async fn negotiate_with_viewer(
     stream: &mut tls::HostStream,
     width: u32,

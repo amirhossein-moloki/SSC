@@ -280,6 +280,26 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 | Capability mismatch (v2) | `serve --media-h264` with/without `SSC_FORCE_NO_HW=1` + `connect --media-h264` | intersection selected; no shared codec → JPEG with reason, session alive |
 | Hybrid GPU | laptop with iGPU+dGPU (manual) | encode on capture adapter; cross-adapter copy counted |
 
+### 9.4a Windows hardware suite (Phase W1, 2026-12-12)
+
+Everything below runs on a real Windows machine; none of it is a cross-check.
+
+| Command | Proves |
+|---|---|
+| `cargo test -p ssc-media-hw --test mft_enumerate -- --ignored --nocapture` | which decoder MFTs exist, hardware flag and D3D11 awareness (2026-12-12: 0 hardware, 1 software) |
+| `cargo test -p ssc-media-hw -- --ignored --nocapture` | NVENC session + D3D11VA profile/NV12 support |
+| `cargo test -p ssc-media-hw --test mf_decode -- --ignored --nocapture` | MF decode of the fixture and of NVENC output, DXGI-vs-upload accounting, real picture types/IDR, duplication→texture encode with `(0,0)` copies |
+| `cargo test -p ssc-render -- --ignored --nocapture` | VideoProcessor colour (BT.601/BT.709, full/limited) against an independent CPU reference, and source-rectangle cropping |
+| `cargo test -p ssc-render --test present -- --ignored --nocapture` | flip-model swap chain on a real HWND: present, resize, picture-size change, hide/show, and that a hidden surface is **not** counted as presented |
+| `bash out/w1/run_stability.sh <tag> <port> <seconds>` | two app instances, Host→Viewer session; writes host/viewer status files and logs |
+
+App-level fields that make a run auditable, all in the status file:
+`decoder_backend`, `renderer_backend`, `native_video`, `video_rect`,
+`presented_fps`, `dropped_frames`, `decode_ms`, `present_ms`,
+`e2e_ms_p50/p95/p99` (capture timestamp → presented frame; only meaningful on
+one clock), the copy counters, `stage_z`, `fallback_reason`. A presented frame
+is counted only when the surface was visible and the swap chain presented it.
+
 ### 9.5 Hybrid-GPU matrix (manual, per M8/M9)
 
 Record: adapter used for capture, adapter used for encode, whether a cross-adapter copy

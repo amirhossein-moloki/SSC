@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT,
+    IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO,
 };
 
@@ -67,6 +68,7 @@ mod sys {
             out_cap: u32,
             out_len: *mut u32,
             pts: *mut u64,
+            keyframe: *mut u32,
             err: *mut c_char,
             err_cap: u32,
         ) -> i32;
@@ -77,9 +79,11 @@ mod sys {
             out_cap: u32,
             out_len: *mut u32,
             pts: *mut u64,
+            keyframe: *mut u32,
             err: *mut c_char,
             err_cap: u32,
         ) -> i32;
+        pub fn ssc_nvenc_request_idr(encoder: *mut SscNvencEncoder);
         pub fn ssc_nvenc_destroy(encoder: *mut SscNvencEncoder);
         pub fn ssc_nvenc_driver_api_version() -> u32;
     }
@@ -89,7 +93,7 @@ const ERR_CAP: usize = 512;
 
 /// Test hook for the fallback chain (AGENTS §12.2): any truthy value forces
 /// the hardware probe to fail so software/JPEG demotion can be exercised.
-fn forced_off(var: &str) -> bool {
+pub(crate) fn forced_off(var: &str) -> bool {
     matches!(
         std::env::var(var).as_deref(),
         Ok("1") | Ok("true") | Ok("yes")
@@ -137,9 +141,12 @@ fn create_d3d11_device() -> Result<ID3D11Device, MediaError> {
     // SAFETY: multithread is a live interface on the device created above.
     #[allow(unsafe_code)]
     unsafe {
-        if !multithread.SetMultithreadProtected(true).as_bool() {
+        // SetMultithreadProtected returns the *previous* state, so it cannot be
+        // read as success; only the getter proves the new state took effect.
+        let _ = multithread.SetMultithreadProtected(true);
+        if !multithread.GetMultithreadProtected().as_bool() {
             return Err(MediaError::Unavailable(
-                "SetMultithreadProtected was refused by the driver".into(),
+                "multithread protection was refused by the driver".into(),
             ));
         }
     }
@@ -168,15 +175,58 @@ impl SharedDevice {
 
 /// One decoded NV12 frame on the GPU. Dropping it releases the decoder's
 /// texture reference after the renderer has presented it.
+///
+/// `width`/`height` are the texture dimensions, which a decoder pads to
+/// macroblock boundaries; `display_width`/`display_height` are the cropped
+/// picture the stream actually encodes, and the renderer must read only that
+/// source rectangle.
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
+    pub display_width: u32,
+    pub display_height: u32,
     pub timestamp_us: u64,
+    pub color: crate::h264::YuvColor,
     pub(crate) texture: ID3D11Texture2D,
     pub(crate) subresource: u32,
+    /// Bytes this frame crossed the CPU→GPU boundary to reach the texture. A
+    /// hardware decoder that hands over a DXGI surface reports 0; a software
+    /// decoder that produced system-memory NV12 reports the uploaded size.
+    pub(crate) uploaded_bytes: u64,
 }
 
 impl DecodedFrame {
+    /// Wraps an NV12 texture that already holds one decoded picture. The
+    /// decoder builds frames internally; this constructor exists for callers
+    /// that own a texture themselves (the renderer's colour self-test).
+    pub fn from_nv12_texture(
+        texture: ID3D11Texture2D,
+        subresource: u32,
+        timestamp_us: u64,
+        color: crate::h264::YuvColor,
+    ) -> Result<Self, MediaError> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: writes into a live stack struct of the declared type.
+        #[allow(unsafe_code)]
+        unsafe {
+            texture.GetDesc(&mut desc);
+        }
+        if desc.Width == 0 || desc.Height == 0 {
+            return Err(MediaError::InvalidInput("empty texture".into()));
+        }
+        Ok(Self {
+            width: desc.Width,
+            height: desc.Height,
+            display_width: desc.Width,
+            display_height: desc.Height,
+            timestamp_us,
+            color,
+            texture,
+            subresource,
+            uploaded_bytes: 0,
+        })
+    }
+
     #[must_use]
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
@@ -186,6 +236,13 @@ impl DecodedFrame {
     #[must_use]
     pub fn subresource(&self) -> u32 {
         self.subresource
+    }
+
+    /// CPU→GPU bytes moved to make this frame presentable (0 for a hardware
+    /// decoder that returns a DXGI surface).
+    #[must_use]
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes
     }
 
     /// Bytes of the NV12 plane the renderer reads for one presentation.
@@ -202,6 +259,7 @@ pub struct NvencEncoder {
     info: H264EncoderInfo,
     width: u32,
     height: u32,
+    last_texture_input: bool,
 }
 
 impl NvencEncoder {
@@ -269,11 +327,36 @@ impl NvencEncoder {
             },
             width,
             height,
+            last_texture_input: false,
         })
     }
 
     pub fn info(&self) -> &H264EncoderInfo {
         &self.info
+    }
+
+    /// Copies performed by the most recent encode call: (CPU→GPU uploads,
+    /// GPU→CPU readbacks). Texture input uploads nothing, so a session that
+    /// only ever encodes surfaces reports `(0, 0)` — `info()` keeps describing
+    /// the CPU NV12 upload path this session can also serve.
+    #[must_use]
+    pub fn last_copies(&self) -> (u32, u32) {
+        if self.last_texture_input {
+            (0, 0)
+        } else {
+            (1, 0)
+        }
+    }
+
+    /// Ask the next encoded picture to be an IDR (stream recovery, viewer
+    /// reconnect).
+    pub fn request_idr(&mut self) {
+        // SAFETY: handle is non-null and owned by self; the shim only sets a
+        // flag consumed by the next encode call.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::ssc_nvenc_request_idr(self.handle);
+        }
     }
 
     pub fn nv12_len(&self) -> usize {
@@ -297,6 +380,7 @@ impl NvencEncoder {
             .map_err(|_| MediaError::InvalidInput("output buffer too large".into()))?;
         let mut written: u32 = 0;
         let mut pts: u64 = 0;
+        let mut keyframe: u32 = 0;
         let mut err = [0 as c_char; ERR_CAP];
         // SAFETY: handle is non-null and owned by self; the shim reads only
         // `nv12.len()` bytes from nv12 and writes at most `out.len()` to out;
@@ -311,6 +395,7 @@ impl NvencEncoder {
                 cap,
                 &mut written,
                 &mut pts,
+                &mut keyframe,
                 err.as_mut_ptr(),
                 ERR_CAP as u32,
             )
@@ -318,10 +403,13 @@ impl NvencEncoder {
         if status != 0 {
             return Err(MediaError::Encode(c_err(&err)));
         }
+        self.last_texture_input = false;
+        self.info.upload_copies_per_frame = 1;
+        self.info.readback_copies_per_frame = 0;
         Ok(EncodedPacket {
             size: written as usize,
             timestamp: pts,
-            is_keyframe_hint: pts == 0,
+            is_keyframe_hint: keyframe != 0,
         })
     }
 
@@ -337,7 +425,9 @@ impl NvencEncoder {
     }
 
     /// Encode a BGRA D3D11 texture without a CPU copy (Tier T1): NVENC reads
-    /// the resource on the GPU. The texture must be at least the session size.
+    /// the resource on the GPU. The texture must be exactly the session size;
+    /// a different size means the desktop changed mode, and the caller must
+    /// re-create the session rather than encode a cropped frame silently.
     pub fn encode_texture(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -349,9 +439,9 @@ impl NvencEncoder {
         unsafe {
             texture.GetDesc(&mut desc);
         }
-        if desc.Width < self.width || desc.Height < self.height {
+        if desc.Width != self.width || desc.Height != self.height {
             return Err(MediaError::InvalidInput(format!(
-                "texture {}x{} smaller than encode size {}x{}",
+                "texture {}x{} does not match encode size {}x{}",
                 desc.Width, desc.Height, self.width, self.height
             )));
         }
@@ -359,10 +449,12 @@ impl NvencEncoder {
             .map_err(|_| MediaError::InvalidInput("output buffer too large".into()))?;
         let mut written: u32 = 0;
         let mut pts: u64 = 0;
+        let mut keyframe: u32 = 0;
         let mut err = [0 as c_char; ERR_CAP];
         // SAFETY: handle is non-null and owned by self; the texture is a live
-        // D3D11 resource on the same device family; the shim registers it,
-        // encodes, unregisters, and writes at most `out.len()` bytes.
+        // D3D11 resource on the same device family; the shim registers, maps,
+        // encodes, unmaps and unregisters it, and writes at most `out.len()`
+        // bytes.
         #[allow(unsafe_code)]
         let status = unsafe {
             sys::ssc_nvenc_encode_texture(
@@ -372,6 +464,7 @@ impl NvencEncoder {
                 cap,
                 &mut written,
                 &mut pts,
+                &mut keyframe,
                 err.as_mut_ptr(),
                 ERR_CAP as u32,
             )
@@ -379,10 +472,13 @@ impl NvencEncoder {
         if status != 0 {
             return Err(MediaError::Encode(c_err(&err)));
         }
+        self.last_texture_input = true;
+        self.info.upload_copies_per_frame = 0;
+        self.info.readback_copies_per_frame = 0;
         Ok(EncodedPacket {
             size: written as usize,
             timestamp: pts,
-            is_keyframe_hint: pts == 0,
+            is_keyframe_hint: keyframe != 0,
         })
     }
 }
@@ -405,6 +501,9 @@ pub struct SurfaceFrame {
     texture: ManuallyDrop<ID3D11Texture2D>,
     pub width: u32,
     pub height: u32,
+    /// False when DXGI reported no new desktop image for this acquisition
+    /// (pointer-only update); the surface still holds the previous desktop.
+    pub desktop_updated: bool,
     duplication: IDXGIOutputDuplication,
 }
 
@@ -447,52 +546,29 @@ pub struct DesktopDuplicator {
 impl DesktopDuplicator {
     pub fn new() -> Result<Self, MediaError> {
         let device = create_d3d11_device()?;
-        let dxgi: IDXGIDevice = device
-            .cast()
-            .map_err(|e| MediaError::Unavailable(format!("IDXGIDevice: {e}")))?;
-        // SAFETY: COM calls on live interfaces; adapter and output are kept
-        // alive until the duplication object is created.
-        #[allow(unsafe_code)]
-        let (adapter, adapter_desc, output) = unsafe {
-            let adapter = dxgi
-                .GetAdapter()
-                .map_err(|e| MediaError::Unavailable(format!("GetAdapter: {e}")))?;
-            let adapter_desc = adapter
-                .GetDesc()
-                .map_err(|e| MediaError::Unavailable(format!("adapter GetDesc: {e}")))?;
-            let output = adapter
-                .EnumOutputs(0)
-                .map_err(|e| MediaError::Unavailable(format!("EnumOutputs(0): {e}")))?;
-            (adapter, adapter_desc, output)
-        };
-        // SAFETY: GetDesc on the live output interface.
-        #[allow(unsafe_code)]
-        let output_desc = unsafe { output.GetDesc() }
-            .map_err(|e| MediaError::Unavailable(format!("output GetDesc: {e}")))?;
-        let _ = &adapter;
-        let output1: IDXGIOutput1 = output
-            .cast()
-            .map_err(|e| MediaError::Unavailable(format!("IDXGIOutput1: {e}")))?;
-        // SAFETY: the device and output are live; DuplicateOutput checks
-        // exclusivity itself and returns E_ACCESSDENIED when unavailable.
-        #[allow(unsafe_code)]
-        let duplication = unsafe {
-            output1
-                .DuplicateOutput(&device)
-                .map_err(|e| MediaError::Unavailable(format!("DuplicateOutput: {e}")))?
-        };
-        let width =
-            (output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left).max(0);
-        let height =
-            (output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top).max(0);
+        let (duplication, luid_low, luid_high, width, height) = duplicate_output(&device)?;
         Ok(Self {
             device,
             duplication,
-            luid_low: adapter_desc.AdapterLuid.LowPart,
-            luid_high: adapter_desc.AdapterLuid.HighPart,
-            width: (width as u32) & !1,
-            height: (height as u32) & !1,
+            luid_low,
+            luid_high,
+            width,
+            height,
         })
+    }
+
+    /// Re-create the duplication object after an access loss or a display
+    /// topology change. The device (and therefore the encoder session opened
+    /// on it) survives; only the duplication handle and the output size are
+    /// refreshed.
+    pub fn recreate(&mut self) -> Result<(), MediaError> {
+        let (duplication, luid_low, luid_high, width, height) = duplicate_output(&self.device)?;
+        self.duplication = duplication;
+        self.luid_low = luid_low;
+        self.luid_high = luid_high;
+        self.width = width;
+        self.height = height;
+        Ok(())
     }
 
     /// The D3D11 device that owns the duplicated output; pass it to
@@ -514,7 +590,9 @@ impl DesktopDuplicator {
     }
 
     /// Next changed frame from the desktop, or `None` when nothing changed
-    /// within `timeout_ms`.
+    /// within `timeout_ms`. Access loss and device removal are reported as
+    /// [`MediaError::DeviceLost`] so the caller can re-create the duplication
+    /// instead of ending the session.
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<SurfaceFrame>, MediaError> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -528,6 +606,18 @@ impl DesktopDuplicator {
         match result {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                return Err(MediaError::DeviceLost(format!(
+                    "desktop duplication access lost ({e}); call recreate()"
+                )))
+            }
+            Err(e)
+                if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET =>
+            {
+                return Err(MediaError::DeviceLost(format!(
+                    "capture device removed or reset ({e})"
+                )))
+            }
             Err(e) => return Err(MediaError::Unavailable(format!("AcquireNextFrame: {e}"))),
         }
         let resource = resource.ok_or_else(|| {
@@ -546,9 +636,62 @@ impl DesktopDuplicator {
             texture: ManuallyDrop::new(texture),
             width: desc.Width,
             height: desc.Height,
+            desktop_updated: info.LastPresentTime != 0 || info.AccumulatedFrames > 0,
             duplication: self.duplication.clone(),
         }))
     }
+}
+
+/// Enumerate the primary output of `device`'s adapter and duplicate it.
+/// Returns the duplication object, the adapter LUID halves and the evened
+/// desktop size.
+fn duplicate_output(
+    device: &ID3D11Device,
+) -> Result<(IDXGIOutputDuplication, u32, i32, u32, u32), MediaError> {
+    let dxgi: IDXGIDevice = device
+        .cast()
+        .map_err(|e| MediaError::Unavailable(format!("IDXGIDevice: {e}")))?;
+    // SAFETY: COM calls on live interfaces; adapter and output are kept
+    // alive until the duplication object is created.
+    #[allow(unsafe_code)]
+    let (adapter, adapter_desc, output) = unsafe {
+        let adapter = dxgi
+            .GetAdapter()
+            .map_err(|e| MediaError::Unavailable(format!("GetAdapter: {e}")))?;
+        let adapter_desc = adapter
+            .GetDesc()
+            .map_err(|e| MediaError::Unavailable(format!("adapter GetDesc: {e}")))?;
+        let output = adapter
+            .EnumOutputs(0)
+            .map_err(|e| MediaError::Unavailable(format!("EnumOutputs(0): {e}")))?;
+        (adapter, adapter_desc, output)
+    };
+    // SAFETY: GetDesc on the live output interface.
+    #[allow(unsafe_code)]
+    let output_desc = unsafe { output.GetDesc() }
+        .map_err(|e| MediaError::Unavailable(format!("output GetDesc: {e}")))?;
+    let _ = &adapter;
+    let output1: IDXGIOutput1 = output
+        .cast()
+        .map_err(|e| MediaError::Unavailable(format!("IDXGIOutput1: {e}")))?;
+    // SAFETY: the device and output are live; DuplicateOutput checks
+    // exclusivity itself and returns E_ACCESSDENIED when unavailable.
+    #[allow(unsafe_code)]
+    let duplication = unsafe {
+        output1
+            .DuplicateOutput(device)
+            .map_err(|e| MediaError::Unavailable(format!("DuplicateOutput: {e}")))?
+    };
+    let width = (output_desc.DesktopCoordinates.right - output_desc.DesktopCoordinates.left).max(0);
+    let height =
+        (output_desc.DesktopCoordinates.bottom - output_desc.DesktopCoordinates.top).max(0);
+    Ok((
+        duplication,
+        adapter_desc.AdapterLuid.LowPart,
+        adapter_desc.AdapterLuid.HighPart,
+        (width as u32) & !1,
+        (height as u32) & !1,
+    ))
 }
 
 fn synth_nv12(width: u32, height: u32, seed: u8) -> Vec<u8> {

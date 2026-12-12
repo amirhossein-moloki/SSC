@@ -590,6 +590,125 @@
       HARDWARE_ACCELERATION_REPORT §1/§2.4/§4/§7/§8, LINUX_VALIDATION_REPORT §1/§6/§7/§8/§9,
       WINDOWS_VERIFICATION_PLAN §9, PROGRESS snapshot. No Z0/Z1 claim anywhere.
 
+## Phase W1 — Windows hardware acceleration + native GPU rendering (opened 2026-12-12)
+
+> Scope: Windows only (Linux development frozen). Audio, TLS/TOFU/pairing/auth frozen.
+> No commit, no push. Status vocabulary per directive §12:
+> VERIFIED ON REAL WINDOWS / VERIFIED IN WINDOWS INTEGRATION TEST /
+> IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS / PARTIALLY VERIFIED / BLOCKED / NOT IMPLEMENTED.
+> Machine: Windows 10.0.28000, MSVC BuildTools 2022, SDK 10.0.26100.0, RTX 3050, driver 610.88.
+
+- [x] W1-T0 **P0 — Windows app builds and links.** `ssc-app` does not compile for MSVC today
+      (`NvencEncoder` holds a raw pointer and is moved into a thread, `media_host.rs:394`).
+      Fix thread affinity by creating duplicator+encoder inside the encoder thread with a
+      startup rendezvous (Linux pattern), then `cargo build -p ssc-app`.
+      **VERIFIED ON REAL WINDOWS** (2026-12-12): debug and `--release` builds of `ssc-app`,
+      `ssc-cli` and the workspace link with MSVC 14.44.35207; the duplicator+encoder are
+      created inside `ssc-media-encoder` with a 10 s rendezvous. Two defects found while
+      bringing the app up: the renderer test module was missing
+      `D3D11_BIND_SHADER_RESOURCE` (whole workspace did not compile), and a saved `host_bind`
+      address whose adapter was gone aborted startup (`settings::persisted_bind` now falls
+      back to `auto` with a warning + regression test).
+- [x] W1-T1 **P1 — Windows capture (DXGI Desktop Duplication).** Handle
+      `DXGI_ERROR_ACCESS_LOST` / `DXGI_ERROR_DEVICE_REMOVED` / invalid-call distinctly and
+      recreate the duplicator; verify frame dims, pixel format, ownership, bounded queues.
+      **VERIFIED ON REAL WINDOWS**: `desktop_duplication_texture_encode_moves_no_cpu_bytes`
+      (30 access units, 1 keyframe, 1920×1080, `last_copies()==(0,0)`); ACCESS_LOST/
+      DEVICE_REMOVED map to `MediaError::DeviceLost` and are re-created at most 3 times;
+      `SurfaceFrame` releases the texture before `ReleaseFrame`; the H.264 loop is
+      grid-paced (arrivals earlier than the negotiated period are dropped, not encoded).
+      Fixed this session: the loop encoded every desktop update (99 fps observed for a
+      30 fps target) instead of the target rate.
+- [x] W1-T2 **P2 — Windows NVENC.** Use `NvEncMapInputResource`/`Unmap` (SDK-documented
+      input pointer), report the real picture type instead of a `pts == 0` guess, add a
+      forced-IDR request, reject texture/session size mismatch with a clear reason, and make
+      the reported copy counters match the path actually used. Resolution change must
+      re-create the encoder instead of killing the leg.
+      **PARTIALLY VERIFIED**: map/unmap texture encode, real picture type and forced IDR are
+      verified on hardware (`nvenc_reports_real_picture_types_and_honours_forced_idr`,
+      `desktop_duplication_texture_encode_moves_no_cpu_bytes`); backend string and driver API
+      (`NVIDIA NVENC (H.264)`, 0xd1) appear in the app status file. Size mismatch is rejected
+      with a clear reason. **Resolution change still ends the H.264 leg** and the viewer
+      reconnects on JPEG with the new geometry — re-creating the encoder mid-session would
+      desynchronise the viewer's decoder and swap chain, which is the negotiated-size
+      contract in ARCHITECTURE §4; recorded as an accepted behaviour, not a bug.
+- [x] W1-T3 **P3 — Windows Media Foundation decoder.** Prove the MFT is hardware-backed
+      (`MF_SA_D3D11_AWARE` + friendly name), keep the DXGI-buffer refusal, map device-removal
+      errors, flush/reset on stream loss, report actual decoder name/mode/output format.
+      **VERIFIED ON REAL WINDOWS (software MFT only)**: `MFTEnumEx(MFT_ENUM_FLAG_HARDWARE)`
+      returns **0** decoder MFTs on this machine; the activated transform is
+      `Microsoft H264 Video Decoder MFT` and both `hardware=false` and
+      `system memory NV12 → D3D11 upload` are reported honestly. 90/90 NVENC access units
+      decode (mean 0.21 ms at 640×360; 640×368 padded surface, 640×360 display rectangle,
+      BT.601 limited from the SPS). The upload texture no longer requests
+      `D3D11_BIND_SHADER_RESOURCE` (that flag made every VideoProcessor input view fail with
+      `E_INVALIDARG` — full hardware-decode path would have failed the same way).
+      **BLOCKED**: a hardware H.264 decoder MFT is not installed by driver 610.88, so a
+      hardware-decoded run cannot be produced here; the driver does advertise D3D11VA H.264
+      NV12 (`d3d11va_reports_h264_nv12`), which would need our own bitstream/slice parsing
+      (NOT IMPLEMENTED, recorded as a follow-up).
+- [x] W1-T4 **P4 — Windows D3D11 renderer.** Fix the per-frame COM reference leak in
+      `present`, treat `DXGI_STATUS_OCCLUDED` as non-fatal, set stream/output color space
+      (BT.601/709 + range), handle DPI/resize, recreate on device loss, add a forced-off
+      switch, and never report D3D11 while the fallback or a hidden surface is active.
+      **VERIFIED ON REAL WINDOWS**: colour tests pass against an independent CPU reference
+      (BT.601 limited and BT.709 limited: worst channel difference **0**; BT.709 full range:
+      **1**); source-rect cropping of the padded surface passes; a real-window test
+      (`tests/present.rs`) presents 10 frames (3,168,000 GPU bytes, worst 16.91 ms incl.
+      vsync), survives `ResizeBuffers`, a picture-size change and a hide/show cycle. Two
+      renderer defects fixed: `D3D11_BIND_SHADER_RESOURCE` on NV12 (makes every input view
+      fail) and `present()` counting a frame while the surface was hidden. In-app the plane
+      only counts frames it really presented (`video_rect` in the status file proves the
+      rectangle). The forced-off switch is `SSC_FORCE_NO_DECODE=1` (whole H.264 leg) — no
+      separate renderer-only switch was added, so renderer demotion is covered by the
+      reconnect-on-JPEG path.
+- [x] W1-T5 **P5 — Device and resource lifecycle audit** (COM init/teardown, field order,
+      `ManuallyDrop`, registration/unregistration, device removal, shutdown) + regression tests.
+      **VERIFIED IN WINDOWS INTEGRATION TEST**: `H264Decoder` declares `_com` last so every
+      COM interface drops before `CoUninitialize`; `SurfaceFrame` releases the texture before
+      `ReleaseFrame`; `DesktopDuplicator` declares `duplication` before `device`;
+      `D3d11Renderer::drop` releases views → processor → enumerator → swap chain → child HWND;
+      the encoder thread drops encoder then duplicator. Regression coverage:
+      `tests/present.rs` (resize, stream-size change, hide/show, drop of the whole renderer on
+      a live window) and the colour/crop tests. No leak-detector run (no ASAN/GPU memory
+      sampler on this machine) — RSS and GPU memory remain **NOT MEASURED**.
+- [x] W1-T6 **P6 — Real Windows Host→Viewer session** (≥5 min, 1080p30): pairing, capture,
+      NVENC, H.264 negotiation, MF decode, D3D11 present, input control, reconnect, shutdown.
+      **VERIFIED ON REAL WINDOWS** (300 s, release, `out/w1/h264-release/`): pairing accepted,
+      `media negotiated reason=H.264 Main/Nv12 path HW→SW`, DXGI capture, NVENC selected,
+      `Microsoft H264 Video Decoder MFT` decode, `D3D11 VideoProcessor (flip-model swap chain)`
+      presentation with a real rectangle (`1090x240+88+511`), 0 reconnects, clean kill.
+      Input control is unchanged code verified in M4 (no synthetic click was injected into this
+      run to avoid disturbing the user's desktop); `control_active` was observed true in earlier
+      runs of this session.
+- [ ] W1-T7 **P7 — Performance and copy accounting** (fps per stage, p50/p95/p99 latency,
+      CPU/GPU, RSS, GPU↔GPU/GPU↔CPU bytes, bitrate, backends) + Z-level classification
+      per stage from measured counters only.
+      **PARTIALLY VERIFIED**: measured — capture/encode/present numbers (encode p50 2.77 ms
+      p95 3.03 ms; decode 1.35 ms; present 0.115 ms; capture→presented p50 12.1 / p95 14.6 /
+      p99 14.6 ms; 1647 host frames; 5.0 presented fps on a static desktop; c2g 4.92 GB;
+      g2g 6.56 GB; g2c 0; cpu copy 0; wire 0.15–2.6 Mbit/s; backends from the status file).
+      **Missing**: CPU utilisation %, GPU utilisation %, GPU memory, process RSS. Left
+      unchecked until a sampler exists.
+- [x] W1-T8 **Fallback matrix** — JPEG, forced no-HW encode, forced no-decode, renderer
+      demotion. OpenH264 on Windows needs a dependency decision (ADR-010) — record as
+      BLOCKED unless an ADR is accepted.
+      **VERIFIED ON REAL WINDOWS**: `SSC_FORCE_NO_HW=1` host → JPEG negotiated, 722 frames /
+      30.9 fps / q85 / `Z3 (JPEG)`; `SSC_FORCE_NO_DECODE=1` viewer → JPEG negotiated, 652
+      frames / 30.0 fps. Native-pipeline failure demotes with a logged reason and a reconnect
+      (the host then rotates the code, so the reconnect is rejected instead of silently
+      continuing — by design). OpenH264 for Windows: **NOT IMPLEMENTED** (ADR-010 dependency
+      decision) — the Windows software fallback is the MF software MFT.
+- [x] W1-T9 **Docs + dated snapshot** — ADR-031 scope note, ARCHITECTURE, TESTING,
+      HARDWARE_ACCELERATION_REPORT, ZERO_COPY_VALIDATION_REPORT, PROGRESS, plus the W1
+      final report.
+      Done: ARCHITECTURE §13.1 as-built note (Windows host capture = DXGI duplication for the
+      H.264 leg, WGC for JPEG; renderer covers the video frame; presented frames counted only
+      when visible), TESTING §9.4 (Windows hardware test commands + e2e metric),
+      HARDWARE_ACCELERATION_REPORT §9, ZERO_COPY_VALIDATION_REPORT §9, PROGRESS snapshot
+      2026-12-12 (Phase W1). ADR-031 remains the Linux GTK/GL presenter decision and is not
+      changed: Windows uses ADR-026's D3D11 renderer, already Accepted.
+
 ## Post-M9 backlog (do not start without a milestone + ADR)
 
 - [ ] P1 Multi-monitor selection

@@ -37,7 +37,9 @@ pub fn force_no_zc() -> bool {
 }
 
 /// `SSC_FORCE_NO_HW_DECODE=1` keeps the OpenH264 fallback testable on a
-/// machine where NVDEC works (AGENTS §12.2).
+/// machine where NVDEC works (AGENTS §12.2). Windows honors the same variable
+/// inside the Media Foundation decoder itself.
+#[cfg(target_os = "linux")]
 pub fn force_no_hw_decode() -> bool {
     matches!(
         std::env::var("SSC_FORCE_NO_HW_DECODE").as_deref(),
@@ -46,46 +48,48 @@ pub fn force_no_hw_decode() -> bool {
 }
 
 /// Linux: true only after the NVDEC probe really decoded the fixture on this
-/// GPU. Windows hardware decode is already covered by `native_decode_available`.
+/// GPU. Windows reports the activated MFT's own hardware flag instead.
+#[cfg(target_os = "linux")]
 fn hardware_decode_available() -> bool {
     if force_no_hw_decode() {
         return false;
     }
-    #[cfg(target_os = "linux")]
-    {
-        ssc_media_hw::probe_h264_nvdec().is_ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    ssc_media_hw::probe_h264_nvdec().is_ok()
 }
 
-/// True only when an H.264 receive leg exists on this machine. Windows needs
-/// an activatable hardware MFT plus a D3D11 renderer; Linux needs either NVDEC
-/// or the OpenH264 software decoder to decode the probe stream. Swap-chain
-/// creation is still verified per session (a failure there demotes to JPEG via
-/// reconnect).
-fn native_decode_available() -> bool {
+/// True only when an H.264 receive leg exists on this machine, plus whether
+/// that leg is hardware-backed. Windows needs an activatable decoder MFT plus
+/// a D3D11 renderer (the MFT may be a software transform, which is reported as
+/// such); Linux needs either NVDEC or the OpenH264 software decoder to decode
+/// the probe stream. Swap-chain creation is still verified per session (a
+/// failure there demotes to JPEG via reconnect).
+fn native_decode() -> Option<bool> {
     if crate::media_host::force_no_hw() {
-        return false;
+        return None;
     }
     #[cfg(windows)]
     {
-        ssc_media_hw::probe_h264_decoder_mft().is_ok() && ssc_render::probe().is_ok()
+        let decoder = ssc_media_hw::probe_h264_decoder_mft().ok()?;
+        ssc_render::probe().ok()?;
+        Some(decoder.hardware)
     }
     #[cfg(target_os = "linux")]
     {
-        hardware_decode_available() || ssc_media_hw::probe_h264_software_decoder().is_ok()
+        let hardware = hardware_decode_available();
+        if hardware || ssc_media_hw::probe_h264_software_decoder().is_ok() {
+            Some(hardware)
+        } else {
+            None
+        }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        false
+        None
     }
 }
 
 fn h264_enabled(no_decode: bool, no_zc: bool) -> bool {
-    !no_decode && !no_zc && native_decode_available()
+    !no_decode && !no_zc && native_decode().is_some()
 }
 
 /// Capabilities for an explicit decode decision; separated so tests stay
@@ -118,10 +122,14 @@ fn caps_for_h264(h264: bool, hw: bool) -> MediaCaps {
             opus_48k_stereo: true,
         },
         media_features: if h264 { FEATURE_H264_WIRE } else { 0 },
-        // T2 (native GPU presentation) exists only on Windows today; Linux
-        // decodes on the GPU but still presents through the RGBA canvas.
+        // T2 (native GPU presentation without a transfer) exists only when the
+        // decoder itself is hardware-backed on Windows; a software decode that
+        // uploads into the renderer is the counted-upload tier T1, and Linux
+        // still presents through the RGBA canvas (T0).
         copy_tier: if h264 && hw && cfg!(windows) {
             CopyTier::T2
+        } else if h264 && cfg!(windows) {
+            CopyTier::T1
         } else {
             CopyTier::T0
         },
@@ -129,16 +137,13 @@ fn caps_for_h264(h264: bool, hw: bool) -> MediaCaps {
 }
 
 /// Viewer capabilities for the media handshake. H.264 is offered only when a
-/// working decoder exists; JPEG and Opus playback always are.
+/// working decoder exists; JPEG and Opus playback always are. `hw_decode` and
+/// the copy tier follow what the probe really activated: a software MFT that
+/// uploads into a D3D11 texture is a counted upload (T1), never T2.
 pub fn viewer_caps_with(no_decode: bool, no_zc: bool) -> MediaCaps {
     let h264 = h264_enabled(no_decode, no_zc);
-    let hw = h264 && (cfg!(windows) || hardware_decode_available());
+    let hw = h264 && native_decode().unwrap_or(false);
     caps_for_h264(h264, hw)
-}
-
-/// Capabilities used by the session: forced-failure switches applied.
-pub fn viewer_caps() -> MediaCaps {
-    viewer_caps_with(force_no_decode(), force_no_zc())
 }
 
 /// Validates the host's `MediaSelect` against what this viewer advertised.
@@ -251,7 +256,13 @@ mod tests {
         assert_eq!(sw.codecs, vec![VideoCodec::H264, VideoCodec::Jpeg]);
         assert!(!sw.hw_decode);
         assert_eq!(sw.media_features, FEATURE_H264_WIRE);
-        assert_eq!(sw.copy_tier, CopyTier::T0);
+        if cfg!(windows) {
+            // Windows still presents through the D3D11 renderer, so a software
+            // MFT costs exactly one counted upload per frame: T1, not T0.
+            assert_eq!(sw.copy_tier, CopyTier::T1);
+        } else {
+            assert_eq!(sw.copy_tier, CopyTier::T0);
+        }
     }
 
     #[test]

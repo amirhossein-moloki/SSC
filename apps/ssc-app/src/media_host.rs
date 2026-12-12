@@ -91,6 +91,9 @@ pub fn host_caps(width: u32, height: u32, fps: u32) -> MediaCaps {
 pub struct H264Packet {
     pub ts_us: u64,
     pub data: Vec<u8>,
+    /// Driver-reported picture type. The viewer re-derives IDR units from the
+    /// payload, so only the host encoder thread reads this (drop recovery).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub keyframe: bool,
 }
 
@@ -154,15 +157,6 @@ pub struct MediaRx {
     /// JPEG without opening a second portal stream. `None` on Windows, where
     /// the WGC source stays with the session.
     pub parked_capture: Option<Arc<Mutex<Option<ParkedCapture>>>>,
-}
-
-impl MediaRx {
-    pub fn death(&self) -> Option<String> {
-        self.death_reason
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
 }
 
 /// Spawns the dedicated encoder thread (blocking OS work stays off the async
@@ -358,33 +352,20 @@ pub fn spawn_encoder(fps: u32) -> Result<MediaRx, String> {
     run_spawn_encoder(fps)
 }
 
+/// Consecutive duplication re-creations allowed before the leg gives up. A
+/// flapping display topology (or a driver that keeps resetting the device)
+/// must not turn into an endless restart loop.
+#[cfg(windows)]
+const MAX_DUPLICATION_RECREATIONS: u32 = 3;
+
 #[cfg(windows)]
 fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
-    let mut duplicator =
-        ssc_media_hw::DesktopDuplicator::new().map_err(|e| format!("desktop duplication: {e}"))?;
-    let (width, height) = duplicator.dimensions();
-    let mut encoder = ssc_media_hw::NvencEncoder::with_device(
-        duplicator.device(),
-        width,
-        height,
-        fps,
-        bitrate_kbps(width, height),
-    )
-    .map_err(|e| format!("hardware encoder: {e}"))?;
-    tracing::info!(
-        backend = encoder.info().backend,
-        width,
-        height,
-        fps,
-        bitrate_kbps = bitrate_kbps(width, height),
-        "accelerated host path active (T1)"
-    );
-    let backend = encoder.info().backend.to_string();
-
     let (tx, rx) = tokio::sync::mpsc::channel::<H264Packet>(4);
     let counters = Arc::new(StageCounters::default());
     let dead = Arc::new(AtomicBool::new(false));
     let death_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::sync_channel::<Result<(String, u32, u32), String>>(0);
 
     let counter_clone = Arc::clone(&counters);
     let dead_clone = Arc::clone(&dead);
@@ -392,30 +373,107 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
     std::thread::Builder::new()
         .name("ssc-media-encoder".into())
         .spawn(move || {
+            // The duplicator and the encoder are created *inside* this thread
+            // and never leave it: the encoder owns a raw NVENC session handle
+            // and is not `Send`, and D3D11/DXGI objects stay on the thread
+            // that created them. A rendezvous reports startup to the caller.
+            let mut duplicator = match ssc_media_hw::DesktopDuplicator::new() {
+                Ok(duplicator) => duplicator,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("desktop duplication: {e}")));
+                    return;
+                }
+            };
+            let (width, height) = duplicator.dimensions();
+            let mut encoder = match ssc_media_hw::NvencEncoder::with_device(
+                duplicator.device(),
+                width,
+                height,
+                fps,
+                bitrate_kbps(width, height),
+            ) {
+                Ok(encoder) => encoder,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("hardware encoder: {e}")));
+                    return;
+                }
+            };
+            let backend = encoder.info().backend.to_string();
+            tracing::info!(
+                backend = %backend,
+                width,
+                height,
+                fps,
+                bitrate_kbps = bitrate_kbps(width, height),
+                "accelerated host path active (T1)"
+            );
+            if ready_tx.send(Ok((backend, width, height))).is_err() {
+                return; // the session already gave up on the accelerated path
+            }
+
             let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
+            // `AcquireNextFrame` returns as soon as the desktop changes, which on
+            // a 144 Hz monitor is far above the negotiated rate. Encoding every
+            // arrival would send the negotiated bitrate many times over, so the
+            // loop keeps its own grid and drops arrivals that land early.
+            let _ = &frame_interval;
             let mut out = vec![0u8; width as usize * height as usize];
             let mut next_deadline = Instant::now();
             let mut luid_reported = false;
+            let mut pending_recreations = 0u32;
+            let mut since_keyframe = 0u32;
             loop {
                 let now = Instant::now();
-                if now < next_deadline {
-                    next_deadline = now;
+                let mut timeout_ms = next_deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                if now >= next_deadline {
+                    // Behind schedule: resynchronize instead of bursting the
+                    // frames that piled up while the encoder was busy.
+                    next_deadline = now + frame_interval;
+                    timeout_ms = 0;
                 }
-                let wait = next_deadline
-                    .checked_duration_since(now)
-                    .unwrap_or(Duration::ZERO);
-                let timeout_ms = wait.as_millis().min(u32::MAX as u128) as u32;
                 let frame = match duplicator.acquire(timeout_ms) {
                     Ok(Some(frame)) => frame,
-                    Ok(None) => {
-                        next_deadline += frame_interval;
-                        continue;
+                    Ok(None) => continue,
+                    Err(ssc_media_hw::MediaError::DeviceLost(reason)) => {
+                        pending_recreations += 1;
+                        if pending_recreations > MAX_DUPLICATION_RECREATIONS {
+                            fail(
+                                &dead_clone,
+                                &reason_clone,
+                                format!("capture lost: {reason}"),
+                            );
+                            break;
+                        }
+                        match duplicator.recreate() {
+                            Ok(()) => {
+                                tracing::warn!(
+                                    attempt = pending_recreations,
+                                    reason = %reason,
+                                    "desktop duplication re-created after a device loss"
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                fail(&dead_clone, &reason_clone, format!("capture lost: {e}"));
+                                break;
+                            }
+                        }
                     }
                     Err(e) => {
                         fail(&dead_clone, &reason_clone, format!("capture lost: {e}"));
                         break;
                     }
                 };
+                pending_recreations = 0;
+                if Instant::now() < next_deadline {
+                    // Early arrival: release it and wait for the next grid slot.
+                    // The duplication always holds the newest desktop image, so
+                    // nothing is lost except a redundant encode.
+                    continue;
+                }
                 if !luid_reported {
                     luid_reported = true;
                     tracing::debug!(
@@ -424,6 +482,9 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                     );
                 }
                 if (frame.width, frame.height) != (width, height) {
+                    // The viewer's decoder and renderer are bound to the
+                    // negotiated size, so the session renegotiates on reconnect
+                    // instead of streaming a second geometry mid-session.
                     fail(
                         &dead_clone,
                         &reason_clone,
@@ -434,20 +495,44 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                     );
                     break;
                 }
-                let texture: &ssc_media_hw::SurfaceFrame = &frame;
+                next_deadline = Instant::now() + frame_interval;
                 let capture_ts_us = ssc_capture::now_us();
-                match encoder.encode_surface(texture, &mut out) {
+                match encoder.encode_surface(&frame, &mut out) {
                     Ok(packet) => {
+                        // Copy accounting comes from the encoder's own record
+                        // of the path it just used (ADR-027), never from an
+                        // assumption about the texture input.
+                        let (upload, readback) = encoder.last_copies();
+                        let pixel_bytes = u64::from(frame.width) * u64::from(frame.height) * 4;
+                        if upload > 0 {
+                            counter_clone
+                                .cpu_to_gpu_bytes
+                                .fetch_add(pixel_bytes * u64::from(upload), Ordering::Relaxed);
+                        }
+                        if readback > 0 {
+                            counter_clone
+                                .gpu_to_cpu_bytes
+                                .fetch_add(pixel_bytes * u64::from(readback), Ordering::Relaxed);
+                        }
                         counter_clone.frames.fetch_add(1, Ordering::Relaxed);
                         let pkt = H264Packet {
                             ts_us: capture_ts_us,
                             data: out[..packet.size].to_vec(),
                             keyframe: packet.is_keyframe_hint,
                         };
+                        let is_keyframe = pkt.keyframe;
                         match tx.try_send(pkt) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                since_keyframe = if is_keyframe { 0 } else { since_keyframe + 1 };
+                            }
                             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                 counter_clone.dropped.fetch_add(1, Ordering::Relaxed);
+                                // The viewer waits for an IDR after a gap, so ask
+                                // NVENC for one instead of letting it wait for
+                                // the end of the current GOP.
+                                if since_keyframe > 0 {
+                                    encoder.request_idr();
+                                }
                             }
                             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                         }
@@ -457,22 +542,28 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                         break;
                     }
                 }
-                next_deadline += frame_interval;
             }
-            drop(duplicator);
+            // Explicit teardown order: the encoder session must be destroyed
+            // before the duplication object and the device it was opened on.
             drop(encoder);
+            drop(duplicator);
         })
         .map_err(|e| format!("encoder thread: {e}"))?;
-    Ok(MediaRx {
-        packets: rx,
-        counters,
-        dead,
-        death_reason,
-        width,
-        height,
-        backend,
-        parked_capture: None,
-    })
+
+    match ready_rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok((backend, width, height))) => Ok(MediaRx {
+            packets: rx,
+            counters,
+            dead,
+            death_reason,
+            width,
+            height,
+            backend,
+            parked_capture: None,
+        }),
+        Ok(Err(message)) => Err(message),
+        Err(_) => Err("hardware encoder did not initialize within 10 s".into()),
+    }
 }
 
 fn fail(dead: &AtomicBool, reason: &Mutex<Option<String>>, message: String) {

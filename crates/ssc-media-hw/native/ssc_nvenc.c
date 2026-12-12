@@ -23,6 +23,7 @@ typedef struct SscNvencEncoder {
     uint32_t height;
     uint32_t frame_idx;
     uint32_t input_pitch;
+    int force_idr;
 } SscNvencEncoder;
 
 static char *append_str(char *p, char *end, const char *s) {
@@ -64,6 +65,11 @@ static int32_t last_error(SscNvencEncoder *e, char *err, uint32_t err_cap, const
         append_str(p, end, detail);
     }
     return -1;
+}
+
+/* The driver reports the real picture type of the locked bitstream. */
+static uint32_t is_key_picture(NV_ENC_PIC_TYPE t) {
+    return (t == NV_ENC_PIC_TYPE_IDR || t == NV_ENC_PIC_TYPE_I) ? 1u : 0u;
 }
 
 uint32_t ssc_nvenc_driver_api_version(void) {
@@ -255,10 +261,12 @@ int32_t ssc_nvenc_encode(
     uint32_t out_cap,
     uint32_t *out_len,
     uint64_t *pts,
+    uint32_t *keyframe,
     char *err,
     uint32_t err_cap)
 {
     if (out_len) *out_len = 0;
+    if (keyframe) *keyframe = 0;
     if (!e || !nv12 || !out || !out_len) { set_err(err, err_cap, "invalid argument", 0); return -2; }
     uint64_t need = (uint64_t)e->width * e->height * 3u / 2u;
     if (nv12_len < need) { set_err(err, err_cap, "NV12 buffer too small", 0); return -2; }
@@ -295,6 +303,8 @@ int32_t ssc_nvenc_encode(
     pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pp.frameIdx = e->frame_idx;
     pp.inputTimeStamp = e->frame_idx;
+    pp.encodePicFlags = e->force_idr ? NV_ENC_PIC_FLAG_FORCEIDR : 0;
+    e->force_idr = 0;
     st = e->fn.nvEncEncodePicture(e->encoder, &pp);
     if (st != NV_ENC_SUCCESS) { last_error(e, err, err_cap, "NvEncEncodePicture"); return -4; }
 
@@ -311,6 +321,7 @@ int32_t ssc_nvenc_encode(
         memcpy(out, lb.bitstreamBufferPtr, size);
         *out_len = size;
         if (pts) *pts = lb.outputTimeStamp;
+        if (keyframe) *keyframe = is_key_picture(lb.pictureType);
         rc = 0;
     } else {
         set_err(err, err_cap, "output buffer too small", (int32_t)size);
@@ -325,6 +336,14 @@ const char *ssc_nvenc_backend_name(void) {
 }
 
 /*
+ * Ask the next encoded picture to be an IDR (stream recovery, viewer
+ * reconnect). The flag is consumed by the next encode call.
+ */
+void ssc_nvenc_request_idr(SscNvencEncoder *e) {
+    if (e) e->force_idr = 1;
+}
+
+/*
  * Encode straight from a D3D11 BGRA texture (capture surface, Tier T1):
  * NVENC reads the resource on the GPU, so there is no CPU readback and no
  * staging upload. The texture is registered for the duration of one frame.
@@ -336,10 +355,12 @@ int32_t ssc_nvenc_encode_texture(
     uint32_t out_cap,
     uint32_t *out_len,
     uint64_t *pts,
+    uint32_t *keyframe,
     char *err,
     uint32_t err_cap)
 {
     if (out_len) *out_len = 0;
+    if (keyframe) *keyframe = 0;
     if (!e || !d3d11_texture || !out || !out_len) {
         set_err(err, err_cap, "invalid argument", 0);
         return -2;
@@ -359,19 +380,35 @@ int32_t ssc_nvenc_encode_texture(
     NVENCSTATUS st = e->fn.nvEncRegisterResource(e->encoder, &rr);
     if (st != NV_ENC_SUCCESS) { last_error(e, err, err_cap, "NvEncRegisterResource"); return -3; }
 
+    /* NV_ENC_PIC_PARAMS::inputBuffer must be the mapped pointer, never the
+     * registered handle (nvEncodeAPI.h). */
+    NV_ENC_MAP_INPUT_RESOURCE map;
+    memset(&map, 0, sizeof(map));
+    map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+    map.registeredResource = rr.registeredResource;
+    st = e->fn.nvEncMapInputResource(e->encoder, &map);
+    if (st != NV_ENC_SUCCESS) {
+        last_error(e, err, err_cap, "NvEncMapInputResource");
+        e->fn.nvEncUnregisterResource(e->encoder, rr.registeredResource);
+        return -3;
+    }
+
     NV_ENC_PIC_PARAMS pp;
     memset(&pp, 0, sizeof(pp));
     pp.version = NV_ENC_PIC_PARAMS_VER;
     pp.inputWidth = e->width;
     pp.inputHeight = e->height;
     pp.inputPitch = 0;
-    pp.inputBuffer = rr.registeredResource;
+    pp.inputBuffer = map.mappedResource;
     pp.outputBitstream = e->bitstream;
-    pp.bufferFmt = NV_ENC_BUFFER_FORMAT_ARGB;
+    pp.bufferFmt = map.mappedBufferFmt;
     pp.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
     pp.frameIdx = e->frame_idx;
     pp.inputTimeStamp = e->frame_idx;
+    pp.encodePicFlags = e->force_idr ? NV_ENC_PIC_FLAG_FORCEIDR : 0;
+    e->force_idr = 0;
     st = e->fn.nvEncEncodePicture(e->encoder, &pp);
+    e->fn.nvEncUnmapInputResource(e->encoder, map.mappedResource);
     if (st != NV_ENC_SUCCESS) {
         last_error(e, err, err_cap, "NvEncEncodePicture(texture)");
         e->fn.nvEncUnregisterResource(e->encoder, rr.registeredResource);
@@ -395,6 +432,7 @@ int32_t ssc_nvenc_encode_texture(
         memcpy(out, lb.bitstreamBufferPtr, size);
         *out_len = size;
         if (pts) *pts = lb.outputTimeStamp;
+        if (keyframe) *keyframe = is_key_picture(lb.pictureType);
         rc = 0;
     } else {
         set_err(err, err_cap, "output buffer too small", (int32_t)size);

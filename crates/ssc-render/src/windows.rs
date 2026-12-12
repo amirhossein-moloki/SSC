@@ -5,6 +5,7 @@
 //! Public methods take safe Rust types only (`&DecodedFrame`, `Rect`); no
 //! pixel data is ever read back or logged.
 
+use ssc_media_hw::h264::{YuvColor, YuvMatrix};
 use ssc_media_hw::{DecodedFrame, SharedDevice};
 use windows::core::{w, Interface};
 use windows::Win32::Foundation::{HWND, RECT};
@@ -12,10 +13,11 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
     ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
-    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -90,6 +92,9 @@ pub struct D3d11Renderer {
     height: u32,
     frame_width: u32,
     frame_height: u32,
+    /// Colour description currently programmed into the VideoProcessor; the
+    /// stream's SPS can change it mid-session.
+    applied_color: Option<YuvColor>,
     visible: bool,
 }
 
@@ -158,6 +163,7 @@ impl D3d11Renderer {
             height,
             frame_width: width,
             frame_height: height,
+            applied_color: None,
             visible: false,
         };
         renderer.attach_output()?;
@@ -224,40 +230,73 @@ impl D3d11Renderer {
     }
 
     /// Present one decoded NV12 frame. Returns the GPU→GPU bytes moved by the
-    /// VideoProcessor blit (read NV12 + write BGRA), for ADR-027 counters.
-    pub fn present(&mut self, frame: &DecodedFrame) -> Result<u64, RenderError> {
+    /// VideoProcessor blit (read NV12 + write BGRA), for ADR-027 counters, or
+    /// `None` when the surface is hidden (the UI has not given it a rectangle
+    /// yet) and nothing reached the screen. A caller must not count a `None` as
+    /// a presented frame.
+    pub fn present(&mut self, frame: &DecodedFrame) -> Result<Option<u64>, RenderError> {
         if !self.visible {
-            return Ok(0);
+            return Ok(None);
         }
         if frame.width != self.frame_width || frame.height != self.frame_height {
             self.reconfigure(frame.width, frame.height)?;
         }
         self.ensure_input_view(frame)?;
-        let input = self
-            .input_view
-            .as_ref()
-            .ok_or_else(|| RenderError::Failed("no input view".into()))?
-            .clone();
         let output = self
             .output_view
             .as_ref()
             .ok_or_else(|| RenderError::Failed("no output view".into()))?
             .clone();
+        self.blit(frame, &output)?;
+        // SAFETY: Present on a live flip-model swap chain; vsync interval 1.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.swap
+                .as_ref()
+                .ok_or_else(|| RenderError::Failed("swap chain released".into()))?
+                .Present(1, DXGI_PRESENT(0))
+                .ok()
+                .map_err(map_device_error)?;
+        }
+        Ok(Some(
+            frame.nv12_bytes() + u64::from(self.width) * u64::from(self.height) * 4,
+        ))
+    }
 
+    /// Runs the VideoProcessor conversion of one frame into `output`. The
+    /// source rectangle is the cropped picture, not the padded surface, and
+    /// the conversion uses the stream's own colour description.
+    fn blit(
+        &mut self,
+        frame: &DecodedFrame,
+        output: &ID3D11VideoProcessorOutputView,
+    ) -> Result<(), RenderError> {
+        let processor = self
+            .processor
+            .as_ref()
+            .ok_or_else(|| RenderError::Failed("no video processor".into()))?;
+        let input = self
+            .input_view
+            .as_ref()
+            .ok_or_else(|| RenderError::Failed("no input view".into()))?
+            .clone();
+
+        let source_width = frame.display_width.min(frame.width).max(2);
+        let source_height = frame.display_height.min(frame.height).max(2);
         let src = RECT {
             left: 0,
             top: 0,
-            right: frame.width as i32,
-            bottom: frame.height as i32,
+            right: source_width as i32,
+            bottom: source_height as i32,
         };
-        let fitted = fit_contain(frame.width, frame.height, self.width, self.height);
+        let fitted = fit_contain(source_width, source_height, self.width, self.height);
         let dst = RECT {
             left: fitted.x,
             top: fitted.y,
             right: fitted.x + fitted.width as i32,
             bottom: fitted.y + fitted.height as i32,
         };
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             OutputIndex: 0,
             InputFrameOrField: 0,
@@ -269,15 +308,25 @@ impl D3d11Renderer {
             ppPastSurfacesRight: core::ptr::null_mut(),
             pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
             ppFutureSurfacesRight: core::ptr::null_mut(),
-        };
-        let processor = self
-            .processor
-            .as_ref()
-            .ok_or_else(|| RenderError::Failed("no video processor".into()))?;
+        }];
+        if self.applied_color != Some(frame.color) {
+            let stream_space = stream_color_space(frame.color);
+            let output_space = output_color_space();
+            // SAFETY: the processor is live and both descriptors are plain
+            // values on this stack frame.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.video_context
+                    .VideoProcessorSetStreamColorSpace(processor, 0, &stream_space);
+                self.video_context
+                    .VideoProcessorSetOutputColorSpace(processor, &output_space);
+            }
+            self.applied_color = Some(frame.color);
+        }
         // SAFETY: all interfaces are live; the stream describes the input view
-        // and the output view wraps the current back buffer.
+        // and the output view wraps the target surface.
         #[allow(unsafe_code)]
-        unsafe {
+        let result = unsafe {
             self.video_context.VideoProcessorSetStreamFrameFormat(
                 processor,
                 0,
@@ -288,20 +337,19 @@ impl D3d11Renderer {
             self.video_context
                 .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst));
             self.video_context
-                .VideoProcessorBlt(processor, &output, 0, &[stream])
-                .map_err(map_device_error)?;
-        }
-        // SAFETY: Present on a live flip-model swap chain; vsync interval 1.
+                .VideoProcessorBlt(processor, output, 0, &streams)
+        };
+        // The stream owns one reference to the input view; nothing releases it
+        // for us, so a frame-by-frame leak would grow without this.
+        // SAFETY: both slots were initialised above and are not used again.
         #[allow(unsafe_code)]
         unsafe {
-            self.swap
-                .as_ref()
-                .ok_or_else(|| RenderError::Failed("swap chain released".into()))?
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .map_err(map_device_error)?;
+            drop(core::mem::ManuallyDrop::take(&mut streams[0].pInputSurface));
+            drop(core::mem::ManuallyDrop::take(
+                &mut streams[0].pInputSurfaceRight,
+            ));
         }
-        Ok(frame.nv12_bytes() + u64::from(self.width) * u64::from(self.height) * 4)
+        result.map_err(map_device_error)
     }
 
     fn ensure_input_view(&mut self, frame: &DecodedFrame) -> Result<(), RenderError> {
@@ -534,5 +582,447 @@ fn map_device_error(e: windows::core::Error) -> RenderError {
         RenderError::DeviceLost(e.to_string())
     } else {
         RenderError::Failed(e.to_string())
+    }
+}
+
+/// `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` is a bitfield:
+/// `Usage:1 | RGB_Range:1 | YCbCr_Matrix:1 | YCbCr_xvYCC:1 | Nominal_Range:2`.
+/// Playback usage, full-range RGB (irrelevant for a YCbCr input) and no xvYCC
+/// are the defaults; only the matrix and the nominal range carry the stream's
+/// colour description.
+fn stream_color_space(color: YuvColor) -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    let matrix = u32::from(matches!(color.matrix, YuvMatrix::Bt709));
+    let nominal_range = if color.full_range { 2 } else { 1 };
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        _bitfield: (matrix << 2) | (nominal_range << 4),
+    }
+}
+
+/// The swap chain is BGRA8 at full range, which is what the bitfield's
+/// default RGB range and the 0-255 nominal range describe.
+fn output_color_space() -> D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+
+    const SIZE: u32 = 64;
+
+    /// Four flat YCbCr patches: saturated red, green, blue and white. A wrong
+    /// matrix, a swapped chroma order or a wrong range moves every one of
+    /// them by far more than the tolerance below.
+    const PATCHES: [(u8, u8, u8); 4] = [
+        (81, 90, 240),
+        (145, 54, 34),
+        (41, 240, 110),
+        (235, 128, 128),
+    ];
+
+    fn nv12_source() -> Vec<u8> {
+        let mut data = vec![0u8; (SIZE * SIZE * 3 / 2) as usize];
+        let plane = (SIZE * SIZE) as usize;
+        for y in 0..SIZE as usize {
+            for x in 0..SIZE as usize {
+                let patch = PATCHES[(x / 32) + 2 * (y / 32)];
+                data[y * SIZE as usize + x] = patch.0;
+            }
+        }
+        for y in 0..SIZE as usize / 2 {
+            for x in 0..SIZE as usize / 2 {
+                let patch = PATCHES[(x / 16) + 2 * (y / 16)];
+                let index = plane + y * SIZE as usize + x * 2;
+                data[index] = patch.1;
+                data[index + 1] = patch.2;
+            }
+        }
+        data
+    }
+
+    /// Independent CPU reference for the conversion the VideoProcessor must
+    /// perform, written from the ITU-R formulas rather than from this crate.
+    fn reference(y: u8, u: u8, v: u8, color: YuvColor) -> [f32; 3] {
+        let (luma, cb, cr) = if color.full_range {
+            (f32::from(y), f32::from(u) - 128.0, f32::from(v) - 128.0)
+        } else {
+            (
+                (f32::from(y) - 16.0) * 255.0 / 219.0,
+                (f32::from(u) - 128.0) * 255.0 / 224.0,
+                (f32::from(v) - 128.0) * 255.0 / 224.0,
+            )
+        };
+        let (kr, kb) = match color.matrix {
+            YuvMatrix::Bt601 => (0.299f32, 0.114f32),
+            YuvMatrix::Bt709 => (0.2126f32, 0.0722f32),
+        };
+        let kg = 1.0 - kr - kb;
+        let red = luma + (2.0 - 2.0 * kr) * cr;
+        let blue = luma + (2.0 - 2.0 * kb) * cb;
+        let green = (luma - kr * red - kb * blue) / kg;
+        // The VideoProcessor writes 8-bit RGB, so an out-of-gamut patch is
+        // clamped: saturated patches are deliberately outside 0..255.
+        [
+            red.clamp(0.0, 255.0),
+            green.clamp(0.0, 255.0),
+            blue.clamp(0.0, 255.0),
+        ]
+    }
+
+    fn texture(
+        device: &ID3D11Device,
+        format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE,
+        bind: u32,
+        cpu: u32,
+    ) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: SIZE,
+            Height: SIZE,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: usage,
+            BindFlags: bind,
+            CPUAccessFlags: cpu,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        // SAFETY: desc is a live stack value; the out-parameter is owned here.
+        #[allow(unsafe_code)]
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .expect("texture");
+        }
+        texture.expect("texture")
+    }
+
+    fn detached(device: &SharedDevice) -> D3d11Renderer {
+        let video_device: ID3D11VideoDevice = device.device().cast().expect("video device");
+        let context = get_context(device.device()).expect("context");
+        let video_context: ID3D11VideoContext = context.cast().expect("video context");
+        let enumerator = create_enumerator(&video_device, SIZE, SIZE).expect("enumerator");
+        let processor = create_processor(&video_device, &enumerator).expect("processor");
+        D3d11Renderer {
+            hwnd: HWND::default(),
+            swap: None,
+            video_device,
+            video_context,
+            enumerator: Some(enumerator),
+            processor: Some(processor),
+            output_view: None,
+            input_view: None,
+            input_key: None,
+            width: SIZE,
+            height: SIZE,
+            frame_width: SIZE,
+            frame_height: SIZE,
+            applied_color: None,
+            visible: true,
+        }
+    }
+
+    /// Renders one synthetic NV12 picture with the given colour description
+    /// and returns the worst per-channel difference against the CPU reference.
+    fn worst_difference(color: YuvColor) -> u32 {
+        let device = SharedDevice::new().expect("device");
+        let context = get_context(device.device()).expect("context");
+        let mut renderer = detached(&device);
+
+        let source = texture(
+            device.device(),
+            DXGI_FORMAT_NV12,
+            D3D11_USAGE_DEFAULT,
+            // NV12 cannot carry D3D11_BIND_SHADER_RESOURCE, and a texture
+            // created with it is rejected by CreateVideoProcessorInputView.
+            0,
+            0,
+        );
+        let data = nv12_source();
+        let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            source.cast().expect("resource");
+        // SAFETY: the buffer holds SIZE*SIZE*3/2 bytes and the pitch is SIZE.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.UpdateSubresource(&resource, 0, None, data.as_ptr().cast(), SIZE, 0);
+        }
+
+        let target = texture(
+            device.device(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        );
+        let staging = texture(
+            device.device(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        );
+        let enumerator = renderer.enumerator.as_ref().expect("enumerator");
+        let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous:
+                windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+        };
+        let mut output_view = None;
+        // SAFETY: the texture and enumerator are live.
+        #[allow(unsafe_code)]
+        unsafe {
+            renderer
+                .video_device
+                .CreateVideoProcessorOutputView(
+                    &target,
+                    enumerator,
+                    &view_desc,
+                    Some(&mut output_view),
+                )
+                .expect("output view");
+        }
+        let output_view = output_view.expect("output view");
+
+        let frame = DecodedFrame::from_nv12_texture(source, 0, 0, color).expect("frame");
+        renderer.ensure_input_view(&frame).expect("input view");
+        renderer.blit(&frame, &output_view).expect("blit");
+
+        let target_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            target.cast().expect("resource");
+        let staging_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            staging.cast().expect("resource");
+        // SAFETY: both resources are live and share the same description.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.CopyResource(&staging_resource, &target_resource);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: the staging texture is mapped for reading only and unmapped
+        // before it is dropped.
+        #[allow(unsafe_code)]
+        unsafe {
+            context
+                .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+        }
+        let pitch = mapped.RowPitch as usize;
+        let mut worst = 0u32;
+        // SAFETY: `mapped.pData` points at pitch*SIZE readable bytes until the
+        // matching Unmap below.
+        #[allow(unsafe_code)]
+        let pixels =
+            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * SIZE as usize) };
+        for (index, (y, u, v)) in PATCHES.iter().enumerate() {
+            let px = (index % 2) * 32 + 16;
+            let py = (index / 2) * 32 + 16;
+            let offset = py * pitch + px * 4;
+            let blue = f32::from(pixels[offset]);
+            let green = f32::from(pixels[offset + 1]);
+            let red = f32::from(pixels[offset + 2]);
+            let expected = reference(*y, *u, *v, color);
+            for (got, want) in [
+                (red, expected[0]),
+                (green, expected[1]),
+                (blue, expected[2]),
+            ] {
+                let difference = (got - want).abs().round() as u32;
+                worst = worst.max(difference);
+            }
+            println!(
+                "patch {index}: yuv=({y},{u},{v}) got=({red},{green},{blue}) want=({:.0},{:.0},{:.0})",
+                expected[0], expected[1], expected[2]
+            );
+        }
+        // SAFETY: pairs with the Map above.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.Unmap(&staging_resource, 0);
+        }
+        worst
+    }
+
+    /// The VideoProcessor must convert exactly the way the stream's colour
+    /// description says: matrix and range both matter, and a wrong chroma
+    /// order or a swapped U/V plane would move these patches far away.
+    #[test]
+    #[ignore = "requires a D3D11 GPU with a video processor"]
+    fn video_processor_converts_with_the_declared_colour_description() {
+        for color in [
+            YuvColor {
+                matrix: YuvMatrix::Bt601,
+                full_range: false,
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt709,
+                full_range: false,
+            },
+            YuvColor {
+                matrix: YuvMatrix::Bt709,
+                full_range: true,
+            },
+        ] {
+            let worst = worst_difference(color);
+            println!("{color:?}: worst channel difference {worst}");
+            assert!(worst <= 4, "{color:?} is off by {worst}");
+        }
+    }
+
+    /// A source rectangle that is smaller than the padded surface must crop:
+    /// the padding rows of a decoder surface are not picture content.
+    #[test]
+    #[ignore = "requires a D3D11 GPU with a video processor"]
+    fn the_source_rectangle_crops_the_padded_surface() {
+        let device = SharedDevice::new().expect("device");
+        let context = get_context(device.device()).expect("context");
+        let mut renderer = detached(&device);
+
+        // 64x64 surface whose lower half is black padding; the picture is the
+        // top 32 rows (colour patches), the rest is decoder padding at luma 16
+        // and neutral chroma.
+        let mut data = nv12_source();
+        let plane = (SIZE * SIZE) as usize;
+        for row in 0..SIZE as usize {
+            for column in 0..SIZE as usize {
+                if row >= 32 {
+                    data[row * SIZE as usize + column] = 16;
+                }
+            }
+        }
+        for row in 0..SIZE as usize / 2 {
+            for column in 0..SIZE as usize {
+                if row >= 16 {
+                    data[plane + row * SIZE as usize + column] = 128;
+                }
+            }
+        }
+        let source = texture(device.device(), DXGI_FORMAT_NV12, D3D11_USAGE_DEFAULT, 0, 0);
+        let resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            source.cast().expect("resource");
+        // SAFETY: the buffer holds SIZE*SIZE*3/2 bytes and the pitch is SIZE.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.UpdateSubresource(&resource, 0, None, data.as_ptr().cast(), SIZE, 0);
+        }
+        let target = texture(
+            device.device(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_DEFAULT,
+            D3D11_BIND_RENDER_TARGET.0 as u32,
+            0,
+        );
+        let staging = texture(
+            device.device(),
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            D3D11_USAGE_STAGING,
+            0,
+            D3D11_CPU_ACCESS_READ.0 as u32,
+        );
+        let enumerator = renderer.enumerator.as_ref().expect("enumerator");
+        let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous:
+                windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+        };
+        let mut output_view = None;
+        // SAFETY: the texture and enumerator are live.
+        #[allow(unsafe_code)]
+        unsafe {
+            renderer
+                .video_device
+                .CreateVideoProcessorOutputView(
+                    &target,
+                    enumerator,
+                    &view_desc,
+                    Some(&mut output_view),
+                )
+                .expect("output view");
+        }
+        let output_view = output_view.expect("output view");
+        // A fresh texture is uninitialized; blank it so "untouched" means the
+        // blit did not draw there instead of meaning "was never written".
+        let target_view: windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView = {
+            let mut view = None;
+            // SAFETY: the target is a live BGRA render-target texture.
+            #[allow(unsafe_code)]
+            unsafe {
+                device
+                    .device()
+                    .CreateRenderTargetView(&target, None, Some(&mut view))
+                    .expect("render target view");
+            }
+            view.expect("render target view")
+        };
+        // SAFETY: the view targets `target`; a zero colour is the marker.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.ClearRenderTargetView(&target_view, &[0.0, 0.0, 0.0, 1.0]);
+        }
+
+        let color = YuvColor {
+            matrix: YuvMatrix::Bt601,
+            full_range: false,
+        };
+        let mut frame = DecodedFrame::from_nv12_texture(source, 0, 0, color).expect("frame");
+        frame.display_width = SIZE;
+        frame.display_height = 32;
+        renderer.ensure_input_view(&frame).expect("input view");
+        renderer.blit(&frame, &output_view).expect("blit");
+
+        let target_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            target.cast().expect("resource");
+        let staging_resource: windows::Win32::Graphics::Direct3D11::ID3D11Resource =
+            staging.cast().expect("resource");
+        // SAFETY: both resources are live and share the same description.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.CopyResource(&staging_resource, &target_resource);
+        }
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: mapped for reading and unmapped below.
+        #[allow(unsafe_code)]
+        unsafe {
+            context
+                .Map(&staging_resource, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("map");
+        }
+        let pitch = mapped.RowPitch as usize;
+        // SAFETY: `mapped.pData` points at pitch*SIZE readable bytes.
+        #[allow(unsafe_code)]
+        let pixels =
+            unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * SIZE as usize) };
+        // The 32-row picture is letterboxed into the square target at rows
+        // 16..48: the middle band holds the picture and rows 8 and 56 (well
+        // inside the bars) stay untouched.
+        let top = 8 * pitch;
+        let middle = 20 * pitch + 16 * 4;
+        let bottom = 56 * pitch;
+        let untouched = [top, bottom].iter().all(|offset| {
+            pixels[*offset] == 0 && pixels[*offset + 1] == 0 && pixels[*offset + 2] == 0
+        });
+        let drawn = pixels[middle] > 0 || pixels[middle + 1] > 0 || pixels[middle + 2] > 0;
+        // SAFETY: pairs with the Map above; nothing reads `pixels` afterwards.
+        #[allow(unsafe_code)]
+        unsafe {
+            context.Unmap(&staging_resource, 0);
+        }
+        assert!(
+            untouched,
+            "the letterbox bands must stay empty when the picture is cropped"
+        );
+        assert!(drawn, "the cropped picture must be drawn");
     }
 }

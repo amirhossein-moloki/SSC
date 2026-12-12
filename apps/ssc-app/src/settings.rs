@@ -117,16 +117,26 @@ pub fn parse_bind(value: &str) -> Result<Option<IpAddr>, String> {
     Ok(Some(ip))
 }
 
+/// Bind value read from the persisted config. A saved address whose adapter is
+/// gone (unplugged LAN cable, disconnected VPN) must not stop the app from
+/// starting: it falls back to `auto`, the value a first run uses. Interactive
+/// edits still go through the strict [`parse_bind`].
+pub fn persisted_bind(value: &str) -> Option<IpAddr> {
+    match parse_bind(value) {
+        Ok(bind) => bind,
+        Err(e) => {
+            tracing::warn!(bind = %value, reason = %e, "saved bind address is gone; using auto");
+            None
+        }
+    }
+}
+
 /// Address the host listener binds to; `auto` means all IPv4 interfaces.
 pub fn host_bind_addr(bind: &str, port: u16) -> Result<SocketAddr, String> {
     match parse_bind(bind)? {
         Some(ip) => Ok(SocketAddr::new(ip, port)),
         None => Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)),
     }
-}
-
-pub fn viewer_local_bind(bind: &str) -> Result<Option<IpAddr>, String> {
-    parse_bind(bind)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -258,7 +268,7 @@ pub fn host_config(
     }
     Ok(HostConfig {
         port,
-        bind: parse_bind(&settings.network.host_bind)?,
+        bind: persisted_bind(&settings.network.host_bind),
         fps: settings.performance.stream_fps,
         quality: settings.performance.jpeg_quality,
         adaptive: settings.performance.adaptive,
@@ -299,7 +309,7 @@ pub fn viewer_config(settings: &AppSettings) -> Result<ViewerConfig, String> {
         auto_reconnect: settings.connection.auto_reconnect,
         reconnect_window: Duration::from_secs(u64::from(settings.connection.reconnect_window_s)),
         connect_timeout: Duration::from_secs(u64::from(settings.connection.connect_timeout_s)),
-        local_bind: viewer_local_bind(&settings.network.viewer_bind)?,
+        local_bind: persisted_bind(&settings.network.viewer_bind),
         send_input: settings.control.viewer_send_input,
         worker_threads: usize::from(settings.advanced.worker_threads.max(1)),
     })
@@ -411,6 +421,27 @@ mod tests {
         );
         assert!(parse_bind("not-an-ip").is_err());
         assert!(parse_bind("203.0.113.7").is_err());
+    }
+
+    #[test]
+    fn a_saved_bind_that_no_longer_exists_falls_back_to_auto() {
+        // Regression: an unplugged adapter left in config.json used to abort
+        // application startup instead of falling back to `auto`.
+        assert_eq!(persisted_bind("203.0.113.7"), None);
+        assert_eq!(persisted_bind("not-an-ip"), None);
+        assert_eq!(persisted_bind("auto"), None);
+        assert_eq!(
+            persisted_bind("127.0.0.1"),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        let mut s = AppSettings::default();
+        s.network.host_bind = "203.0.113.7".into();
+        s.network.viewer_bind = "203.0.113.7".into();
+        assert_eq!(
+            host_config(&s, Some(47600)).expect("host config").bind,
+            None
+        );
+        assert_eq!(viewer_config(&s).expect("viewer config").local_bind, None);
     }
 
     #[test]

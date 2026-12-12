@@ -269,3 +269,180 @@ matrix. **Everything Windows remains IMPLEMENTED — NOT VERIFIED.**
 | Viewer copy tier | Z2 on the NVDEC leg (one counted NV12 readback + RGBA conversion); Z3 on OpenH264 | Z1/Z0 designed (g2g only), NOT VERIFIED |
 | Viewer present | WebView canvas (WebKit internal copies UNKNOWN); native GPU plane **not implemented** | D3D11 VideoProcessor designed (g2g), NOT VERIFIED |
 | H.264 on the wire | Active and verified in-app 2026-12-12 (§2.3) | Transport present; NOT VERIFIED on Windows |
+
+## 9. Windows — Phase W1 results on real Windows (2026-12-12, appended)
+
+Machine (all numbers below): Windows 11 Pro 10.0.28000, rustc 1.100.1
+(`x86_64-pc-windows-msvc`, MSVC 14.44.35207, Windows SDK 10.0.26100.0),
+NVIDIA GeForce RTX 3050 (driver 610.88 / 32.0.16.1088), NVENC SDK driver API
+`0xd1`, D3D11 device created with feature level 11_0 + `VIDEO_SUPPORT` +
+multithread protection. Evidence: `out/w1/` (`h264-release/`, `fb-jpeg/`,
+`fb-nodecode/`, `probe-1080p.h264`).
+
+### 9.1 Decoder availability on this machine (probed, not assumed)
+
+`cargo test -p ssc-media-hw --test mft_enumerate -- --ignored --nocapture`:
+
+```
+hardware only: 0 activate(s)
+all decoders: 1 activate(s)
+  - Microsoft H264 Video Decoder MFT (D3D11-aware=None)
+```
+
+So **no hardware H.264 decoder MFT is installed** by this driver. The driver
+does report D3D11VA H.264 with NV12 output
+(`d3d11va_reports_h264_nv12` passes), but SSC has no D3D11VA bitstream/slice
+parser, so a hardware decode cannot be produced on this machine today
+(**BLOCKED**, see §9.6). The Media Foundation software MFT is the decode path
+that actually runs, and it is reported as software.
+
+### 9.2 Host: DXGI Desktop Duplication → NVENC (VERIFIED ON REAL WINDOWS)
+
+```
+# texture encode on the capture device, 1920x1080
+cargo test -p ssc-media-hw --test mf_decode -- --ignored --nocapture
+texture encode : 30 packets, 1 keyframes, 1920x1080
+                (last_copies() == (0, 0): no upload, no readback)
+
+# encoder-only ceiling (CPU NV12 upload path, release)
+ssc-cli media-probe --width 1920 --height 1080 --fps 30 --frames 600
+adapter      : NVIDIA GeForce RTX 3050
+h264 encoder : NVIDIA NVENC (H.264), driver api 0xd1
+copies/frame : upload=1 readback=0
+encode time  : p50 2.77 ms, p95 3.03 ms
+```
+
+`NvEncMapInputResource`/`NvEncUnmapInputResource` are used for the texture
+path; the reported picture type is the driver's `NV_ENC_LOCK_BITSTREAM`
+`pictureType`, not a timestamp guess; a forced IDR is honoured
+(`nvenc_reports_real_picture_types_and_honours_forced_idr`).
+
+The app host loop is now grid-paced: `AcquireNextFrame` returns on any desktop
+change, and arrivals earlier than the negotiated period are released instead of
+encoded (before the fix a 30 fps target streamed at ~99 fps on a 144 Hz
+desktop). It re-creates the duplication after `DXGI_ERROR_ACCESS_LOST` /
+`DEVICE_REMOVED` (max 3 consecutive attempts) and reports
+`capture lost: …` when it gives up.
+
+### 9.3 Viewer: Media Foundation decode → D3D11 presentation (VERIFIED ON REAL WINDOWS)
+
+```
+# decoder contract, 96x64 fixture and NVENC output
+decoder backend : Microsoft H264 Video Decoder MFT
+hardware        : false
+output format   : NV12
+output memory   : system memory NV12 → D3D11 upload
+decoded         : 90 frame(s) from 90 unit(s); 640x368 surface, 640x360 picture
+mean decode     : 0.21 ms (640x360, synthetic flat content)
+```
+
+Colour and presentation (real GPU):
+
+```
+cargo test -p ssc-render -- --ignored --nocapture
+YuvColor { Bt601, limited }: worst channel difference 0
+YuvColor { Bt709, limited }: worst channel difference 0
+YuvColor { Bt709, full }:    worst channel difference 1
+source-rectangle crop test: PASS
+
+cargo test -p ssc-render --test present -- --ignored --nocapture
+renderer backend: D3D11 VideoProcessor (flip-model swap chain)
+10 frames presented, 3168000 GPU bytes, worst present 16.91 ms (vsync)
+resize (ResizeBuffers) + picture-size change + hide/show: PASS
+```
+
+Two renderer defects were found and fixed on hardware:
+
+1. NV12 textures created with `D3D11_BIND_SHADER_RESOURCE` (NV12 is not a
+   shader-resource format) make **every** `CreateVideoProcessorInputView` fail
+   with `E_INVALIDARG`. The decoder's upload texture no longer requests it.
+2. `present()` reported success while the surface was hidden, so the app
+   counted "presented" frames that never reached the screen. It now returns
+   `None` for a hidden surface and the pipeline counts only real presents.
+
+The plane rectangle also never reached the app: the UI computed it from the
+`<canvas>`, which the H.264 path hides (no JPEG pump runs, `display:none` →
+zero rect), and the report was scheduled through `requestAnimationFrame`, which
+is paused for an occluded window. The UI now reports the video **frame**
+container directly on each status tick.
+
+### 9.4 App Host→Viewer session, 5 minutes, release (VERIFIED ON REAL WINDOWS)
+
+Run: two `target/release/ssc-app.exe` instances, loopback, 1920×1080, 30 fps
+target, 300 s. Commands in §9.7.
+
+```
+host   : streaming, 1647 frames, codec h264, encoder "NVIDIA NVENC (H.264)",
+         stage Z0, gpu_to_cpu 0 B, cpu_to_gpu 0 B, gpu_to_gpu 0 B, cpu copy 0 B
+viewer : connected, 1648 received, 1625 decoded, 0 reconnects,
+         decode 1.35 ms, present 0.115 ms, 55 dropped,
+         capture→rx p50 10.3–11.3 ms / p95 11.6–25.8 ms (per-second log),
+         capture→presented p50 12.1 ms / p95 14.6 ms / p99 14.6 ms,
+         cpu→gpu 4,919,500,800 B (= 1581 × 640×… NV12 uploads of 3,110,400 B),
+         gpu→gpu 6,562,348,800 B (= 1578 × 4,156,800 B per present),
+         gpu→cpu 0 B, cpu copy 0 B, stage Z2
+```
+
+Presented rate is **5.0 fps**, not 30: DXGI duplication only delivers a frame
+when the desktop changes, and the desktop used for this run was near-static.
+The encoder itself is not the limit (2.77 ms p50 at 1080p30, §9.2). No motion
+was synthesized into the desktop, so a 30 fps rate over a moving screen is
+**not measured** here (`PARTIALLY VERIFIED`).
+
+### 9.5 Fallbacks (VERIFIED ON REAL WINDOWS)
+
+| Run | Result |
+|---|---|
+| Host `SSC_FORCE_NO_HW=1` | `media negotiated reason=JPEG fallback (H.264 not offered by both peers)`; viewer 722 frames, 30.9 fps, q85, `stage_z=Z3 (JPEG)` |
+| Viewer `SSC_FORCE_NO_DECODE=1` | same JPEG selection; viewer 652 frames, 30.0 fps, q85 |
+| Native pipeline failure (e.g. missing HWND) | viewer logs the reason, sets `fallback_reason`, reconnects; but the host rotates the pairing code after an authorized session, so the reconnect is rejected with `pairing code rejected` — the session does not silently continue |
+
+OpenH264 has no Windows build in this tree; the software fallback on Windows is
+the Media Foundation software MFT. A Windows OpenH264 path would be a new
+dependency (ADR-010) and is **NOT IMPLEMENTED**.
+
+### 9.6 Blockers and unverified items (Windows)
+
+| Item | State |
+|---|---|
+| Hardware H.264 decode (MF hardware MFT) | **BLOCKED** — driver 610.88 registers no hardware H.264 decoder MFT |
+| D3D11VA hardware decode in SSC | **NOT IMPLEMENTED** — needs a DXVA bitstream/slice parser; driver support itself is confirmed |
+| 30 fps over a moving desktop | **PARTIALLY VERIFIED** — measured 5.0 fps on a near-static desktop; encoder ceiling measured separately |
+| Display resolution change mid-session | **NOT TESTED** — the leg ends and the viewer reconnects on JPEG (code path exists); changing the display mode was out of scope for an unattended run |
+| Device loss / driver reset | **NOT TESTED** on hardware (code maps `DEVICE_REMOVED`/`DEVICE_RESET` to a device-lost error and re-creates the duplicator) |
+| Renderer-only forced failure | No separate switch; `SSC_FORCE_NO_DECODE=1` disables the whole H.264 leg |
+| OpenH264 on Windows | **NOT IMPLEMENTED** (dependency decision, ADR-010) |
+| GPU utilisation / GPU memory | **NOT MEASURED** — no sampler was added (`nvidia-smi` sampling is manual) |
+
+### 9.7 Exact commands to resume the blocked tests
+
+1. Decoder inventory (proves whether a hardware MFT exists):
+
+       cargo test -p ssc-media-hw --test mft_enumerate -- --ignored --nocapture
+
+2. Crate-level hardware tests:
+
+       cargo test -p ssc-media-hw -- --ignored --nocapture
+       cargo test -p ssc-render -- --ignored --nocapture
+       cargo test -p ssc-render --test present -- --ignored --nocapture
+
+3. Real Host to Viewer session (release, 5 min). `out/w1/run_stability.sh` does
+   this in one step: `bash out/w1/run_stability.sh h264-release 47640 300`.
+   Manual form:
+
+       taskkill //F //IM ssc-app.exe
+       SSC_AUTOSTART_HOST=1 SSC_HOST_PORT=47640 SSC_HOST_CODE=123456 SSC_AUTOTAB=host \
+         SSC_STATUS_FILE='D:\project\ssc\out\w1\h264-release\host-status.txt' \
+         ./target/release/ssc-app.exe > out/w1/h264-release/host.log 2>&1 &
+       sleep 8
+       SSC_AUTOCONNECT='127.0.0.1:47640|123456' SSC_AUTOTAB=viewer \
+         SSC_STATUS_FILE='D:\project\ssc\out\w1\h264-release\viewer-status.txt' \
+         ./target/release/ssc-app.exe > out/w1/h264-release/viewer.log 2>&1 &
+
+   Wait 300 s, then read both status files. The `viewer-media` line carries the
+   decoder/renderer backends, `presented_fps`, `e2e_ms_p50/95/99`, the copy
+   counters and `stage_z`.
+
+4. Motion variant for a true 30 fps number: keep a video or an animating window
+   on the shared desktop for the whole run. Duplication delivers only changed
+   frames, so a static desktop cannot reach the target rate by design.

@@ -34,6 +34,12 @@ pub struct NativeVideoStats {
     pub cpu_copy_bytes: AtomicU64,
     /// Presented frames per second ×100.
     pub presented_fps_x100: AtomicU32,
+    /// End-to-end latency (capture timestamp → presented frame) per window, in
+    /// microseconds. Only meaningful when both ends share a clock; the app
+    /// notes that in the report.
+    pub e2e_p50_us: AtomicU64,
+    pub e2e_p95_us: AtomicU64,
+    pub e2e_p99_us: AtomicU64,
     backend: Mutex<Backend>,
     error: Mutex<Option<String>>,
 }
@@ -55,6 +61,9 @@ pub struct NativeSummary {
     pub decode_ms: f64,
     pub present_ms: f64,
     pub presented_fps: f64,
+    pub e2e_ms_p50: f64,
+    pub e2e_ms_p95: f64,
+    pub e2e_ms_p99: f64,
     pub gpu_to_cpu_bytes: u64,
     pub cpu_to_gpu_bytes: u64,
     pub gpu_to_gpu_bytes: u64,
@@ -95,6 +104,9 @@ impl NativeVideoStats {
             decode_ms: self.last_decode_us.load(Ordering::Relaxed) as f64 / 1000.0,
             present_ms: self.last_present_us.load(Ordering::Relaxed) as f64 / 1000.0,
             presented_fps: f64::from(self.presented_fps_x100.load(Ordering::Relaxed)) / 100.0,
+            e2e_ms_p50: self.e2e_p50_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            e2e_ms_p95: self.e2e_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            e2e_ms_p99: self.e2e_p99_us.load(Ordering::Relaxed) as f64 / 1000.0,
             gpu_to_cpu_bytes: g2c,
             cpu_to_gpu_bytes: c2g,
             gpu_to_gpu_bytes: g2g,
@@ -121,6 +133,9 @@ impl NativeVideoStats {
             &self.cpu_to_gpu_bytes,
             &self.gpu_to_gpu_bytes,
             &self.cpu_copy_bytes,
+            &self.e2e_p50_us,
+            &self.e2e_p95_us,
+            &self.e2e_p99_us,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -135,6 +150,7 @@ impl NativeVideoStats {
 
     /// Records the activated backends. `cpu_only` keeps the stage grade honest:
     /// a software decode feeding a canvas is Z3 by construction.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) fn set_backend(&self, decoder: &str, renderer: &str, cpu_only: bool) {
         let mut backend = self.backend.lock().unwrap_or_else(PoisonError::into_inner);
         backend.decoder = decoder.to_string();
@@ -158,6 +174,7 @@ pub struct RawRgbaFrame {
 
 /// Latest-frame sink. Returns the previously published buffer so the decode
 /// thread can recycle it instead of allocating per frame.
+#[cfg_attr(windows, allow(dead_code))]
 pub type RawFrameSink = std::sync::Arc<dyn Fn(RawRgbaFrame) -> Option<Vec<u8>> + Send + Sync>;
 
 /// One H.264 access unit on its way from the network loop to the decoder.
@@ -479,6 +496,8 @@ mod linux_impl {
         let mut rgba: Vec<u8> = Vec::with_capacity(width as usize * height as usize * 4);
         let mut presented_window = 0u64;
         let mut window_started = Instant::now();
+        // Capture→presented samples of the current window (microseconds).
+        let mut latencies: Vec<u64> = Vec::with_capacity(64);
 
         'decode: loop {
             if shared.stop.load(Ordering::Relaxed) {
@@ -624,6 +643,17 @@ mod linux_impl {
                 stats
                     .presented_fps_x100
                     .store((fps * 100.0) as u32, Ordering::Relaxed);
+                if !latencies.is_empty() {
+                    latencies.sort_unstable();
+                    let at = |q: f64| {
+                        let idx = ((latencies.len() - 1) as f64 * q).round() as usize;
+                        latencies[idx]
+                    };
+                    stats.e2e_p50_us.store(at(0.50), Ordering::Relaxed);
+                    stats.e2e_p95_us.store(at(0.95), Ordering::Relaxed);
+                    stats.e2e_p99_us.store(at(0.99), Ordering::Relaxed);
+                    latencies.clear();
+                }
                 presented_window = 0;
                 window_started = Instant::now();
             }
@@ -786,7 +816,18 @@ mod windows_impl {
         }
         {
             let mut backend = stats.backend.lock().unwrap_or_else(PoisonError::into_inner);
-            backend.decoder = decoder.backend().to_string();
+            // The decoder name comes from the activated transform itself, and
+            // the mode is whatever that transform turned out to be.
+            backend.decoder = format!(
+                "{} ({}, {})",
+                decoder.backend(),
+                if decoder.hardware() {
+                    "hardware"
+                } else {
+                    "software"
+                },
+                decoder.output_memory()
+            );
             backend.renderer = renderer.backend().to_string();
         }
 
@@ -794,6 +835,8 @@ mod windows_impl {
         let mut decoded = Vec::new();
         let mut presented_window = 0u64;
         let mut window_started = Instant::now();
+        // Capture→presented samples of the current window (microseconds).
+        let mut latencies: Vec<u64> = Vec::with_capacity(64);
 
         'decode: loop {
             if shared.stop.load(Ordering::Relaxed) {
@@ -811,6 +854,16 @@ mod windows_impl {
             };
             if unit.payload.is_empty() {
                 continue;
+            }
+            // The decoder and the swap chain are bound to the negotiated size.
+            // A host that streams a different geometry (e.g. a monitor larger
+            // than the negotiated maximum) must not be rendered stretched.
+            if (unit.width & !1, unit.height & !1) != (width & !1, height & !1) {
+                stats.fail(format!(
+                    "stream size {}x{} does not match the negotiated {width}x{height}",
+                    unit.width, unit.height
+                ));
+                break;
             }
             let is_idr = contains_idr(&unit.payload);
             if shared.needs_keyframe.load(Ordering::Relaxed) && !is_idr {
@@ -840,12 +893,23 @@ mod windows_impl {
             let Some(frame) = decoded.pop() else {
                 continue;
             };
+            // A software decoder hands over system memory; the decoder already
+            // uploaded it into the texture, and that transfer is counted here
+            // so the stage grade never claims a zero-copy path it did not run.
+            let uploaded = frame.uploaded_bytes();
+            if uploaded > 0 {
+                stats
+                    .cpu_to_gpu_bytes
+                    .fetch_add(uploaded, Ordering::Relaxed);
+            }
             if apply_rect(&mut renderer, &shared, &mut last_rect, &stats).is_err() {
                 break;
             }
             let present_started = Instant::now();
             match renderer.present(&frame) {
-                Ok(bytes) => {
+                // A hidden surface (no rectangle from the UI yet) delivers
+                // nothing to the screen, so it is not a presented frame.
+                Ok(Some(bytes)) => {
                     stats.gpu_to_gpu_bytes.fetch_add(bytes, Ordering::Relaxed);
                     stats.last_present_us.store(
                         present_started.elapsed().as_micros() as u64,
@@ -853,7 +917,14 @@ mod windows_impl {
                     );
                     stats.presented_frames.fetch_add(1, Ordering::Relaxed);
                     presented_window += 1;
+                    // Same-host clock: the host stamps capture time with the
+                    // same wall clock the presenter reads here.
+                    let now_us = ssc_capture::now_us();
+                    if unit.capture_ts_us > 0 && now_us > unit.capture_ts_us {
+                        latencies.push(now_us - unit.capture_ts_us);
+                    }
                 }
+                Ok(None) => {}
                 Err(e) => {
                     stats.fail(format!("present: {e}"));
                     break;
@@ -865,6 +936,17 @@ mod windows_impl {
                 stats
                     .presented_fps_x100
                     .store((fps * 100.0) as u32, Ordering::Relaxed);
+                if !latencies.is_empty() {
+                    latencies.sort_unstable();
+                    let at = |q: f64| {
+                        let idx = ((latencies.len() - 1) as f64 * q).round() as usize;
+                        latencies[idx]
+                    };
+                    stats.e2e_p50_us.store(at(0.50), Ordering::Relaxed);
+                    stats.e2e_p95_us.store(at(0.95), Ordering::Relaxed);
+                    stats.e2e_p99_us.store(at(0.99), Ordering::Relaxed);
+                    latencies.clear();
+                }
                 presented_window = 0;
                 window_started = Instant::now();
             }

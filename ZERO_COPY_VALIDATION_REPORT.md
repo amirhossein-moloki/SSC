@@ -308,3 +308,57 @@ every Windows row is **IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS**.
 | Zero-Copy (Z0) anywhere | **NOT CLAIMED** — one GPU→GPU copy remains | §2d, §7 |
 | WebKit internal GPU copies | UNKNOWN | not instrumented |
 | Windows host T1/Z0, viewer T2 | IMPLEMENTED — NOT VERIFIED | design only; G1–G8 unrun; second audit fixed MSVC-target defects |
+## 9. Windows — Phase W1 measured Z-levels (2026-12-12, appended)
+
+Machine: Windows 11 Pro 10.0.28000, RTX 3050 (driver 610.88), NVENC driver API
+`0xd1`, MSVC 14.44.35207. Evidence: `out/w1/h264-release/` (5-minute release
+Host→Viewer run, 1920×1080), `out/w1/probe-1080p.h264`, crate tests.
+
+Frame sizes used for the per-frame numbers: NV12 1920×1080 = **3,110,400 B**;
+the presented BGRA surface was the UI plane, 1090×240 = **1,046,400 B**.
+
+| Stage | Source memory | Destination memory | CPU copies | GPU copies | CPU↔GPU transfer | Bytes/frame | Bytes/s measured | Grade |
+|---|---|---|---|---|---|---|---|---|
+| Windows host capture | D3D11 staging texture owned by DXGI duplication | Same texture (no copy; NVENC maps it) | 0 | 0 | 0 | 0 | 0 | Z0 |
+| Windows host encode | Duplicated D3D11 BGRA texture | NVENC video memory + bitstream in system memory | 0 pixel copies | 1 (NvEncMap/Unmap input, counted as consumed input, not a copy) | 0 | 0 pixel bytes | 0 | Z0 |
+| Windows viewer decode | Network access unit (system memory) | System-memory NV12 (software MFT) | 1 decode write | 0 | **1 upload 3,110,400 B** | 3,110,400 B | 20.8 MB/s at 5.0 fps (4,919,500,800 B over 292 s) | Z2 |
+| Windows viewer presentation | NV12 D3D11 texture | Flip-model swap-chain BGRA back buffer | 0 | 1 (VideoProcessor blit) | 0 | 4,156,800 B (NV12 read + BGRA write) | 20.8 MB/s at 5.0 fps (6,562,348,800 B over 292 s) | Z2 |
+
+Host counters from the app status file: `gpu_to_cpu_bytes=0`,
+`cpu_to_gpu_bytes=0`, `gpu_to_gpu_bytes=0`, `cpu_copy_bytes=0`
+(`stage_z=Z0`). Viewer counters: `gpu_to_cpu_bytes=0`, `cpu_to_gpu_bytes=4.92 GB`,
+`gpu_to_gpu_bytes=6.56 GB`, `cpu_copy_bytes=0` (`stage_z=Z2`).
+
+### 9.1 Why the viewer is Z2 and not better
+
+The only H.264 decoder MFT registered by this driver is the Microsoft software
+transform (`hardware=false`, measured — see HARDWARE_ACCELERATION_REPORT §9.1),
+so the decoded picture is system-memory NV12 and must be uploaded once per
+frame. The renderer then reads that texture and writes the swap chain on the
+GPU. That is exactly one CPU→GPU transfer per frame, hence Z2.
+
+No Z1 or Z0 is claimed for the viewer, and no claim is made at all for a
+hardware-decoded leg on Windows: it cannot be run on this machine.
+
+### 9.2 Windows host path is Z0 as measured, with its limits
+
+The texture path really moves no pixel bytes across the GPU↔CPU boundary:
+`last_copies() == (0, 0)` and the app counters stay at zero while 1647 frames
+are encoded. The NVENC map/unmap is a driver-internal input binding, not a
+copy, and is not counted as one. What is **not** measured: how many copies the
+DWM/DXGI compositor performs to produce the duplicated surface, and any GPU
+memory traffic inside NVENC. Those remain UNKNOWN.
+
+### 9.3 Measurement method and known unknowns
+
+* Counters are incremented by the code path that runs (`Frame.uploaded_bytes()`
+  from the decoder, `DecodedFrame::nv12_bytes()` + plane size in
+  `D3d11Renderer::present`), never inferred from a design.
+* `presented_fps` counts only frames for which `present()` returned a real
+  presentation; a hidden surface returns `None` and is not counted (this was a
+  defect on the first app runs, now fixed and pinned by `tests/present.rs`).
+* GPU utilisation and GPU memory were not sampled; no probe was added.
+* End-to-end latency is capture-timestamp → presented-frame on the same
+  machine (p50 12.1 ms / p95 14.6 ms / p99 14.6 ms in the 5-minute run).
+* The desktop was near-static during the run, so the presentation rate was
+  5.0 fps; a 30 fps moving-desktop rate is **not measured**.

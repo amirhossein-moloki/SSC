@@ -321,7 +321,8 @@ physical pixels via `viewer_video_rect` and hides the canvas visually while the 
 active. On any decoder/renderer failure the viewer records the reason and reconnects with
 JPEG-only caps (no protocol message was added). All Windows-only code is **type-checked** for
 `x86_64-pc-windows-msvc` here; nothing has been linked or run on Windows in this session, so no
-Z grade or hardware claim follows from it.
+Z grade or hardware claim follows from it. *(Superseded 2026-12-12: the Windows app now builds,
+links and runs — see the Windows leg paragraph below.)*
 
 **Linux viewer leg as built (2026-12-12, ADR-029):** `ssc-media-hw::SoftwareH264Decoder`
 wraps the `openh264` crate (safe API, bundled BSD-2 source) and decodes Annex-B access units to
@@ -351,6 +352,23 @@ path before anything is shown. Demotion on init/present failure switches the dec
 forces that canvas path. With NVDEC+presenter active the app-level smoke grades Z1 (one
 GPU→GPU copy, zero GPU→CPU bytes); no Zero-Copy claim is made beyond the measured counters. A
 real capture+presentation session is still pending KDE ScreenCast consent (M13-T6).
+
+**Windows leg as built and RUN (2026-12-12, Phase W1):** the H.264 host path is DXGI Desktop
+Duplication → `NvencEncoder::encode_texture` on the same D3D11 device inside the
+`ssc-media-encoder` thread (grid-paced at the negotiated fps; early duplication arrivals are
+released, never encoded). The JPEG path keeps the WGC source in `ssc-capture`. On the viewer,
+`ssc-media-hw::H264Decoder` activates the Media Foundation H.264 transform this machine really
+has (hardware MFT when one exists and is D3D11-aware, otherwise the software MFT with a counted
+upload — both reported honestly), and `ssc-render::D3d11Renderer` presents NV12 through
+`ID3D11VideoProcessor` on a BGRA8 flip-model swap chain in a click-through child window.
+`present()` returns `None` when the surface is hidden, and only a real presentation is counted;
+the plane rectangle covers the video **frame** container (the canvas is hidden on this path)
+and is reported on every status tick, not through `requestAnimationFrame`. The status file now
+carries `video_rect`, `fallback_reason` and `e2e_ms_p50/p95/p99`. Measured on real Windows:
+host `Z0` with zero transfer bytes, viewer `Z2` (one NV12 upload + one GPU blit per frame),
+capture→presented p50 12.1 ms. The viewer is limited to the software MFT because driver 610.88
+registers no hardware H.264 decoder MFT; a D3D11VA implementation would need its own slice
+parser and is not built.
 
 ### 13.2 Capture adapters (host)
 

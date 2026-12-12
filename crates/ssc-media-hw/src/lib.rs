@@ -12,6 +12,7 @@
 use thiserror::Error;
 
 pub mod capability;
+pub mod h264;
 pub mod nv12;
 
 #[cfg(windows)]
@@ -57,9 +58,11 @@ pub struct H264EncoderInfo {
     pub driver_api_raw: u32,
     pub width: u32,
     pub height: u32,
-    /// Copied NV12 frames from CPU memory into the encoder input buffer.
+    /// Copied NV12 frames from CPU memory into the encoder input buffer, as
+    /// measured by the most recent encode call (0 while the session only ever
+    /// encodes D3D11 textures).
     pub upload_copies_per_frame: u32,
-    /// GPU→CPU readbacks performed by this path (always 0 here).
+    /// GPU→CPU readbacks performed by the most recent encode call.
     pub readback_copies_per_frame: u32,
 }
 
