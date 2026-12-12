@@ -10,7 +10,7 @@
 
 | Item | State |
 |---|---|
-| Phase | Continuation of the 2026-12-12 directive, priority P2: remove the GPU→CPU readback from the primary Linux H.264 viewer path. Audio untouched; TLS/TOFU/pairing/permissions unchanged; JPEG and OpenH264 fallbacks preserved; no commit/push. |
+| Phase | Continuation of the 2026-12-12 directive, priority P2: remove the GPU→CPU readback from the primary Linux H.264 viewer path. Audio untouched; TLS/TOFU/pairing/permissions unchanged; JPEG and OpenH264 fallbacks preserved. Committed and pushed on 2026-12-12 at the user's request (`6586d95`). |
 | Machine | Linux CachyOS 7.3.7 (KWin 6.8.3, Wayland), NVIDIA RTX 3050, driver 620.85.02, i5-11400; builds use the rsproxy offline config; smoke runs are `target/release` (and one `target/debug` 640×360 run as labelled). |
 | Architecture | **ADR-031 Accepted** (GtkGLArea overlay + CUDA↔GL interop presenter). The Tauri window is wrapped in a GTK `Overlay`; a pass-through `GtkGLArea` is positioned from the WebView-reported video rect. The decode thread maps the NVDEC surface and hands device pointers to the GTK main loop (mutex slot + `queue_render`, bounded 150 ms ack); the render callback copies Y/UV device→device into GL-registered CUDA arrays (`cuMemcpy2D_v2`, counted as `gpu_to_gpu_bytes`) and draws a BT.709 limited-range NV12→RGB shader. One frame in flight; stale frames replaced; ack timeouts counted as drops. All FFI stays in `ssc-media-hw`. |
 | Colour correctness | 64×48 NV12 pattern through the same interop into an FBO, compared with an independent CPU BT.709 reference (U in `.r`, V in `.g`, flip; quadrant-boundary pixels excluded; tolerance ≤2): **max_diff=1, bad_channels=0**. Two defects were found and fixed by this gate during the session: sampler uniforms were set without binding the program (chroma sampled the luma plane → 255-diff failure, session demoted, no wrong colours shown), and the comparison skipped the luma-16/12 boundaries instead of the luma w/2/h/2 quadrant edges. |
@@ -20,7 +20,7 @@
 | Limits | The smoke proves the **presentation stage** only: frames are NVENC-generated, not portal-captured. M13-T6 (real capture + NVDEC + presenter, ≥5 min) remains **BLOCKED** on KDE ScreenCast consent; a resume runner is recreated at `out/gpu-present/run_real_session.sh` (accept the dialog manually). No Zero-Copy (Z0) claim: one GPU→GPU copy per frame remains; compositor internals are UNKNOWN. |
 | Gates | `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test --workspace` PASS (**141 passed, 0 failed, 7 ignored** — new `stage_grade_reports_only_measured_transfers`); UI `tsc`/build PASS (see below). |
 | Docs | ADR-031 (Accepted) + DECISIONS summary, ARCHITECTURE §10 budget row + §13.1 as-built, SPEC §12.5, TESTING §9.3 (GPU-presenter grading + smoke caveat), TASKS M13-T3, HARDWARE_ACCELERATION_REPORT §4, ZERO_COPY_VALIDATION_REPORT §2d/§6/§7/§8, LINUX_VALIDATION_REPORT §7/§8/§9. |
-| Git | Uncommitted per instruction; no push. |
+| Git | Committed `6586d95` (M12 + M13 media work, 61 files) and pushed to `origin/main` 2026-12-12 at the user's request. |
 
 ## Snapshot — 2026-12-12 (Phase Next: Linux NVDEC verified in-app, Windows audit fixed, docs)
 
@@ -511,7 +511,7 @@ single-worker JPEG encode (~17–18 ms/frame) as the CLI ceiling; adaptive drops
 `LINUX_VALIDATION_REPORT.md`, `FPS_BENCHMARK_REPORT.md`, and `WINDOWS_VERIFICATION_PLAN.md`
 were rewritten/updated with today's evidence; `TASKS.md` gained M9-T13 (silent-stall
 detection/recovery) and a dated note on M9-T4 (portal capture verified, DMA-BUF import still
-open). No commit or push.
+open). Committed later in the day (`6586d95`).
 
 **Linux GPU presentation (2026-12-12, ADR-031):** the viewer presents NVDEC surfaces through a
 `GtkGLArea` overlay and a CUDA↔GL interop shader, with no GPU→CPU readback on the primary
@@ -526,4 +526,5 @@ legs: `SSC_FORCE_NO_GPU_PRESENT=1` → `Z2` canvas; `SSC_FORCE_NO_HW_DECODE=1` �
 Gates after the final change: `cargo fmt --check`, `clippy -D warnings`, `cargo test
 --workspace` (141 passed, 0 failed, 7 ignored), UI `tsc`/build — PASS. A real-capture session
 with NVDEC + presenter remains blocked on KDE ScreenCast consent (Blocker 12); resume runner:
-`out/gpu-present/run_real_session.sh`. No Zero-Copy (Z0) claim is made. No commit or push.
+`out/gpu-present/run_real_session.sh`. No Zero-Copy (Z0) claim is made. Committed `6586d95`
+and pushed to `origin/main` on 2026-12-12 at the user's request.
