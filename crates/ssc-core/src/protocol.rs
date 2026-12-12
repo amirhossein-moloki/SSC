@@ -422,6 +422,39 @@ pub fn selection_is_allowed(host: &MediaCaps, viewer: &MediaCaps, select: &Media
         && select.copy_tier <= expected.copy_tier
 }
 
+/// Rebuilds the host half of a bundle that was already negotiated, as seen by
+/// the viewer. The viewer never receives the host's full `MediaCaps`; keeping
+/// only the selected bundle is enough to validate a later `MediaSwitch`
+/// (which may lower that bundle but never raise or extend it).
+#[must_use]
+pub fn caps_from_select(select: &MediaSelect) -> MediaCaps {
+    let mut codecs = vec![VideoCodec::Jpeg];
+    if select.codec == VideoCodec::H264 {
+        codecs.insert(0, VideoCodec::H264);
+    }
+    let h264_profiles = select.h264_profile.into_iter().collect();
+    let mut pixel_formats = vec![PixelFormat::Bgra];
+    if select.pixel_format == PixelFormat::Nv12 {
+        pixel_formats.insert(0, PixelFormat::Nv12);
+    }
+    MediaCaps {
+        protocol_version: MEDIA_PROTOCOL_VERSION,
+        codecs,
+        h264_profiles,
+        pixel_formats,
+        hw_encode: select.codec == VideoCodec::H264,
+        hw_decode: select.codec == VideoCodec::H264,
+        max_width: select.width,
+        max_height: select.height,
+        max_fps: select.fps,
+        audio: AudioCaps {
+            opus_48k_stereo: select.audio,
+        },
+        media_features: select.media_features,
+        copy_tier: select.copy_tier,
+    }
+}
+
 const MIN_MEDIA_DIM: u32 = 16;
 const MAX_MEDIA_DIM: u32 = 16384;
 const MAX_MEDIA_FPS: u16 = 240;
@@ -1346,5 +1379,46 @@ mod tests {
         quiet_viewer.audio.opus_48k_stereo = false;
         let with_audio = negotiate(&host, &viewer);
         assert!(!selection_is_allowed(&host, &quiet_viewer, &with_audio));
+    }
+
+    #[test]
+    fn caps_from_select_validates_viewer_side_media_switch() {
+        // The viewer only holds the negotiated selection; rebuilding caps from
+        // it must reproduce the granted bundle and reject upgrades.
+        let host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let granted = negotiate(&host, &viewer);
+        assert_eq!(granted.codec, VideoCodec::H264);
+        let rebuilt = caps_from_select(&granted);
+        assert_eq!(rebuilt.codecs[0], VideoCodec::H264);
+        assert!(rebuilt.codecs.contains(&VideoCodec::Jpeg));
+        assert_eq!(rebuilt.max_width, granted.width);
+        assert_eq!(rebuilt.max_height, granted.height);
+        assert_eq!(rebuilt.max_fps, granted.fps);
+        assert_eq!(rebuilt.media_features, granted.media_features);
+        assert_eq!(rebuilt.copy_tier, granted.copy_tier);
+        // Demotion to JPEG is permitted against the rebuilt view.
+        let jpeg = MediaSelect {
+            codec: VideoCodec::Jpeg,
+            h264_profile: None,
+            pixel_format: PixelFormat::Bgra,
+            ..granted.clone()
+        };
+        assert!(selection_is_allowed(&rebuilt, &viewer, &jpeg));
+        // Upgrading from a JPEG-only grant back to H.264 is rejected.
+        let jpeg_only = caps_from_select(&jpeg);
+        let h264_switch = MediaSelect {
+            codec: VideoCodec::H264,
+            h264_profile: Some(H264Profile::Main),
+            pixel_format: PixelFormat::Nv12,
+            ..granted
+        };
+        assert!(!selection_is_allowed(&jpeg_only, &viewer, &h264_switch));
+        // A demotion cannot raise the frame rate either.
+        let faster = MediaSelect {
+            fps: jpeg_only.max_fps + 1,
+            ..jpeg
+        };
+        assert!(!selection_is_allowed(&jpeg_only, &viewer, &faster));
     }
 }

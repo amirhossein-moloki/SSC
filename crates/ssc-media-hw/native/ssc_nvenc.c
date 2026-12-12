@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "nvEncodeAPI.h"
 
 #define SSC_NVENC_MAX_NAME 256

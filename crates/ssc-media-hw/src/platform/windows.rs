@@ -6,15 +6,18 @@
 //! structs, so no NVIDIA struct layout is re-declared in Rust.
 
 use std::ffi::{c_char, CStr};
+use std::mem::ManuallyDrop;
 
 use crate::capability::ProbeReport;
 use crate::{EncodedPacket, H264EncoderInfo, MediaError};
 use windows::core::Interface;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Texture2D, ID3D11VideoDevice,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
@@ -104,6 +107,9 @@ fn c_err(buf: &[c_char]) -> String {
 fn create_d3d11_device() -> Result<ID3D11Device, MediaError> {
     let mut device: Option<ID3D11Device> = None;
     let mut level = D3D_FEATURE_LEVEL_11_0;
+    // VIDEO_SUPPORT: hardware decoder MFTs reject a DXGI device manager that
+    // wraps a device created without this flag (Microsoft "DXGI Device
+    // Manager" guidance).
     // SAFETY: all out-parameters point to live stack locals; the returned
     // device/context stay inside this function (context dropped immediately).
     #[allow(unsafe_code)]
@@ -112,7 +118,7 @@ fn create_d3d11_device() -> Result<ID3D11Device, MediaError> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&[level]),
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -121,7 +127,72 @@ fn create_d3d11_device() -> Result<ID3D11Device, MediaError> {
         )
     };
     result.map_err(|e| MediaError::Unavailable(format!("D3D11CreateDevice: {e}")))?;
-    device.ok_or_else(|| MediaError::Unavailable("D3D11CreateDevice returned no device".into()))
+    let device = device
+        .ok_or_else(|| MediaError::Unavailable("D3D11CreateDevice returned no device".into()))?;
+    // The MFT and the renderer share this device across threads; Microsoft
+    // requires multithread protection before handing it to media components.
+    let multithread: ID3D10Multithread = device
+        .cast()
+        .map_err(|e| MediaError::Unavailable(format!("ID3D10Multithread: {e}")))?;
+    // SAFETY: multithread is a live interface on the device created above.
+    #[allow(unsafe_code)]
+    unsafe {
+        if !multithread.SetMultithreadProtected(true).as_bool() {
+            return Err(MediaError::Unavailable(
+                "SetMultithreadProtected was refused by the driver".into(),
+            ));
+        }
+    }
+    Ok(device)
+}
+
+/// One D3D11 device shared by the decoder and the renderer. The decoder's
+/// `IMFDXGIBuffer` output textures live on this device, so the renderer can
+/// present them without a CPU round-trip.
+pub struct SharedDevice {
+    device: ID3D11Device,
+}
+
+impl SharedDevice {
+    pub fn new() -> Result<Self, MediaError> {
+        Ok(Self {
+            device: create_d3d11_device()?,
+        })
+    }
+
+    #[must_use]
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+}
+
+/// One decoded NV12 frame on the GPU. Dropping it releases the decoder's
+/// texture reference after the renderer has presented it.
+pub struct DecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: u64,
+    pub(crate) texture: ID3D11Texture2D,
+    pub(crate) subresource: u32,
+}
+
+impl DecodedFrame {
+    #[must_use]
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    /// Subresource (array slice) of the decoded texture that holds this frame.
+    #[must_use]
+    pub fn subresource(&self) -> u32 {
+        self.subresource
+    }
+
+    /// Bytes of the NV12 plane the renderer reads for one presentation.
+    #[must_use]
+    pub fn nv12_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 3 / 2
+    }
 }
 
 /// An initialized NVENC H.264 session. Create and use on one thread.
@@ -214,7 +285,8 @@ impl NvencEncoder {
         &mut self,
         nv12: &[u8],
         out: &mut [u8],
-    ) -> Result<EncodedPacket, MediaError> {        if nv12.len() < self.nv12_len() {
+    ) -> Result<EncodedPacket, MediaError> {
+        if nv12.len() < self.nv12_len() {
             return Err(MediaError::InvalidInput(format!(
                 "NV12 buffer {} bytes, need {}",
                 nv12.len(),
@@ -261,7 +333,7 @@ impl NvencEncoder {
         frame: &SurfaceFrame,
         out: &mut [u8],
     ) -> Result<EncodedPacket, MediaError> {
-        self.encode_texture(&frame.texture, out)
+        self.encode_texture(frame.texture(), out)
     }
 
     /// Encode a BGRA D3D11 texture without a CPU copy (Tier T1): NVENC reads
@@ -330,18 +402,31 @@ impl Drop for NvencEncoder {
 /// One acquired Desktop Duplication frame. Dropping it releases the frame
 /// so the compositor can reuse the surface.
 pub struct SurfaceFrame {
-    pub texture: ID3D11Texture2D,
+    texture: ManuallyDrop<ID3D11Texture2D>,
     pub width: u32,
     pub height: u32,
     duplication: IDXGIOutputDuplication,
 }
 
+impl SurfaceFrame {
+    #[must_use]
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+}
+
 impl Drop for SurfaceFrame {
     fn drop(&mut self) {
-        // SAFETY: ReleaseFrame pairs with the successful AcquireNextFrame that
-        // produced this frame; the duplication object is kept alive here.
+        // Release the desktop image reference before ReleaseFrame so DXGI can
+        // hand the surface out again immediately. ManuallyDrop keeps the
+        // explicit release compatible with `#![forbid(unsafe_code)]`; COM
+        // interfaces have no `Default` for `mem::take`.
+        // SAFETY: the texture was acquired in `acquire` and is dropped exactly
+        // once here; release order (texture, then ReleaseFrame) is required by
+        // the Desktop Duplication API.
         #[allow(unsafe_code)]
         unsafe {
+            ManuallyDrop::drop(&mut self.texture);
             let _ = self.duplication.ReleaseFrame();
         }
     }
@@ -349,9 +434,10 @@ impl Drop for SurfaceFrame {
 
 /// DXGI Desktop Duplication on the default adapter: the same D3D11 device
 /// family NVENC encodes on, so capture→encode needs no CPU readback (T1).
+/// `duplication` is declared before `device` so it is released first.
 pub struct DesktopDuplicator {
-    device: ID3D11Device,
     duplication: IDXGIOutputDuplication,
+    device: ID3D11Device,
     luid_low: u32,
     luid_high: i32,
     width: u32,
@@ -457,7 +543,7 @@ impl DesktopDuplicator {
             texture.GetDesc(&mut desc);
         }
         Ok(Some(SurfaceFrame {
-            texture,
+            texture: ManuallyDrop::new(texture),
             width: desc.Width,
             height: desc.Height,
             duplication: self.duplication.clone(),

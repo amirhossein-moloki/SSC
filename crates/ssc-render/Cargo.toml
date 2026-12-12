@@ -1,0 +1,20 @@
+[package]
+name = "ssc-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GPU video renderer adapters behind a narrow FFI boundary (ADR-026, ADR-021)"
+
+[dependencies]
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+ssc-media-hw = { path = "../ssc-media-hw" }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

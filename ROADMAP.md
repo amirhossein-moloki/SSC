@@ -293,6 +293,15 @@ fallback and CPU-only configuration. Zero-copy is measured in-app (Z tiers, ADR-
 | M12-S5 | Viewer wiring: negotiation, decode→render pipeline, `MediaSwitch` ack, canvas fallback | S2,S3,S4 |
 | M12-S6 | Telemetry Z-tier + stats UI + validation runs + docs/reports sync | S5 |
 
+Status (2026-12-11, Linux session): **S1 done** (unit-tested). **S2 partial** — host negotiation,
+probe-gated caps, counters and fallback are in the tree but the Windows encode path was not run
+here. **S3, S4, S5 implemented in source** — hardware MFT decoder, `ssc-render` VideoProcessor
+presenter, decode thread, native plane and JPEG-fallback reconnect; the Windows-only code
+type-checks for `x86_64-pc-windows-msvc` but was **not linked or run**, and `viewing.rs`/
+`main.rs` were not compiled for Windows here. **S6 partial** — telemetry rows and docs updated;
+no measured validation run (S6/validation Blocked: no Windows host). Full-app build and Windows
+`cfg` code are blocked on this host (see PROGRESS Blockers 10).
+
 **Exit criteria**
 
 - Real-app 1080p60 H.264 session on this machine: host encoder util > 0 (nvidia-smi samples),

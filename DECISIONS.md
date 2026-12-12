@@ -647,16 +647,286 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ---
 
-## Open decisions (summary, updated 2026-12-11)
+## ADR-028 — Linux capture via xdg-desktop-portal ScreenCast + PipeWire 0.10 (replaces scap)
+
+- **Status:** Proposed (2026-12-11) — implementation already in `ssc-capture` on Linux; this
+  ADR records the dependency substitution required by ADR-010 and the removal of `scap`.
+- **Context:** the Linux build was broken inside `scap 0.1.0-beta.1`: its vendored `libspa-sys`
+  bindings are generated with `bindgen 0.69.5` against PipeWire 1.6.12 headers, and with
+  libclang 23 that generator drops every field of `spa_pod_builder` after a forward
+  declaration (the layout test reports 48 bytes, the struct is an empty placeholder). The
+  same failure reproduces on a minimal `bindgen` input, and `bindgen 0.72.1` fixes it.
+  Separately, `scap` pins `pipewire-sys 0.8`; `pipewire-sys 0.8` and `0.10` both declare
+  `links = "pipewire-0.3"`, so a modern PipeWire stack cannot coexist with `scap` in one
+  dependency graph even across cfg targets. Vendoring patched `scap` + `libspa-sys` was
+  rejected: it is a permanent fork of two crates for a bug already fixed upstream.
+- **Decision:**
+  - Linux capture goes through the standard `org.freedesktop.portal.ScreenCast` D-Bus API
+    (CreateSession → SelectSources → Start → OpenPipeWireRemote) and a `pipewire` 0.10 stream,
+    implemented in safe Rust (`crates/ssc-capture/src/linux.rs`, `linux/portal.rs`), with
+    `dbus 0.9.7` (feature `stdfd`) for the portal and fd passing.
+  - Sources are monitors and the compositor's virtual screen only (`types` bit 1); window
+    capture is out of scope for v1. Cursor mode prefers metadata/embedded when the portal
+    advertises it, otherwise hidden.
+  - Every request carries its own `handle_token`; the portal derives the Response object path
+    from it, and reusing one token crossed CreateSession/SelectSources responses in testing.
+  - Consent is always the compositor's dialog: no automation, no bypass, no "allow" default.
+    `SSC_PORTAL_TIMEOUT_S` (default 120 s, clamped 5–600 s) only bounds how long SSC waits.
+  - Received raw formats BGRA/BGRx/RGBx/RGB are normalized to tight BGRA (alpha forced 255);
+    any other negotiated format is reported as a backend error, never silently mangled.
+  - `scap` is removed from the workspace. macOS returns `CaptureError::NotSupported` until a
+    dedicated adapter exists (macOS was never verified under `scap`). Windows behaviour is
+    unchanged (`windows-capture`/WGC path).
+- **Alternatives considered:** vendor + patch `scap`/`libspa-sys` (rejected: permanent fork,
+  duplicate unsafe maintenance); migrate `scap` to PipeWire 0.8 (rejected: `links` conflict,
+  unmaintained bindings); shell out to a helper process (rejected: extra binary, worse error
+  handling); keep `scap` only on Windows (rejected: `links` conflict is graph-wide, and WGC
+  already covers Windows).
+- **Performance implications:** the JPEG 1080p path is unchanged (capture → BGRA frame →
+  adaptive JPEG); no GPU copy counters exist on this path, so it stays **Z3** and this ADR
+  claims no acceleration. The portal reports the monitor at 1920×1080 with a variable rate
+  (`0/1`); actual pacing is compositor/damage-driven and measured separately.
+- **Security implications:** no new network surface; TLS 1.3, pairing, TOFU pinning and the
+  input gate are untouched. The only interaction is the local D-Bus session and the compositor
+  consent dialog; frames are never logged. This ADR does not change any AGENTS §6 invariant.
+- **Cross-platform implications:** Linux uses this adapter; Windows keeps `windows-capture`;
+  macOS is explicitly unsupported until an ADR-backed adapter lands. No shared protocol change
+  (`protocol_version` unchanged).
+- **Licensing implications:** `pipewire`/`libspa` are MIT; `dbus` is MIT/Apache-2.0. No codec or
+  GPL linkage; ADR-022 remains the H.264 installer gate.
+- **Migration strategy:** `Cargo.lock` updated in the same change; `ARCHITECTURE` §10 budget
+  replaces the `scap` row with `pipewire 0.10.1` + `dbus 0.9.7`; no settings or protocol
+  migration is required. The `SSC_CAPTURE_DEBUG=1` switch prints the negotiated format for
+  validation runs.
+
+---
+
+## ADR-029 — Linux viewer H.264 decode via the `openh264` crate (software, Z3)
+
+- **Status:** Accepted (2026-12-12) under the explicit user directive to complete the
+  hardware-acceleration connection to the SSC app on both platforms. ADR-022 (H.264 licensing
+  gate for public installers) remains binding.
+- **Context:** Linux hosts encode H.264 on the wire (ADR-026; NVENC via the CUDA shim with a
+  counted CPU upload, since no DMA-BUF capture surface is available in this environment) and the
+  `MediaCaps`/`MediaSelect` negotiation (ADR-024) already carries the codec choice. The Windows
+  viewer decodes with a hardware Media Foundation MFT → NV12 texture → D3D11 VideoProcessor.
+  Linux had **no decode leg**, so a Linux viewer could never advertise H.264 and Linux↔Linux
+  sessions stayed on JPEG. `openh264` was listed in ARCHITECTURE §10.1 as a future candidate
+  (ADR-017/022) but was not in the approved budget.
+- **Decision:**
+  - Add `openh264` 0.9.10 as a Linux-only dependency of `ssc-media-hw`. It is the safe Rust
+    wrapper around Cisco OpenH264; the default `source` feature builds the bundled BSD-2-Clause
+    source with the crate (no binary downloaded at build time, no C code in this repo).
+  - `SoftwareH264Decoder` (`crates/ssc-media-hw/src/platform/linux_sw.rs`) exposes only a safe
+    API: `new()`, `decode_annex_b(au, &mut Vec<u8>) -> Option<(w, h)>` producing RGBA8 (via the
+    crate's `write_rgba8`). Annex-B access units are fed whole (SPS/PPS + slice per AU), which
+    matches the host shim's `repeatSPSPPS=1`.
+  - The viewer probe decodes an embedded 96×64 fixture in the same crate/tests
+    (`tests/data/h264-probe.h264`); H.264 is advertised only when that probe succeeds. The
+    bundle sets `hw_decode=false` and `copy_tier=T0`, and `SSC_FORCE_NO_DECODE=1` hides it.
+  - The app decode thread (`media_decode::linux_impl`) uses the same depth-8 bounded queue and
+    IDR resync policy as the Windows leg, publishes the newest RGBA frame through a slot served
+    by `ssc://remote` (`X-Frame-Format: rgba`), and the WebView draws it with `putImageData`.
+    The pipeline marks itself `cpu_only`, so the stage grade is `Z3 (CPU decode + RGBA IPC)` by
+    construction — this ADR makes no tier claim.
+  - JPEG fallback and every demotion path are unchanged: a decode failure fails the pipeline,
+    the session retries with JPEG, and the host watchdog also demotes if H.264 traffic dies.
+- **Alternatives considered:** VA-API / `gstreamer-vaapi` hardware decode (new dependency set
+  plus a driver matrix, no ADR; deferred), FFmpeg/libav (licensing and budget, rejected), a
+  hand-written decoder (rejected), Media Foundation on Linux (does not exist), wgpu video
+  surface (ADR-020 still Proposed; the canvas path needs no GPU surface and keeps Z3 honest).
+- **Performance implications:** Linux viewer leg is **T0/Z3**: CPU decode, one RGBA buffer per
+  frame, one served IPC copy per delivered frame (the `?seq=` gate avoids cloning unchanged
+  frames). Decode/present timing and copy bytes are exposed in `ViewerSnapshot`; measured
+  values belong to TESTING §9 records, not to this ADR. No host-side change.
+- **Security implications:** no new network surface; TLS 1.3, TOFU pinning, pairing and the
+  input gate are untouched; pixels are never logged. The decoder runs in-process on streams
+  that already passed authentication.
+- **Cross-platform implications:** Linux only. Windows keeps the MF/D3D11 path; other targets
+  keep the JPEG-only stub. No protocol change (`protocol_version` unchanged); the wire format is
+  the Annex-B H.264 defined by ADR-026/`VideoFrameV2`.
+- **Licensing implications:** the `openh264` crate is BSD-2-Clause; Cisco's OpenH264
+  source/binary terms apply. ADR-022 still gates H.264 in any public installer.
+- **Migration strategy:** `Cargo.lock` updated in the same change; ARCHITECTURE §10 moves
+  `openh264` from §10.1 into the budget; no settings or protocol migration. The forced-failure
+  switch `SSC_FORCE_NO_DECODE=1` keeps the JPEG demotion testable.
+
+---
+
+## ADR-030 — Linux viewer hardware H.264 decode via NVDEC (CUVID), with OpenH264 demotion
+
+- **Status:** Accepted (2026-12-12) under the user directive "Phase Next: hardware decode, GPU
+  rendering & zero-copy optimization". ADR-021 (FFI boundary), ADR-022 (H.264 licensing gate)
+  and ADR-029 (OpenH264 software decode) remain in force.
+- **Context:** ADR-029 gave the Linux viewer a working software H.264 decoder (Z3), but the
+  viewer ran fully on the CPU while the host encoded on NVENC. Every Linux H.264 session paid a
+  full CPU decode plus NV12→RGBA conversion. NVIDIA's CUVID API (the decoder half of
+  nv-codec-headers) provides H.264 parsing and VDPAU-style decoding on the same GPU driver that
+  NVENC already uses, so no new runtime package or Rust crate is required on this machine.
+- **Decision:**
+  - Add an **NVDEC backend** in `ssc-media-hw`, built from a C shim
+    (`native/ssc_nvdec_cuda.c`) against the already-vendored `third_party/nv-codec-headers`
+    (MIT). `libnvcuvid.so.1` is loaded with `dlopen` at runtime, so machines without an NVIDIA
+    driver still start and keep JPEG/OpenH264. All `unsafe` stays inside `ssc-media-hw`
+    (ADR-021); consumers see `NvdecDecoder` with safe methods only.
+  - **Feeding model:** the CV parser receives whole Annex-B access units, one
+    `CUVIDSOURCEDATAPACKET` per frame with `CUVID_PKT_ENDOFPICTURE | CUVID_PKT_TIMESTAMP`.
+    `ssc_nvdec_flush()` (a zero-length `CUVID_PKT_ENDOFSTREAM` parse) drains pictures the
+    parser holds back for reordering; the parser is not reused after a flush.
+  - **One counted readback:** each displayed picture is copied out of the decoder surface with
+    two `cuMemcpy2D_v2` calls (Y plane, interleaved UV plane) into pinned host memory — exactly
+    one NV12 buffer per displayed frame. This readback is counted in `gpu_to_cpu_bytes`; the
+    following parallel NV12→RGBA conversion is counted in `cpu_copy_bytes`. The Linux hardware
+    leg is therefore **Z2 (GPU↔CPU transfers)** until a GPU-resident presentation path exists;
+    the software leg stays **Z3**. No tier claim is made beyond what the counters show.
+  - **Backend selection:** the viewer decode thread opens NVDEC first, then OpenH264
+    (`Decoder::Nvdec | Decoder::Software`). `SSC_FORCE_NO_HW_DECODE=1` (and the NVDEC-specific
+    `SSC_FORCE_NO_NVDEC=1`, also covered by `SSC_FORCE_NO_HW`) forces the software leg so the
+    demotion chain is testable (AGENTS §12.2). A runtime NVDEC error demotes **once** to
+    OpenH264, sets `needs_keyframe` so the stream resynchronises on the next IDR, and never
+    fails the session on the first error. The active backend is published in
+    `ViewerSnapshot`, the status file and the logs.
+  - **Advertisement:** `media_view` offers H.264 `hw_decode=true` on Linux only when
+    `probe_h264_nvdec()` actually decodes the embedded fixture (96×64, two AUs + flush).
+    Software-only machines keep `hw_decode=false` but still advertise H.264 (ADR-029). The
+    `copy_tier` stays `T0` on Linux (T2 remains Windows-only).
+  - **Host:** no change to the wire format or the NVENC session. The host conversion now
+    reuses one NV12 buffer per session (`bgra_to_nv12_into`) instead of allocating per frame,
+    and conversion of both directions runs on scoped worker threads.
+  - **Native Linux presentation is explicitly out of this ADR.** The WebView canvas path
+    (RGBA over the `ssc://remote` protocol) stays the Linux presentation path; a GPU-resident
+    renderer would need its own ADR (Wayland subsurface + GTK main-thread marshalling, winit, or
+    CUDA↔GL interop) and must not be claimed before it is measured.
+  - **Windows:** this ADR also records the audit fixes made in the same change so they are not
+    silently lost: the shared D3D11 device is now created with
+    `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` and multithread protection (documented requirement for
+    hardware MFTs fed through `MFCreateDXGIDeviceManager`), the decoder's `ComGuard` now drops
+    **after** its COM interfaces, and the `SurfaceFrame` `ManuallyDrop` compile errors were
+    fixed. Status remains **IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS**.
+- **Alternatives considered:** a hand-written VA-API H.264 parser (forbidden complexity: full
+  SPS/PPS/slice/reorder handling, plus a second driver matrix — rejected); libavcodec (budget
+  and licensing — rejected, consistent with ADR-029); NVDEC without the CUVID parser (the raw
+  decode API needs per-slice picture parameters — rejected); CUDA→EGL/GL presentation now
+  (valid but unmeasured need; deferred to a dedicated ADR).
+- **Performance implications:** measured on this machine (RTX 3050, driver 620.85.02):
+  `nvdec_probe_decodes_the_fixture` passes; `nvenc_stream_decodes_with_nvdec` decoded 120/120
+  pictures at 1280×720 with decode+readback ≈1.10–1.20 ms average and p95 ≈1.13 ms (165 MB
+  read back over the run). The app-level pipeline test (`pipeline_prefers_nvdec_…`) decoded
+  90/90 frames on both legs: NVDEC leg `g2c = 31,104,000 B` (exactly 90 × 640×360×1.5) with
+  stage `Z2`; forced-software leg `g2c = 0`, `Z3`. The host's 1080p conversion benchmark is
+  1.26 ms (BGRA→NV12) and 1.72 ms (NV12→RGBA) on 8 workers.
+- **Security implications:** `libnvcuvid.so.1` is loaded with `dlopen` and only used to decode
+  streams that already passed TLS/pairing; no new network surface, no telemetry, no pixel
+  logging, no crypto or pairing changes. The C shim validates every pointer/length before
+  crossing the ABI.
+- **Cross-platform implications:** Linux only. Windows keeps the MF/D3D11 path; other targets
+  stay JPEG-only. No protocol change (`protocol_version` unchanged; the wire format is the
+  Annex-B H.264 of ADR-026/`VideoFrameV2`).
+- **Licensing implications:** `nv-codec-headers` is MIT; NVDEC itself ships with the NVIDIA
+  driver (`libnvcuvid.so.1`), not with this repo. ADR-022 still gates H.264 in public
+  installers.
+- **Migration strategy:** no new Cargo dependency (`Cargo.lock` unchanged for Rust crates); the
+  build script compiles one more C file on Linux. No settings or protocol migration. The
+  forced switches make every leg testable, and deleting the NVDEC path leaves OpenH264/JPEG
+  unchanged.
+
+---
+
+## ADR-031 — Linux viewer GPU-native presentation: GtkGLArea overlay + CUDA↔GL interop
+
+- **Status:** Accepted (2026-12-12) under the user directive "Phase Next: Linux GPU-native
+  rendering, NVDEC runtime verification & Windows hardware validation". ADR-021 (FFI boundary)
+  and ADR-030 (NVDEC decode) remain in force; ADR-030's sentence deferring native presentation
+  to a future ADR is exercised by this one without rewriting that record.
+- **Context:** ADR-030 removed hardware H.264 encode/decode from the CPU but kept the
+  presentation stage on the WebView canvas: every NVDEC picture was read back from the GPU into
+  pinned host memory (one NV12 buffer per frame), converted to RGBA on worker threads and served
+  to the WebView. That readback was the reason the Linux H.264 leg graded Z2. The viewer is a
+  Tauri 2 GTK application on Wayland; Tauri exposes the underlying `gtk::ApplicationWindow`, and
+  GTK 3's `GtkGLArea` can supply an OpenGL render target whose context can be shared with CUDA
+  through `cuGraphicsGLRegisterImage`.
+- **Decision:**
+  - Add a **GL presenter** in `ssc-media-hw`: `native/ssc_gl_presenter.c` (compiled by the same
+    build script as the NVENC/NVDEC shims) behind a safe Rust wrapper. All `unsafe`, `dlopen`
+    of `libGL`/`libEGL`/`libcuda` and ABI code stay inside `ssc-media-hw` (ADR-021).
+    Machines without libGL or an NVIDIA driver fail the probe and keep the canvas/JPEG paths.
+  - **Overlay model (app crate, Linux only):** the Tauri window is wrapped in a
+    `gtk::Overlay`; a `GtkGLArea` child is added as the overlay with
+    `set_overlay_pass_through(true)` and `no-show-all` semantics so it never takes input.
+    The WebView keeps reporting the video rectangle it draws (`viewer_video_rect`); the app
+    converts CSS px × GTK scale factor into logical GTK coordinates and positions the area
+    there. When no H.264 session owns the plane the area is hidden and the canvas is visible.
+  - **Frame hand-off:** the decode thread maps the NVDEC surface (`CUVIDPROCESSOUTPUT` with the
+    decoder's device/context), stores the device pointers + geometry in a mutex slot, wakes the
+    GTK main loop with `queue_render`, and waits for a bounded acknowledgement (150 ms). The
+    render callback copies Y and UV into two GL-registered CUDA arrays with `cuMemcpy2D_v2`
+    (device→device; counted as `gpu_to_gpu_bytes`) and draws a fullscreen triangle with a
+    BT.709 limited-range NV12→RGB shader (U in `.r`, V in `.g`, vertical flip). Exactly one
+    frame is in flight; a stale pending frame is replaced, and an ack timeout cancels that
+    frame (counted as dropped). There is **one GPU→GPU copy per frame and no GPU→CPU
+    readback** on this path.
+  - **Initialization and self-test:** the presenter is created inside the first `render` signal
+    (the GL context is current there), never from a timeout. Before the first frame the
+    presenter runs a 64×48 NV12 pattern through the real interop path into an FBO and compares
+    it with an independent CPU BT.709 reference (channel order, range, flip; quadrant-boundary
+    pixels excluded because bilinear chroma legitimately blends there; tolerance ≤2). A failure
+    demotes before any frame is shown, so a broken colour pipeline never reaches the user.
+  - **Demotion (never fails a session):** init/self-test/present failure hides the overlay,
+    switches the decoder to `surface_to_staging` (NV12 readback → RGBA canvas) and marks the
+    renderer backend honestly; NVDEC runtime errors still demote once to OpenH264 per ADR-030.
+    `SSC_FORCE_NO_GPU_PRESENT=1` forces the canvas path so every leg is testable (AGENTS §12.2).
+  - **Geometry edge cases:** GL calls are never made off the main thread; the area redraws on
+    every `queue_render`; resolution changes recreate the textures and re-run the self-test;
+    device/context loss surfaces as a present error and demotes. CUDA primary context is
+    created/retained once and shared by the decoder and presenter on the same device.
+- **Measured evidence (this machine, RTX 3050, driver 620.85.02, KWin 6.8.3/Wayland):**
+  - In-app synthetic smoke (`SSC_GPU_SMOKE`, NVENC-generated frames, production decode thread
+    and overlay; **presentation-stage evidence, not capture evidence**), 640×360, debug build,
+    6 s: presenter active, self-test `max_diff=1`, `bad_channels=0`; 180/180 presented at
+    30.0 fps, 0 dropped, `gpu_to_cpu_bytes=0`, `cpu_copy_bytes=0`,
+    `gpu_to_gpu_bytes=62,208,000 B` (= 180 × 640×360×1.5), **Z1 (GPU→GPU only)**.
+  - Forced fallbacks on the same harness: `SSC_FORCE_NO_GPU_PRESENT=1` → canvas, g2c>0,
+    **Z2**; `SSC_FORCE_NO_HW_DECODE=1` → OpenH264, g2c=0, **Z3**.
+  - A 5-minute 1920×1080 release run is recorded in `PROGRESS.md` / the reports with its own
+    numbers. No Zero-Copy (T0) claim is made: the path still performs one GPU→GPU copy per
+    frame, and the window remains composited by the desktop.
+  - **Not yet verified:** a real Host→Viewer session with capture + NVDEC + this presenter is
+    blocked on KDE ScreenCast consent (M13-T6); the smoke proves the presentation stage only.
+- **Alternatives considered:** Wayland subsurface (`zwp_linux_surface`) with a native renderer
+  (best copy story, but no input pass-through without extra protocol work and no stable
+  Tauri integration — rejected for now); `wgpu` render plane (ADR-020, would add a dependency
+  without improving the single-window GTK integration); winit-owned extra window (loses the
+  single-window UX); keeping the D3D11-style out-of-process renderer (Windows-only code).
+- **Security implications:** no network, TLS, pairing or permission change; the presenter only
+  touches surfaces decoded from an authenticated session; nothing is logged or persisted.
+  `libGL`/`libcuda` are `dlopen`ed, no new redistribution.
+- **Dependency implications:** `gtk` 0.19 becomes a direct dependency of `apps/ssc-app` on Linux
+  (the same version Tauri 2/tao already links; budget row added to ARCHITECTURE §10). No new
+  Rust crates in `Cargo.lock` beyond that.
+- **Cross-platform implications:** Linux only. Windows keeps the D3D11 VideoProcessor renderer
+  (ADR-026); other targets keep the canvas/JPEG path. No protocol or settings change.
+- **Migration strategy:** deleting the presenter (or `SSC_FORCE_NO_GPU_PRESENT=1`) restores the
+  previous canvas behaviour with no data migration. The backends are published in
+  `ViewerSnapshot`, the status file and logs, so telemetry tells which path ran.
+
+---
+
+## Open decisions (summary, updated 2026-12-12)
 
 - **Accepted** and governing current code: ADR-004 (JPEG default), ADR-015 (WGC v1 capture),
   ADR-019 (Windows capture adapters, T1 measured), ADR-021 (FFI boundary, amended to cover
   `ssc-render` by ADR-026 §7), ADR-024 (capability schema v3), ADR-025 (settings), **ADR-026
-  (GPU-first in-app pipeline, Windows first)** and **ADR-027 (in-app zero-copy measurement)**.
+  (GPU-first in-app pipeline, Windows first)**, **ADR-027 (in-app zero-copy measurement)**,
+  **ADR-029 (Linux viewer software H.264 decode via `openh264`, Z3)**, **ADR-030 (Linux
+  viewer NVDEC decode via CUVID, Z2, with OpenH264 demotion)** and **ADR-031 (Linux viewer
+  GPU-native presentation: GtkGLArea overlay + CUDA↔GL interop; Z1 measured in the synthetic
+  in-app smoke, real capture session still blocked on portal consent)**.
 - **Proposed** and still open: ADR-017 (as a formal record — its substance is now accepted
   policy via ADR-026 for the Windows/NVENC leg), ADR-018 (QUIC transport — no longer a gate
   for the H.264 wire), ADR-020 (wgpu render plane — superseded on Windows by ADR-026 §6;
-  remains the macOS/Linux option), ADR-022 (H.264 licensing gate — **still binding** before
-  any public installer carries H.264), ADR-023 (presentation clock).
+  remains the macOS/Linux option; a Linux GPU-resident presentation path needs a new ADR),
+  ADR-022 (H.264 licensing gate — **still binding** before any public installer carries H.264),
+  ADR-023 (presentation clock), **ADR-028 (Linux portal+PipeWire capture, implemented; scap
+  removed)**.
 - CPU-only and mixed-vendor sessions keep working exactly as before: JPEG on the wire, v1.0
   paths untouched, every accelerated absence demoting per NFR-13.

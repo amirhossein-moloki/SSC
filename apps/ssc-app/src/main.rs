@@ -17,8 +17,12 @@ use ssc_core::protocol::Platform;
 use ssc_core::settings::{AppSettings, ApplyTiming, LogLevel};
 use tauri::Manager;
 
+#[cfg(target_os = "linux")]
+mod gpu_present;
 mod hosting;
+mod media_decode;
 mod media_host;
+mod media_view;
 mod settings;
 mod viewing;
 
@@ -341,6 +345,7 @@ fn host_status(state: tauri::State<'_, Arc<hosting::HostShared>>) -> hosting::Ho
 
 #[tauri::command]
 fn viewer_connect(
+    window: tauri::WebviewWindow,
     settings_state: tauri::State<'_, SettingsState>,
     state: tauri::State<'_, Arc<viewing::ViewerShared>>,
     addr: String,
@@ -349,7 +354,35 @@ fn viewer_connect(
 ) -> Result<viewing::ViewerSnapshot, String> {
     // The volume/buffer/device belong to this connection, so snapshot them now.
     let config = settings::viewer_config(&settings_state.current())?;
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        state.set_parent(hwnd.0 as isize);
+    }
+    let _ = &window;
     viewing::start(addr, code, fingerprint, config, Arc::clone(state.inner()))
+}
+
+/// Physical-pixel rect of the video element, reported by the frontend on
+/// layout/fullscreen changes. Zero size hides the native surface.
+#[tauri::command]
+fn viewer_video_rect(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    let rect = if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        ssc_render::Rect::new(0, 0, 0, 0)
+    } else {
+        ssc_render::Rect::new(
+            x.clamp(0.0, 32768.0) as i32,
+            y.clamp(0.0, 32768.0) as i32,
+            width.min(16384.0) as u32,
+            height.min(16384.0) as u32,
+        )
+    };
+    state.set_video_rect(rect);
 }
 
 #[tauri::command]
@@ -373,6 +406,25 @@ fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// Records the canvas draw rate and rAF cadence the UI actually observes, so
+/// presentation-side numbers are measurable (§5) without being a capability
+/// claim or an input to the adaptive controller.
+#[tauri::command]
+fn viewer_ui_report(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    draw_fps: f64,
+    raf_hz: f64,
+) {
+    if draw_fps.is_finite() && draw_fps >= 0.0 {
+        state
+            .ui_draw_fps
+            .store(draw_fps.to_bits(), Ordering::Relaxed);
+    }
+    if raf_hz.is_finite() && raf_hz >= 0.0 {
+        state.ui_raf_hz.store(raf_hz.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Debug/automation hook (`SSC_STATUS_FILE`): mirrors the session snapshots to
@@ -491,7 +543,9 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             .clone();
         let body = format!(
             "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
-             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n",
+             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n\
+             host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n\
+             viewer-media video_codec={} stage_z={:?} native_video={} decoder_backend={:?} renderer_backend={:?} decoded_frames={} presented_fps={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
             host.running,
             host.state,
             host.port,
@@ -522,6 +576,28 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.audio_active,
             viewer.notice,
             viewer.last_error,
+            host.video_codec,
+            host.hw_encode,
+            host.encoder_backend,
+            host.stage_z,
+            host.gpu_to_cpu_bytes,
+            host.cpu_to_gpu_bytes,
+            host.gpu_to_gpu_bytes,
+            host.cpu_copy_bytes,
+            viewer.video_codec,
+            viewer.stage_z,
+            viewer.native_video,
+            viewer.decoder_backend,
+            viewer.renderer_backend,
+            viewer.decoded_frames,
+            viewer.presented_fps,
+            viewer.dropped_frames,
+            viewer.decode_ms,
+            viewer.present_ms,
+            viewer.gpu_to_cpu_bytes,
+            viewer.cpu_to_gpu_bytes,
+            viewer.gpu_to_gpu_bytes,
+            viewer.cpu_copy_bytes,
         );
         let _ = std::fs::write(&path, body);
         thread::sleep(std::time::Duration::from_millis(500));
@@ -627,6 +703,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(std::io::Error::other)?;
                 }
             }
+            // Debug hook for automated UI evidence: enter Host/Viewer without
+            // a click. Never bypasses pairing, permissions, or the input gate.
+            if let Ok(role) = std::env::var("SSC_AUTOTAB") {
+                let role = if role == "host" { "host" } else { "viewer" };
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.eval(format!(
+                            "window.dispatchEvent(new CustomEvent('ssc-auto-role', {{ detail: '{role}' }}))"
+                        ));
+                    }
+                });
+            }
             // Debug hook for automated smoke tests: while connected, send a
             // pointer-centre move through the same path as the UI command.
             if std::env::var("SSC_AUTOCONTROL").as_deref() == Ok("1") {
@@ -679,6 +769,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
             spawn_status_writer(app.handle());
+            // GPU video overlay (Linux, ADR-031). A failure here only leaves
+            // H.264 on the canvas path; it never affects connect/pairing.
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                let viewer = app.state::<Arc<viewing::ViewerShared>>();
+                let stats = Arc::clone(&viewer.inner().native_stats);
+                if let Err(e) = gpu_present::install(&window, stats) {
+                    tracing::warn!(reason = %e, "GPU video overlay unavailable; H.264 uses the canvas");
+                }
+                // `SSC_GPU_SMOKE=<json path>`: run the synthetic-source GPU
+                // presentation check and exit (evidence without the portal).
+                if let Ok(path) = std::env::var("SSC_GPU_SMOKE") {
+                    let seconds = std::env::var("SSC_GPU_SMOKE_SECONDS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(10);
+                    let stats = Arc::clone(&viewer.inner().native_stats);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        gpu_present::smoke(&path, seconds, stats);
+                    });
+                }
+            }
             if let Err(e) = setup_tray(app) {
                 tracing::warn!(error = %e, "tray icon unavailable");
             }
@@ -714,30 +827,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             viewer_connect,
             viewer_disconnect,
             viewer_input,
+            viewer_video_rect,
+            viewer_ui_report,
             viewer_status
         ])
         .register_uri_scheme_protocol("ssc", |ctx, request| {
             let remote = request.uri().path().starts_with("/remote");
-            let (body, seq) = if remote {
+            if remote {
                 let state = ctx.app_handle().state::<Arc<viewing::ViewerShared>>();
+                let requested_seq = request.uri().query().and_then(|query| {
+                    query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("seq="))
+                        .and_then(|value| value.parse::<u64>().ok())
+                });
+                let has_raw = state
+                    .raw_frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some();
+                if has_raw {
+                    let seq_now = state.raw_seq.load(Ordering::Relaxed);
+                    let builder = tauri::http::Response::builder()
+                        .header("Content-Type", "application/octet-stream")
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .header(
+                            "Access-Control-Expose-Headers",
+                            "X-Frame-Seq, X-Frame-Format, X-Frame-Width, X-Frame-Height",
+                        )
+                        .header("X-Frame-Format", "rgba");
+                    // The pump already has this picture: skip the full copy.
+                    if requested_seq == Some(seq_now) {
+                        return builder
+                            .header("X-Frame-Seq", seq_now.to_string())
+                            .status(204)
+                            .body(Cow::<'static, [u8]>::Borrowed(&[]))
+                            .unwrap_or_else(|_| tauri::http::Response::new(Cow::Borrowed(&[])));
+                    }
+                    let frame = {
+                        let guard = state
+                            .raw_frame
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard.as_ref().map(|f| {
+                            (
+                                f.width,
+                                f.height,
+                                f.rgba.clone(),
+                                state.raw_seq.load(Ordering::Relaxed),
+                            )
+                        })
+                    };
+                    if let Some((width, height, bytes, seq)) = frame {
+                        if state.served_seq.swap(seq, Ordering::Relaxed) != seq {
+                            state.served.fetch_add(1, Ordering::Relaxed);
+                        }
+                        state.native_stats.add_served_copy(bytes.len() as u64);
+                        return builder
+                            .header("X-Frame-Seq", seq.to_string())
+                            .header("X-Frame-Width", width.to_string())
+                            .header("X-Frame-Height", height.to_string())
+                            .status(200)
+                            .body(Cow::<'static, [u8]>::Owned(bytes))
+                            .unwrap_or_else(|_| {
+                                tauri::http::Response::new(Cow::Borrowed(&[]))
+                            });
+                    }
+                }
                 let body = state
                     .frame
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                (body, state.seq.load(Ordering::Relaxed))
-            } else {
-                let state = ctx.app_handle().state::<PreviewState>();
-                let latest = state
-                    .shared
-                    .latest_jpeg
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                (
-                    latest.clone(),
-                    state.shared.encoded_frames.load(Ordering::Relaxed),
-                )
-            };
+                let seq = state.seq.load(Ordering::Relaxed);
+                if state.served_seq.swap(seq, Ordering::Relaxed) != seq {
+                    state.served.fetch_add(1, Ordering::Relaxed);
+                }
+                let builder = tauri::http::Response::builder()
+                    .header("Content-Type", "image/jpeg")
+                    .header("Cache-Control", "no-store")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Expose-Headers", "X-Frame-Seq")
+                    .header("X-Frame-Seq", seq.to_string());
+                return match body {
+                    Some(bytes) => builder.status(200).body(Cow::<'static, [u8]>::Owned(bytes)),
+                    None => builder
+                        .status(204)
+                        .body(Cow::<'static, [u8]>::Borrowed(&[])),
+                }
+                .unwrap_or_else(|_| tauri::http::Response::new(Cow::Borrowed(&[])));
+            }
+            let state = ctx.app_handle().state::<PreviewState>();
+            let latest = state
+                .shared
+                .latest_jpeg
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (body, seq) = (
+                latest.clone(),
+                state.shared.encoded_frames.load(Ordering::Relaxed),
+            );
             let builder = tauri::http::Response::builder()
                 .header("Content-Type", "image/jpeg")
                 .header("Cache-Control", "no-store")

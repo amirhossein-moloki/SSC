@@ -5,6 +5,8 @@
 //! Transient drops retry with the FR-R1 backoff (0.5 s, 1 s, 2 s, 5 s) for up
 //! to 60 s; auth or identity failures stop the session with a readable message.
 
+#[cfg(windows)]
+use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -12,14 +14,15 @@ use std::time::{Duration, Instant};
 
 use ssc_audio::{AudioDecoder, JitterBuffer, Playback, PlaybackOptions};
 use ssc_core::protocol::{
-    ErrorCode, Goodbye, InputBatch, InputEvent, Message, MouseButton, NormalizedPos, PerfReport,
-    Ping, Pong,
+    ErrorCode, Goodbye, InputBatch, InputEvent, MediaSelect, Message, MouseButton, NormalizedPos,
+    PerfReport, Ping, Pong, VideoCodec,
 };
 use ssc_input::Coalescer;
 use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
 use ssc_net::tls::{self, PinPolicy};
 
 use crate::current_platform;
+use crate::media_decode::{EncodedAccessUnit, NativeVideoStats};
 use crate::settings::ViewerConfig;
 
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
@@ -58,6 +61,24 @@ pub struct ViewerSnapshot {
     pub reconnects: u32,
     pub last_error: Option<String>,
     pub notice: Option<String>,
+    /// Video wire codec of the live session (ADR-024/026); honest runtime fact.
+    pub video_codec: String,
+    /// Native GPU plane active (H.264 decode→render); false on the canvas path.
+    pub native_video: bool,
+    pub decoded_frames: u64,
+    pub presented_fps: f64,
+    pub dropped_frames: u64,
+    pub decode_ms: f64,
+    pub present_ms: f64,
+    pub decoder_backend: String,
+    pub renderer_backend: String,
+    /// ADR-027 stage grade from measured counters ("unmeasured" until proven).
+    pub stage_z: String,
+    pub fallback_reason: Option<String>,
+    pub gpu_to_cpu_bytes: u64,
+    pub cpu_to_gpu_bytes: u64,
+    pub gpu_to_gpu_bytes: u64,
+    pub cpu_copy_bytes: u64,
     /// Host system-audio frames rendered this session (M5).
     pub audio_frames: u64,
     pub audio_buf_ms: u32,
@@ -67,12 +88,33 @@ pub struct ViewerSnapshot {
 pub struct ViewerShared {
     pub stop: AtomicBool,
     pub seq: AtomicU64,
+    /// Unique frames handed to the canvas pump (`/remote` requests with a new
+    /// seq) and the last seq served; §5 presentation-side evidence.
+    pub served: AtomicU64,
+    pub served_seq: AtomicU64,
+    /// UI-reported canvas draws/s and requestAnimationFrame rate (f64 bits).
+    pub ui_draw_fps: AtomicU64,
+    pub ui_raf_hz: AtomicU64,
     pub frame: Mutex<Option<Vec<u8>>>,
     pub status: Mutex<ViewerSnapshot>,
     input: Mutex<Option<tokio::sync::mpsc::UnboundedSender<InputBatch>>>,
     coalescer: Mutex<Coalescer>,
     /// Mirrors the "send input" setting so the command fails closed.
     send_input: AtomicBool,
+    /// Session-local demotion: after a decode/render failure the next attempt
+    /// advertises JPEG only (ADR-026 §8).
+    pub force_jpeg: AtomicBool,
+    /// Application window handle (isize) for the child render surface.
+    #[cfg(windows)]
+    pub parent_hwnd: AtomicIsize,
+    /// Latest physical-pixel rect of the video element (0-size hides it).
+    pub native_rect: Mutex<ssc_render::Rect>,
+    pub native_stats: Arc<NativeVideoStats>,
+    /// Latest RGBA picture decoded by the Linux software path, and the wire
+    /// sequence that produced it (served via `ssc://remote` as `rgba`).
+    pub raw_seq: AtomicU64,
+    pub raw_frame: Mutex<Option<crate::media_decode::RawRgbaFrame>>,
+    pub native: Mutex<Option<crate::media_decode::NativePipeline>>,
 }
 
 impl ViewerShared {
@@ -80,12 +122,62 @@ impl ViewerShared {
         Arc::new(Self {
             stop: AtomicBool::new(false),
             seq: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+            served_seq: AtomicU64::new(0),
+            ui_draw_fps: AtomicU64::new(0),
+            ui_raf_hz: AtomicU64::new(0),
             frame: Mutex::new(None),
             status: Mutex::new(ViewerSnapshot::default()),
             input: Mutex::new(None),
             coalescer: Mutex::new(Coalescer::default()),
             send_input: AtomicBool::new(true),
+            force_jpeg: AtomicBool::new(false),
+            #[cfg(windows)]
+            parent_hwnd: AtomicIsize::new(0),
+            native_rect: Mutex::new(ssc_render::Rect::new(0, 0, 0, 0)),
+            native_stats: Arc::new(NativeVideoStats::default()),
+            raw_seq: AtomicU64::new(0),
+            raw_frame: Mutex::new(None),
+            native: Mutex::new(None),
         })
+    }
+
+    /// The application window that owns the native video child surface.
+    #[cfg(windows)]
+    pub fn set_parent(&self, hwnd: isize) {
+        self.parent_hwnd.store(hwnd, Ordering::SeqCst);
+    }
+
+    /// Physical-pixel rect of the video element; an empty rect hides the
+    /// native surface so the canvas/placeholder is visible instead.
+    pub fn set_video_rect(&self, rect: ssc_render::Rect) {
+        *self
+            .native_rect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = rect;
+        #[cfg(windows)]
+        if let Some(pipeline) = self
+            .native
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            pipeline.set_rect(rect);
+        }
+        #[cfg(target_os = "linux")]
+        crate::gpu_present::set_rect(rect);
+    }
+
+    fn stop_native(&self) {
+        let _ = self
+            .native
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        *self
+            .raw_frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -177,6 +269,87 @@ fn update(shared: &ViewerShared, f: impl FnOnce(&mut ViewerSnapshot)) {
     f(&mut status);
 }
 
+/// Start the native decode→render thread for an H.264 selection. A failure is
+/// reported so the caller can reconnect with JPEG-only capabilities.
+#[cfg(windows)]
+fn start_native(shared: &Arc<ViewerShared>, select: &MediaSelect) -> Result<(), String> {
+    let parent = shared.parent_hwnd.load(Ordering::SeqCst);
+    if parent == 0 {
+        return Err("application window handle is unavailable".into());
+    }
+    shared.stop_native();
+    shared.native_stats.reset();
+    let mut pipeline = crate::media_decode::NativePipeline::start(
+        parent,
+        Arc::clone(&shared.native_stats),
+        u32::from(select.width),
+        u32::from(select.height),
+    )?;
+    pipeline.set_rect(
+        *shared
+            .native_rect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    *shared.native.lock().unwrap_or_else(PoisonError::into_inner) = Some(pipeline);
+    update(shared, |s| {
+        s.native_video = true;
+        s.stage_z = "unmeasured".into();
+        s.fallback_reason = None;
+    });
+    Ok(())
+}
+
+/// Linux H.264 path: NVDEC surfaces go straight to the GL overlay when the
+/// presenter initialises (ADR-031); otherwise OpenH264 feeds the canvas pump.
+#[cfg(target_os = "linux")]
+fn start_native(shared: &Arc<ViewerShared>, select: &MediaSelect) -> Result<(), String> {
+    shared.stop_native();
+    shared.native_stats.reset();
+    let sink_shared = Arc::clone(shared);
+    let sink: crate::media_decode::RawFrameSink = Arc::new(move |frame| {
+        let previous = sink_shared
+            .raw_frame
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(frame);
+        sink_shared.raw_seq.fetch_add(1, Ordering::Relaxed);
+        previous.map(|old| old.rgba)
+    });
+    // A presenter failure is never fatal: the pipeline simply decodes to the
+    // canvas exactly as before.
+    let gpu = match crate::gpu_present::shared() {
+        Some(gpu) => match crate::gpu_present::GpuSession::begin(&gpu, select.width, select.height)
+        {
+            Ok(session) => Some(session),
+            Err(e) => {
+                tracing::warn!(reason = %e, "GPU presenter unavailable; H.264 stays on the canvas path");
+                None
+            }
+        },
+        None => None,
+    };
+    let pipeline = crate::media_decode::NativePipeline::start(
+        select.width,
+        select.height,
+        Arc::clone(&shared.native_stats),
+        sink,
+        gpu,
+    )?;
+    *shared.native.lock().unwrap_or_else(PoisonError::into_inner) = Some(pipeline);
+    update(shared, |s| {
+        s.native_video = true;
+        s.stage_z = "unmeasured".into();
+        s.fallback_reason = None;
+    });
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn start_native(_shared: &Arc<ViewerShared>, _select: &MediaSelect) -> Result<(), String> {
+    Err("native H.264 decode is unavailable on this platform".into())
+}
+
 pub fn start(
     addr: String,
     code: String,
@@ -200,6 +373,11 @@ pub fn start(
         .filter(|value| !value.is_empty());
     shared.stop.store(false, Ordering::SeqCst);
     shared.seq.store(0, Ordering::SeqCst);
+    shared.force_jpeg.store(false, Ordering::SeqCst);
+    shared.stop_native();
+    shared.native_stats.reset();
+    shared.raw_seq.store(0, Ordering::SeqCst);
+    shared.set_video_rect(ssc_render::Rect::new(0, 0, 0, 0));
     *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *shared
         .coalescer
@@ -209,6 +387,8 @@ pub fn start(
         running: true,
         state: "connecting".into(),
         addr: addr.clone(),
+        video_codec: "jpeg".into(),
+        stage_z: "unmeasured".into(),
         ..Default::default()
     };
     *shared.status.lock().unwrap_or_else(PoisonError::into_inner) = initial.clone();
@@ -402,6 +582,7 @@ async fn attempt(
     update(shared, |s| {
         s.state = "connecting".into();
         s.notice = None;
+        s.video_codec = "jpeg".into();
     });
     let connecting = tls::connect_via(
         target,
@@ -445,6 +626,49 @@ async fn attempt(
     });
     tracing::info!(%target, "viewer connected");
 
+    // Optional media negotiation (ADR-024): announce capabilities right after
+    // authentication. A v1 host ignores the message and keeps streaming JPEG,
+    // so the read is short and any early frame is prefetched for the main loop.
+    let media_caps = crate::media_view::viewer_caps_with(
+        shared.force_jpeg.load(Ordering::SeqCst) || crate::media_view::force_no_decode(),
+        crate::media_view::force_no_zc(),
+    );
+    let mut negotiated: Option<MediaSelect> = None;
+    let mut prefetched: Option<Message> = None;
+    if let Err(e) = send_bounded(&mut stream, &Message::MediaCaps(media_caps.clone())).await {
+        return AttemptEnd::Dropped(e);
+    }
+    match tokio::time::timeout(Duration::from_secs(2), read_message(&mut stream)).await {
+        Ok(Ok(Message::MediaSelect(select))) => {
+            if let Err(e) = crate::media_view::accept_select(&media_caps, &select) {
+                return AttemptEnd::Fatal(format!("host selected an unusable media bundle: {e}"));
+            }
+            update(shared, |s| {
+                s.video_codec = codec_label(select.codec).into();
+                s.stage_z = if select.codec == VideoCodec::H264 {
+                    "unmeasured".into()
+                } else {
+                    "Z3 (JPEG)".into()
+                };
+            });
+            tracing::info!(codec = codec_label(select.codec), "media selected");
+            if select.codec == VideoCodec::H264 {
+                if let Err(e) = start_native(shared, &select) {
+                    shared.force_jpeg.store(true, Ordering::SeqCst);
+                    update(shared, |s| s.fallback_reason = Some(e.clone()));
+                    return AttemptEnd::Dropped(format!(
+                        "native H.264 unavailable ({e}); retrying on JPEG"
+                    ));
+                }
+            }
+            negotiated = Some(select);
+        }
+        Ok(Ok(other)) => prefetched = Some(other),
+        Ok(Err(e)) => return AttemptEnd::Dropped(format!("connection ended: {e}")),
+        // Silent v1 host: nothing to negotiate.
+        Err(_) => {}
+    }
+
     let base_frames = shared
         .status
         .lock()
@@ -461,6 +685,9 @@ async fn attempt(
     let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<InputBatch>();
     *shared.input.lock().unwrap_or_else(PoisonError::into_inner) = Some(input_tx);
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    if let Some(message) = prefetched.take() {
+        let _ = tx.try_send(Ok(message));
+    }
     let reader_task = tokio::spawn(async move {
         let mut reader = reader;
         loop {
@@ -488,6 +715,11 @@ async fn attempt(
     let mut last_ping_us = 0u64;
     let mut width = 0u16;
     let mut height = 0u16;
+    // §5 stage measurement: capture→receive latency samples, wire bytes, and
+    // frames actually handed to the canvas pump.
+    let mut lat_us: Vec<u64> = Vec::new();
+    let mut window_bytes = 0u64;
+    let mut last_served = shared.served.load(Ordering::Relaxed);
 
     let mut last_inbound = Instant::now();
     let outcome = 'session: loop {
@@ -509,6 +741,11 @@ async fn attempt(
                         window_frames += 1;
                         width = frame.width;
                         height = frame.height;
+                        let now = ssc_capture::now_us();
+                        if now > frame.capture_ts_us {
+                            lat_us.push(now - frame.capture_ts_us);
+                        }
+                        window_bytes += frame.jpeg.len() as u64;
                         *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(frame.jpeg);
                         shared.seq.fetch_add(1, Ordering::SeqCst);
@@ -543,6 +780,129 @@ async fn attempt(
                             s.quality = Some(adjust.jpeg_quality);
                             s.target_fps = Some(adjust.target_fps);
                         });
+                    }
+                    Message::MediaSelect(select) => {
+                        match crate::media_view::accept_select(&media_caps, &select) {
+                            Ok(()) => {
+                                update(shared, |s| {
+                                    s.video_codec = codec_label(select.codec).into();
+                                    s.stage_z = if select.codec == VideoCodec::H264 {
+                                        "unmeasured".into()
+                                    } else {
+                                        "Z3 (JPEG)".into()
+                                    };
+                                });
+                                if select.codec == VideoCodec::H264 {
+                                    if let Err(e) = start_native(shared, &select) {
+                                        shared.force_jpeg.store(true, Ordering::SeqCst);
+                                        update(shared, |s| s.fallback_reason = Some(e.clone()));
+                                        break 'session AttemptEnd::Dropped(format!(
+                                            "native H.264 unavailable ({e}); retrying on JPEG"
+                                        ));
+                                    }
+                                } else {
+                                    shared.stop_native();
+                                    update(shared, |s| s.native_video = false);
+                                }
+                                negotiated = Some(select);
+                            }
+                            Err(e) => {
+                                break 'session AttemptEnd::Fatal(format!(
+                                    "host reselected media outside the negotiation: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    Message::MediaSwitch(switch) => {
+                        let ack = crate::media_view::switch_verdict(
+                            negotiated.as_ref(),
+                            &media_caps,
+                            &switch,
+                        );
+                        let accepted = ack.accepted;
+                        let codec = switch.select.codec;
+                        if let Err(e) =
+                            send_bounded(&mut writer, &Message::MediaSwitchAck(ack)).await
+                        {
+                            break 'session AttemptEnd::Dropped(e);
+                        }
+                        if accepted {
+                            update(shared, |s| {
+                                s.video_codec = codec_label(codec).into();
+                                s.stage_z = if codec == VideoCodec::H264 {
+                                    "unmeasured".into()
+                                } else {
+                                    "Z3 (JPEG)".into()
+                                };
+                            });
+                            if codec == VideoCodec::H264 {
+                                if let Err(e) = start_native(shared, &switch.select) {
+                                    shared.force_jpeg.store(true, Ordering::SeqCst);
+                                    update(shared, |s| s.fallback_reason = Some(e.clone()));
+                                    break 'session AttemptEnd::Dropped(format!(
+                                        "native H.264 unavailable ({e}); retrying on JPEG"
+                                    ));
+                                }
+                            } else {
+                                shared.stop_native();
+                                update(shared, |s| s.native_video = false);
+                            }
+                            negotiated = Some(switch.select);
+                            tracing::info!(codec = codec_label(codec), "media switch accepted");
+                        }
+                    }
+                    Message::VideoFrameV2(frame) => {
+                        frames += 1;
+                        window_frames += 1;
+                        width = frame.width;
+                        height = frame.height;
+                        let now = ssc_capture::now_us();
+                        if now > frame.capture_ts_us {
+                            lat_us.push(now - frame.capture_ts_us);
+                        }
+                        window_bytes += frame.payload.len() as u64;
+                        match frame.codec {
+                            VideoCodec::Jpeg => {
+                                *shared
+                                    .frame
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) = Some(frame.payload);
+                                shared.seq.fetch_add(1, Ordering::SeqCst);
+                            }
+                            VideoCodec::H264 => {
+                                let unit = EncodedAccessUnit {
+                                    capture_ts_us: frame.capture_ts_us,
+                                    width: u32::from(frame.width),
+                                    height: u32::from(frame.height),
+                                    payload: frame.payload,
+                                };
+                                #[cfg(any(windows, target_os = "linux"))]
+                                let submitted = {
+                                    let mut guard = shared
+                                        .native
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    guard.as_mut().map(|pipeline| pipeline.submit(unit))
+                                };
+                                #[cfg(not(any(windows, target_os = "linux")))]
+                                let submitted: Option<bool> = {
+                                    let _ = unit;
+                                    None
+                                };
+                                if submitted.is_none() {
+                                    shared.force_jpeg.store(true, Ordering::SeqCst);
+                                    update(shared, |s| {
+                                        s.fallback_reason = Some(
+                                            "host sent H.264 without a native decoder".into(),
+                                        )
+                                    });
+                                    break 'session AttemptEnd::Dropped(
+                                        "H.264 arrived without a native pipeline; retrying on JPEG"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
                     }
                     Message::Goodbye(goodbye) => {
                         break 'session AttemptEnd::HostLeft(goodbye.reason);
@@ -584,12 +944,54 @@ async fn attempt(
                     let render_fps = window_frames as f32 / window as f32;
                     window_frames = 0;
                     window_started = Instant::now();
+                    let native = shared.native_stats.snapshot();
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let native_active = shared
+                        .native
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .is_some();
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    let native_active = false;
+                    let h264_selected =
+                        negotiated.as_ref().map(|s| s.codec) == Some(VideoCodec::H264);
+                    let fallback = if shared.force_jpeg.load(Ordering::SeqCst) {
+                        shared
+                            .status
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .fallback_reason
+                            .clone()
+                            .or_else(|| Some("JPEG fallback active".into()))
+                    } else {
+                        None
+                    };
                     update(shared, |s| {
                         s.frames = base_frames + frames;
                         s.fps = f64::from(render_fps);
                         s.rtt_ms = rtt_ms;
                         s.width = width;
                         s.height = height;
+                        s.native_video = native_active;
+                        s.decoded_frames = native.decoded_frames;
+                        s.presented_fps = native.presented_fps;
+                        s.dropped_frames = native.dropped_frames;
+                        s.decode_ms = native.decode_ms;
+                        s.present_ms = native.present_ms;
+                        s.decoder_backend = native.decoder_backend;
+                        s.renderer_backend = native.renderer_backend;
+                        s.gpu_to_cpu_bytes = native.gpu_to_cpu_bytes;
+                        s.cpu_to_gpu_bytes = native.cpu_to_gpu_bytes;
+                        s.gpu_to_gpu_bytes = native.gpu_to_gpu_bytes;
+                        s.cpu_copy_bytes = native.cpu_copy_bytes;
+                        s.stage_z = if h264_selected && native_active {
+                            native.stage_z
+                        } else if h264_selected {
+                            "unmeasured".into()
+                        } else {
+                            "Z3 (JPEG)".into()
+                        };
+                        s.fallback_reason = fallback;
                         s.audio_buf_ms = audio
                             .as_ref()
                             .map_or(0, |sink| {
@@ -598,6 +1000,31 @@ async fn attempt(
                                     .map_or(sink.jitter.depth_ms(), |p| p.buffered_ms())
                             });
                     });
+                    // §5 per-stage evidence: wire receive, pump hand-off,
+                    // capture→receive latency (same wall clock), bitrate, and
+                    // the UI-reported draw/rAF rates.
+                    let served_total = shared.served.load(Ordering::Relaxed);
+                    let served_fps = served_total.saturating_sub(last_served) as f64 / window;
+                    last_served = served_total;
+                    let mut lat = std::mem::take(&mut lat_us);
+                    let wire_mbit_s = window_bytes as f64 * 8.0 / window / 1_000_000.0;
+                    window_bytes = 0;
+                    let ui_draw_fps = f64::from_bits(shared.ui_draw_fps.load(Ordering::Relaxed));
+                    let ui_raf_hz = f64::from_bits(shared.ui_raf_hz.load(Ordering::Relaxed));
+                    tracing::info!(
+                        target: "ssc::bench",
+                        stage = "viewer",
+                        rx_fps = render_fps,
+                        served_fps,
+                        wire_mbit_s,
+                        capture_to_rx_ms_p50 = percentile_ms(&mut lat, 0.50),
+                        capture_to_rx_ms_p95 = percentile_ms(&mut lat, 0.95),
+                        capture_to_rx_ms_p99 = percentile_ms(&mut lat, 0.99),
+                        ui_draw_fps,
+                        ui_raf_hz,
+                        rtt_ms,
+                        "viewer stage"
+                    );
                     let report = PerfReport {
                         rtt_ms,
                         render_fps,
@@ -616,6 +1043,22 @@ async fn attempt(
             _ = tick.tick() => {
                 if shared.stop.load(Ordering::SeqCst) {
                     break 'session AttemptEnd::Stop;
+                }
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let failure = shared
+                        .native
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .and_then(crate::media_decode::NativePipeline::failure);
+                    if let Some(reason) = failure {
+                        shared.force_jpeg.store(true, Ordering::SeqCst);
+                        update(shared, |s| s.fallback_reason = Some(reason.clone()));
+                        break 'session AttemptEnd::Dropped(format!(
+                            "native video stopped ({reason}); retrying on JPEG"
+                        ));
+                    }
                 }
                 if last_inbound.elapsed() > INBOUND_SILENCE {
                     break 'session AttemptEnd::Dropped(
@@ -641,8 +1084,13 @@ async fn attempt(
     };
 
     *shared.input.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    shared.stop_native();
+    update(shared, |s| {
+        s.audio_active = false;
+        s.native_video = false;
+        s.presented_fps = 0.0;
+    });
     drop(audio);
-    update(shared, |s| s.audio_active = false);
     // Teardown always tells the host to release held input (ADR-008).
     let _ = tokio::time::timeout(
         Duration::from_secs(1),
@@ -712,6 +1160,14 @@ fn build_viewer_audio(shared: &ViewerShared, config: &ViewerConfig) -> Option<Vi
     })
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Jpeg => "jpeg",
+    }
+}
+
 /// Turns the common transport failures into a message with a next step
 /// (M6-T6). Unknown reasons keep the technical text; they are rare.
 fn friendly_attempt_reason(reason: &str) -> String {
@@ -760,6 +1216,16 @@ fn classify_handshake(e: SessionError) -> AttemptEnd {
             AttemptEnd::Fatal(format!("handshake failed: {e}"))
         }
     }
+}
+
+/// Nearest-rank percentile of microsecond samples, returned in milliseconds.
+fn percentile_ms(samples: &mut [u64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_unstable();
+    let idx = ((samples.len() - 1) as f64 * q).round() as usize;
+    samples[idx] as f64 / 1000.0
 }
 
 #[cfg(test)]

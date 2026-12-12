@@ -1,6 +1,6 @@
-//! Backend selection. Windows: NVENC (the only vendor encoder probe on this
-//! machine). Other vendors fall through to `Unavailable` with a readable
-//! reason so the caller can demote to software/JPEG (NFR-13).
+//! Backend selection. Windows: NVENC (DirectX input). Linux: NVENC over CUDA.
+//! Other vendors fall through to `Unavailable` with a readable reason so the
+//! caller can demote to software/JPEG (NFR-13).
 
 use crate::MediaError;
 
@@ -12,11 +12,11 @@ pub enum Backend {
 
 /// Which vendor encoder this build can attempt on the current OS.
 pub const fn preferred_backend() -> Backend {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         Backend::Nvenc
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Backend::Software
     }
@@ -34,7 +34,11 @@ pub fn probe_h264_encoder(
     {
         crate::platform::windows::probe(width, height, fps, bitrate_kbps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        crate::platform::linux::probe(width, height, fps, bitrate_kbps)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (width, height, fps, bitrate_kbps);
         Err(MediaError::UnsupportedPlatform)
@@ -58,11 +62,24 @@ pub fn probe_adapter() -> Result<AdapterInfo, MediaError> {
 
 /// Driver-reported D3D11VA decode capability for H.264 on the same D3D11
 /// device family used for encode. This checks the decoder profiles and the
-/// NV12 output format the driver accepts; it does not yet decode an access
-/// unit (that lands with the viewer render path).
+/// NV12 output format the driver accepts; it does not replace the MFT probe.
 #[cfg(windows)]
 pub fn probe_h264_decoder() -> Result<DecodeCaps, MediaError> {
     crate::platform::windows::probe_decode()
+}
+
+/// Really enumerate and activate a hardware H.264 decoder MFT. Success means
+/// the transform accepted an H.264 input type; NV12 output is verified per
+/// stream by the decoder itself. No GPU-name allowlist is consulted.
+pub fn probe_h264_decoder_mft() -> Result<crate::DecoderInfo, MediaError> {
+    #[cfg(windows)]
+    {
+        crate::platform::decoder::probe()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(MediaError::UnsupportedPlatform)
+    }
 }
 
 #[derive(Debug, Clone)]

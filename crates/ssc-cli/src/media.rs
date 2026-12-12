@@ -2,12 +2,16 @@
 //!
 //! A backend is only reported as available when an encode session really
 //! initializes on the local D3D11 device and produces access units.
-//! `media-capture` feeds the v1.0 WGC capture frames through the same encoder
-//! (BGRA→NV12 on CPU, Tier T0).
+//! `media-capture` feeds the v1.0 capture frames (WGC or portal/PipeWire)
+//! through the same encoder; BGRA→NV12 runs on the CPU and the counted upload
+//! keeps the leg at Tier T1 (no readback).
 
+#[cfg(any(windows, target_os = "linux"))]
 use std::fs::File;
+#[cfg(any(windows, target_os = "linux"))]
 use std::io::Write;
 use std::path::Path;
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 use ssc_core::protocol::{AudioCaps, CopyTier, H264Profile, MediaCaps, PixelFormat, VideoCodec};
@@ -122,6 +126,11 @@ pub fn run(
         ),
         Err(e) => println!("adapter      : unavailable ({e})"),
     }
+    #[cfg(target_os = "linux")]
+    match ssc_media_hw::cuda_device_name() {
+        Some(name) => println!("cuda device  : {name}"),
+        None => println!("cuda device  : unavailable"),
+    }
     println!("h264 encoder : {}", info.backend);
     println!(
         "driver api   : 0x{:08x} (max API version reported by the DLL)",
@@ -139,6 +148,7 @@ pub fn run(
         "probe frame  : {} bytes (encodes a synthetic frame on the capturing adapter)",
         report.first_packet_len
     );
+    #[cfg(windows)]
     match ssc_media_hw::probe_h264_decoder() {
         Ok(caps) => println!(
             "decode caps  : D3D11VA H.264 profile={} NV12-format={} (driver-reported; no access unit decoded yet)",
@@ -146,8 +156,10 @@ pub fn run(
         ),
         Err(e) => println!("decode caps  : unavailable ({e})"),
     }
+    #[cfg(not(windows))]
+    println!("decode caps  : unsupported on this platform");
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let mut encoder = ssc_media_hw::NvencEncoder::new(width, height, fps, kbps)?;
         let (w, h) = (
@@ -191,20 +203,21 @@ pub fn run(
             println!("bitstream    : {} ({} bytes)", path.display(), written);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (frames, dump);
     }
     Ok(())
 }
 
-/// Capture from the primary monitor with the v1.0 WGC path, convert to NV12
-/// on the CPU and encode with NVENC for `seconds`. Reports measured bitrate
-/// and per-stage latency; `dump` receives the Annex-B stream for validation.
+/// Capture from the primary monitor (WGC on Windows, portal/PipeWire on
+/// Linux), convert to NV12 on the CPU and encode with NVENC for `seconds`.
+/// Reports measured bitrate and per-stage latency; `dump` receives the
+/// Annex-B stream for validation.
 ///
 /// With `surface`, tries DXGI Desktop Duplication first and encodes the
 /// captured D3D11 texture directly (Tier T1, no CPU readback); on failure it
-/// falls back to the WGC/CPU path.
+/// falls back to the capture/NV12 CPU path. The surface input is Windows-only.
 pub fn capture_encode(
     seconds: u64,
     fps: u32,
@@ -212,16 +225,17 @@ pub fn capture_encode(
     dump: Option<&Path>,
     surface: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (seconds, fps, kbps, dump, surface);
-        return Err("hardware capture-encode is Windows-only in this build".into());
+        Err("hardware capture-encode is not available on this platform in this build".into())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         if seconds == 0 {
             return Err("--seconds must be at least 1".into());
         }
+        #[cfg(windows)]
         if surface {
             match surface_capture_encode(seconds, fps, kbps, dump) {
                 Ok(()) => return Ok(()),
@@ -230,6 +244,13 @@ pub fn capture_encode(
                      falling back to WGC → CPU NV12"
                 ),
             }
+        }
+        #[cfg(not(windows))]
+        if surface {
+            println!(
+                "[surface] GPU texture capture is Windows-only in this build; \
+                 using the portal capture path → CPU NV12"
+            );
         }
         let mut source = ssc_capture::primary(fps)?;
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -280,7 +301,15 @@ pub fn capture_encode(
         let info = encoder.as_ref().map(|e| e.info().clone());
         if let Some(info) = info {
             println!("h264 encoder : {}", info.backend);
-            println!("source       : WGC primary monitor → CPU NV12 (tier T0)");
+            #[cfg(windows)]
+            println!(
+                "source       : WGC primary monitor → CPU NV12 → NVENC upload (tier T1, upload counted)"
+            );
+            #[cfg(not(windows))]
+            println!(
+                "source       : portal/PipeWire primary monitor → CPU NV12 → NVENC upload \
+                 (tier T1, upload counted)"
+            );
             println!(
                 "run          : {frames} frames in {elapsed:.1} s ({:.1} fps), {}x{}",
                 frames as f64 / elapsed,
@@ -303,7 +332,8 @@ pub fn capture_encode(
                 pct(&mut encode_ms, 95)
             );
             println!(
-                "copies       : upload=1 readback=0 per frame (T0; NVENC upload excluded from stats)"
+                "copies       : upload=1 readback=0 per frame (T1; the CPU→GPU upload is required \
+                 and counted, no readback)"
             );
             if let Some(path) = dump {
                 println!("bitstream    : {} ({} bytes)", path.display(), bytes_total);
@@ -344,7 +374,7 @@ fn surface_capture_encode(
             continue;
         };
         let t0 = Instant::now();
-        let packet = encoder.encode_texture(&frame.texture, &mut out)?;
+        let packet = encoder.encode_texture(frame.texture(), &mut out)?;
         encode_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         bytes_total += packet.size;
         frames += 1;

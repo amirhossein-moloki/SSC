@@ -6,7 +6,7 @@
 
 use std::net::UdpSocket;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{
     negotiate, AudioFrame, ErrorCode, ErrorMsg, Goodbye, InputBatch, InputEvent, MediaSelect,
-    MediaSwitch, Message, PerfAdjust, Ping, Pong, VideoFrame, VideoFrameV2, VideoCodec,
+    MediaSwitch, Message, PerfAdjust, Ping, Pong, VideoCodec, VideoFrame, VideoFrameV2,
     MEDIA_PROTOCOL_VERSION,
 };
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
 use ssc_net::cert::{cert_fingerprint_hex, load_or_create};
 use ssc_net::session::{
-    generate_pairing_code, host_handshake, host_media_handshake, host_media_switch, read_message,
-    write_message, HostInfo, Lockout, Session, WatchdogAction,
+    generate_pairing_code, host_handshake, host_media_switch, read_message, write_message,
+    HostInfo, Lockout, Session, WatchdogAction,
 };
 use ssc_net::tls;
 use tokio::net::TcpListener;
@@ -73,6 +73,17 @@ pub struct HostSnapshot {
     /// honest runtime facts only, never capability claims (AGENTS §13).
     pub video_codec: String,
     pub hw_encode: bool,
+    /// Backend name reported by the initialized encoder while H.264 is live
+    /// (e.g. "NVIDIA NVENC (H.264, CUDA)"); empty otherwise.
+    pub encoder_backend: String,
+    /// Per-second copy counters of the capture→encode stage (ADR-027).
+    pub gpu_to_cpu_bytes: u64,
+    pub cpu_to_gpu_bytes: u64,
+    pub gpu_to_gpu_bytes: u64,
+    pub cpu_copy_bytes: u64,
+    /// Stage grade derived from the counters: "unmeasured", "Z0".."Z3", or
+    /// "Z3 (JPEG)" while the CPU path is active. Never asserted without data.
+    pub stage_z: String,
 }
 
 pub struct HostShared {
@@ -427,19 +438,41 @@ async fn session(
         s.control_active = false;
         s.video_codec = "jpeg".into();
         s.hw_encode = false;
+        s.encoder_backend.clear();
+        s.stage_z = "Z3 (JPEG)".into();
+        s.gpu_to_cpu_bytes = 0;
+        s.cpu_to_gpu_bytes = 0;
+        s.gpu_to_gpu_bytes = 0;
+        s.cpu_copy_bytes = 0;
     });
 
     // Optional media negotiation (ADR-024): new viewers announce `MediaCaps`
     // right after authentication; v1 viewers send nothing, so the read is
     // time-boxed and the session falls back to exact v1.0 JPEG semantics.
-    let media = negotiate_with_viewer(&mut stream, first.width, first.height, fps, shared).await;
-    let input = build_injector(first.width, first.height, config, shared);
+    // The capture pair travels through negotiation because the Linux NVENC
+    // path consumes the portal stream (one ScreenCast consent per session).
+    let (monitor_w, monitor_h) = (first.width, first.height);
+    let mut capture_pair: Option<(Box<dyn CaptureSource>, Frame)> = Some((source, first));
+    let media = negotiate_with_viewer(
+        &mut stream,
+        monitor_w,
+        monitor_h,
+        fps,
+        shared,
+        &mut capture_pair,
+    )
+    .await;
+    let input = build_injector(monitor_w, monitor_h, config, shared);
+    let (source, first) = match capture_pair {
+        Some((source, first)) => (Some(source), Some(first)),
+        None => (None, None),
+    };
     let audio = if viewer.wants_audio {
         start_audio(config, shared, &mut stream).await
     } else {
         None
     };
-    stream_video(stream, source, Some(first), media, input, audio, config, shared)
+    stream_video(stream, source, first, media, input, audio, config, shared)
         .await
         .map(SessionOutcome::AuthorizedSession)
 }
@@ -457,10 +490,12 @@ enum MediaMode {
 }
 
 impl MediaMode {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn codec_label(&self) -> (&'static str, bool) {
         match self {
             MediaMode::V1Jpeg | MediaMode::Jpeg(_) => ("jpeg", false),
             MediaMode::H264(_, _) => ("h264", true),
+            MediaMode::Dead => ("none", false),
         }
     }
 }
@@ -471,12 +506,9 @@ async fn negotiate_with_viewer(
     height: u32,
     fps: u32,
     shared: &Arc<HostShared>,
+    _capture: &mut Option<(Box<dyn CaptureSource>, Frame)>,
 ) -> MediaMode {
-    let viewer_caps = match tokio::time::timeout(
-        Duration::from_secs(1),
-        read_message(stream),
-    )
-    .await
+    let viewer_caps = match tokio::time::timeout(Duration::from_secs(1), read_message(stream)).await
     {
         Ok(Ok(Message::MediaCaps(caps))) => Some(caps),
         // v1 peer, timeout, or a dead connection the session loop will surface.
@@ -500,13 +532,53 @@ async fn negotiate_with_viewer(
             VideoCodec::Jpeg => "jpeg".into(),
         };
         s.hw_encode = hw && codec == VideoCodec::H264;
+        s.stage_z = if codec == VideoCodec::H264 {
+            "unmeasured".into()
+        } else {
+            "Z3 (JPEG)".into()
+        };
     });
     tracing::info!(reason = %selected.reason, "media negotiated");
     match codec {
-        VideoCodec::H264 => match crate::media_host::spawn_encoder(u32::from(selected.fps.max(1))) {
-            Ok(rx) => MediaMode::H264(selected, rx),
-            Err(e) => demote_to_jpeg(stream, &selected, e, shared).await,
-        },
+        VideoCodec::H264 => {
+            let fps = u32::from(selected.fps.max(1));
+            #[cfg(windows)]
+            {
+                match crate::media_host::spawn_encoder(fps) {
+                    Ok(rx) => {
+                        let backend = rx.backend.clone();
+                        update(shared, |s| s.encoder_backend = backend);
+                        MediaMode::H264(selected, rx)
+                    }
+                    Err(e) => demote_to_jpeg(stream, &selected, e, shared).await,
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some((source, first)) = _capture.take() else {
+                    let cause = "capture stream unavailable for the H.264 path".to_string();
+                    return demote_to_jpeg(stream, &selected, cause, shared).await;
+                };
+                match crate::media_host::spawn_encoder_with_capture(fps, source, first) {
+                    Ok(rx) => {
+                        let backend = rx.backend.clone();
+                        update(shared, |s| s.encoder_backend = backend);
+                        MediaMode::H264(selected, rx)
+                    }
+                    Err((cause, restored)) => {
+                        if let Some((source, first)) = restored {
+                            *_capture = Some((source, first));
+                        }
+                        demote_to_jpeg(stream, &selected, cause, shared).await
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                let cause = "no hardware media backend on this platform".to_string();
+                demote_to_jpeg(stream, &selected, cause, shared).await
+            }
+        }
         VideoCodec::Jpeg => MediaMode::Jpeg(selected),
     }
 }
@@ -531,6 +603,7 @@ async fn demote_to_jpeg(
             update(shared, |s| {
                 s.video_codec = "jpeg".into();
                 s.hw_encode = false;
+                s.encoder_backend.clear();
             });
             MediaMode::Jpeg(jpeg)
         }
@@ -646,9 +719,10 @@ fn format_auth_rejection(attempts_left: u8, lockout_ms: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_video(
     stream: tls::HostStream,
-    source: Box<dyn CaptureSource>,
+    source: Option<Box<dyn CaptureSource>>,
     first: Option<Frame>,
     media: MediaMode,
     mut input: Option<InjectorHandle>,
@@ -656,7 +730,7 @@ async fn stream_video(
     config: &HostConfig,
     shared: &Arc<HostShared>,
 ) -> Result<String, String> {
-    let (selected, mut media_rx) = match media {
+    let (mut selected, mut media_rx) = match media {
         MediaMode::Dead => {
             return Err("media demotion was rejected by the viewer".into());
         }
@@ -665,26 +739,40 @@ async fn stream_video(
         MediaMode::H264(sel, rx) => (Some(sel), Some(rx)),
     };
     let h264_active = media_rx.is_some();
-    // The accelerated path does not consume the WGC source; keep it warm so a
-    // mid-session demotion can switch to JPEG without a cold start.
+    // The accelerated path does not consume the WGC source on Windows; keep it
+    // warm so a mid-session demotion can switch to JPEG without a cold start.
+    // On Linux the portal source belongs to the NVENC thread (one consent) and
+    // parks itself in `parked_capture` if the encoder stops, so the caller
+    // passes no pair here.
     let mut pending_capture: Option<(Box<dyn CaptureSource>, Frame)> = None;
     let mut capture = if h264_active {
-        pending_capture = Some((source, first.expect("first frame present")));
+        if let (Some(source), Some(first)) = (source, first) {
+            pending_capture = Some((source, first));
+        }
         None
     } else {
-        Some(spawn_capture(source, first.expect("first frame present")))
+        let Some(source) = source else {
+            return Err("no capture source for the JPEG path".into());
+        };
+        let Some(first) = first else {
+            return Err("no initial capture frame is available".into());
+        };
+        Some(spawn_capture(source, first))
     };
     let mut jpeg_active = !h264_active;
     let media_dims = media_rx
         .as_ref()
         .map_or((0u32, 0u32), |m| (m.width, m.height));
-    let media_dead = media_rx.as_ref().map(|m| Arc::clone(&m.dead));
+    let mut media_dead = media_rx.as_ref().map(|m| Arc::clone(&m.dead));
+    let media_counters = media_rx.as_ref().map(|m| Arc::clone(&m.counters));
     let media_reason = media_rx.as_ref().map(|m| Arc::clone(&m.death_reason));
+    // Linux: encoder-thread-owned portal source parked for a JPEG demotion.
+    let media_parked = media_rx
+        .as_ref()
+        .and_then(|m| m.parked_capture.as_ref().map(Arc::clone));
     let (reader, mut writer) = tokio::io::split(stream);
     let mut session = Session::authenticated(Instant::now());
-    let negotiated_fps = selected
-        .as_ref()
-        .map_or(u32::from(config.fps), |s| u32::from(s.fps.max(1)));
+    let negotiated_fps = selected.as_ref().map_or(config.fps, |s| s.fps.max(1));
     let mut adapt = if config.adaptive {
         AdaptiveEncoder::new_with(negotiated_fps, config.quality)
     } else {
@@ -734,14 +822,27 @@ async fn stream_video(
                     break;
                 };
                 let (width, height, ts_us) = (frame.width, frame.height, frame.captured_at_us);
-                let result = tokio::task::spawn_blocking(move || frame.encode_jpeg(quality))
-                    .await
-                    .map_err(|e| format!("encoder task failed: {e}"))
-                    .and_then(|r| r.map_err(|e| format!("JPEG encode failed: {e}")));
-                let out = result.map(|jpeg| Encoded {
+                let result = tokio::task::spawn_blocking(move || {
+                    let began = Instant::now();
+                    let encoded = frame.encode_jpeg(quality);
+                    (
+                        encoded,
+                        began.elapsed().as_micros() as u64,
+                        ssc_capture::now_us(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("encoder task failed: {e}"))
+                .and_then(|(r, encode_us, finished_us)| {
+                    r.map(|jpeg| (jpeg, encode_us, finished_us))
+                        .map_err(|e| format!("JPEG encode failed: {e}"))
+                });
+                let out = result.map(|(jpeg, encode_us, finished_us)| Encoded {
                     width,
                     height,
                     ts_us,
+                    finished_us,
+                    encode_us,
                     jpeg,
                 });
                 if tx.send((seq, out)).await.is_err() {
@@ -761,6 +862,19 @@ async fn stream_video(
     let mut available_frames = 0u64;
     let mut available_fps = 0.0f32;
     let mut window_started = started;
+    let mut last_counters = (0u64, 0u64, 0u64, 0u64);
+    // §5 stage measurement (JPEG path): capture production, encoder admission,
+    // queue-full and stale drops, and per-frame latency samples for percentiles.
+    let mut submitted_frames = 0u64;
+    let mut queue_full_drops = 0u64;
+    let mut stale_drops = 0u64;
+    let mut last_produced = 0u64;
+    let mut last_taken_ts: Option<u64> = None;
+    let mut cap_intervals_us: Vec<u64> = Vec::new();
+    let mut wait_us_vec: Vec<u64> = Vec::new();
+    let mut encode_us_vec: Vec<u64> = Vec::new();
+    let mut send_us_vec: Vec<u64> = Vec::new();
+    let mut total_us_vec: Vec<u64> = Vec::new();
     let mut audio_frames = 0u64;
     let end_reason: String;
 
@@ -830,11 +944,47 @@ async fn stream_video(
                         break 'session;
                     }
                     Message::MediaSwitchAck(ack) => {
-                        if let MediaDemotion::Pending(jpeg, _) = demotion.take() {
+                        if let Some(MediaDemotion::Pending(jpeg, _)) = demotion.take() {
                             if ack.accepted {
-                                let (source, first) = pending_capture
+                                let resumed = pending_capture
                                     .take()
-                                    .expect("pending capture present for demotion");
+                                    .map(|(source, first)| (source, Some(first)))
+                                    .or_else(|| {
+                                        media_parked.as_ref().and_then(|slot| {
+                                            slot.lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .take()
+                                        })
+                                    });
+                                let Some((mut source, parked_frame)) = resumed else {
+                                    end_reason =
+                                        String::from("demotion lost its pending capture frame");
+                                    break 'session;
+                                };
+                                let first = match parked_frame {
+                                    Some(frame) => frame,
+                                    None => {
+                                        // Linux: the source was parked by capture loss
+                                        // without a frame; try one pull before giving up.
+                                        match tokio::task::spawn_blocking(move || {
+                                            let pulled = source.next_frame();
+                                            (source, pulled)
+                                        })
+                                        .await
+                                        {
+                                            Ok((restored, Ok(frame))) => {
+                                                source = restored;
+                                                frame
+                                            }
+                                            _ => {
+                                                end_reason = String::from(
+                                                    "screen capture was lost with the hardware encoder",
+                                                );
+                                                break 'session;
+                                            }
+                                        }
+                                    }
+                                };
                                 capture = Some(spawn_capture(source, first));
                                 jpeg_active = true;
                                 last_fps = jpeg.fps.max(1);
@@ -843,9 +993,15 @@ async fn stream_video(
                                 ));
                                 video_timer
                                     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                // One demotion per session: a retained dead flag
+                                // or selection would re-announce the same switch.
+                                media_dead = None;
+                                selected = Some(jpeg);
                                 update(shared, |s| {
                                     s.video_codec = "jpeg".into();
                                     s.hw_encode = false;
+                                    s.encoder_backend.clear();
+                                    s.stage_z = "Z3 (JPEG)".into();
                                 });
                                 tracing::info!("session demoted to the JPEG path");
                             } else {
@@ -870,12 +1026,19 @@ async fn stream_video(
                 let maybe = capture.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
                 let Some(frame) = maybe else { continue; };
                 available_frames += 1;
+                if let Some(prev) = last_taken_ts {
+                    cap_intervals_us.push(frame.captured_at_us.saturating_sub(prev));
+                }
+                last_taken_ts = Some(frame.captured_at_us);
                 let seq = next_seq;
                 next_seq += 1;
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full((frame, _, _))) =
                     frame_tx.try_send((frame, adapt.quality(), seq))
                 {
+                    queue_full_drops += 1;
                     *capture.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                } else {
+                    submitted_frames += 1;
                 }
             }
             encoded = encoded_rx.recv() => {
@@ -884,6 +1047,7 @@ async fn stream_video(
                         if seq <= last_sent_seq {
                             // A second worker finished an older frame late; the newer
                             // frame already went out, so stale output is dropped.
+                            stale_drops += 1;
                             continue;
                         }
                         last_sent_seq = seq;
@@ -912,6 +1076,15 @@ async fn stream_video(
                     end_reason = e;
                     break 'session;
                 }
+                let sent_us = ssc_capture::now_us();
+                let waited_us = encoded
+                    .finished_us
+                    .saturating_sub(encoded.ts_us)
+                    .saturating_sub(encoded.encode_us);
+                wait_us_vec.push(waited_us);
+                encode_us_vec.push(encoded.encode_us);
+                send_us_vec.push(sent_us.saturating_sub(encoded.finished_us));
+                total_us_vec.push(sent_us.saturating_sub(encoded.ts_us));
             }
             packet = async {
                 match media_rx.as_mut() {
@@ -1037,6 +1210,86 @@ async fn stream_video(
                     window_frames = 0;
                     available_frames = 0;
                     window_started = Instant::now();
+                    if jpeg_active {
+                        // §5 per-stage evidence (JPEG path): production vs
+                        // admission vs send, the drop classes, and latency
+                        // percentiles of the frames that were actually sent.
+                        let produced_fps = capture.as_ref().map_or(0.0, |c| {
+                            let now = c.produced.load(Ordering::Relaxed);
+                            let delta = now.saturating_sub(last_produced);
+                            last_produced = now;
+                            delta as f64 / window
+                        });
+                        let mut intervals = std::mem::take(&mut cap_intervals_us);
+                        let mut waits = std::mem::take(&mut wait_us_vec);
+                        let mut encodes = std::mem::take(&mut encode_us_vec);
+                        let mut sends = std::mem::take(&mut send_us_vec);
+                        let mut totals = std::mem::take(&mut total_us_vec);
+                        tracing::info!(
+                            target: "ssc::bench",
+                            stage = "host-jpeg",
+                            capture_fps = produced_fps,
+                            available_fps,
+                            submitted_fps = submitted_frames as f64 / window,
+                            sent_fps = fps,
+                            queue_full = queue_full_drops,
+                            stale_dropped = stale_drops,
+                            quality = adapt.quality(),
+                            target_fps = last_fps,
+                            cap_interval_ms_p50 = percentile_ms(&mut intervals, 0.50),
+                            cap_interval_ms_p95 = percentile_ms(&mut intervals, 0.95),
+                            wait_ms_p50 = percentile_ms(&mut waits, 0.50),
+                            wait_ms_p95 = percentile_ms(&mut waits, 0.95),
+                            encode_ms_p50 = percentile_ms(&mut encodes, 0.50),
+                            encode_ms_p95 = percentile_ms(&mut encodes, 0.95),
+                            send_ms_p50 = percentile_ms(&mut sends, 0.50),
+                            send_ms_p95 = percentile_ms(&mut sends, 0.95),
+                            capture_to_sent_ms_p50 = percentile_ms(&mut totals, 0.50),
+                            capture_to_sent_ms_p95 = percentile_ms(&mut totals, 0.95),
+                            "host stage"
+                        );
+                        submitted_frames = 0;
+                        queue_full_drops = 0;
+                        stale_drops = 0;
+                    }
+                    let stage = media_counters
+                        .as_ref()
+                        .filter(|_| !jpeg_active)
+                        .map(|c| {
+                            let totals = (
+                                c.gpu_to_cpu_bytes.load(Ordering::Relaxed),
+                                c.cpu_to_gpu_bytes.load(Ordering::Relaxed),
+                                c.gpu_to_gpu_bytes.load(Ordering::Relaxed),
+                                c.cpu_copy_bytes.load(Ordering::Relaxed),
+                            );
+                            let deltas = (
+                                totals.0 - last_counters.0,
+                                totals.1 - last_counters.1,
+                                totals.2 - last_counters.2,
+                                totals.3 - last_counters.3,
+                            );
+                            (deltas, totals, c.z_grade())
+                        });
+                    if let Some(((g2c, c2g, g2g, cpu), totals, z)) = stage {
+                        last_counters = totals;
+                        tracing::debug!(
+                            codec = "h264",
+                            stage_z = z,
+                            gpu_to_cpu_bytes = g2c,
+                            cpu_to_gpu_bytes = c2g,
+                            gpu_to_gpu_bytes = g2g,
+                            cpu_copy_bytes = cpu,
+                            fps,
+                            "media stage"
+                        );
+                        update(shared, |s| {
+                            s.gpu_to_cpu_bytes = g2c;
+                            s.cpu_to_gpu_bytes = c2g;
+                            s.gpu_to_gpu_bytes = g2g;
+                            s.cpu_copy_bytes = cpu;
+                            s.stage_z = z.into();
+                        });
+                    }
                     update(shared, |s| {
                         s.frames = frames;
                         s.fps = fps;
@@ -1123,6 +1376,9 @@ struct Encoded {
     width: u32,
     height: u32,
     ts_us: u64,
+    /// Wall-clock time the encoder finished; splits encode from send lag.
+    finished_us: u64,
+    encode_us: u64,
     jpeg: Vec<u8>,
 }
 
@@ -1149,6 +1405,8 @@ struct CaptureHandle {
     latest: Arc<Mutex<Option<Frame>>>,
     stop: Arc<AtomicBool>,
     dead: Arc<AtomicBool>,
+    /// Frames the backend actually produced (independent of the take timer).
+    produced: Arc<AtomicU64>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -1156,9 +1414,11 @@ fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle 
     let latest = Arc::new(Mutex::new(Some(first)));
     let stop = Arc::new(AtomicBool::new(false));
     let dead = Arc::new(AtomicBool::new(false));
+    let produced = Arc::new(AtomicU64::new(1));
     let slot = Arc::clone(&latest);
     let flag = Arc::clone(&stop);
     let failed = Arc::clone(&dead);
+    let count = Arc::clone(&produced);
     let handle = thread::spawn(move || {
         let mut source = source;
         loop {
@@ -1166,7 +1426,10 @@ fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle 
                 break;
             }
             match source.next_frame() {
-                Ok(frame) => *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame),
+                Ok(frame) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                }
                 Err(_) => {
                     // ARCHITECTURE §11: retry 3x at 500 ms, then declare the
                     // capture lost so the session tells the viewer.
@@ -1177,6 +1440,7 @@ fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle 
                         }
                         thread::sleep(std::time::Duration::from_millis(500));
                         if let Ok(frame) = source.next_frame() {
+                            count.fetch_add(1, Ordering::Relaxed);
                             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
                             recovered = true;
                             break;
@@ -1195,6 +1459,7 @@ fn spawn_capture(source: Box<dyn CaptureSource>, first: Frame) -> CaptureHandle 
         latest,
         stop,
         dead,
+        produced,
         thread: handle,
     }
 }
@@ -1216,6 +1481,16 @@ fn filter_batch(batch: InputBatch, allow_mouse: bool, allow_keyboard: bool) -> I
             })
             .collect(),
     }
+}
+
+/// Nearest-rank percentile of microsecond samples, returned in milliseconds.
+fn percentile_ms(samples: &mut [u64], q: f64) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    samples.sort_unstable();
+    let idx = ((samples.len() - 1) as f64 * q).round() as usize;
+    samples[idx] as f64 / 1000.0
 }
 
 /// Creates the shared host state container (one per app process).

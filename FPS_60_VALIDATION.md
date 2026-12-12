@@ -131,3 +131,12 @@ CLI host harness, not the app viewer.
 **PASS for the stated goal**: 1920×1080, 60 fps real (59.9 fps received, host 60.0) sustained for a
 5-minute run, no disconnects, p95 latency 30 ms (capture→receive, single machine), flat memory,
 CPU-only software JPEG at ~1.4 cores, NVENC unused (0 %) and not claimed.
+
+## 9. 2026-12-11 update — GPU-first (H.264) 60 fps
+
+No new 60 fps measurement was made in this session. The app now implements probe-gated H.264 on
+both ends (NVENC host, MF hardware decoder + `ssc-render` presenter on the viewer), but the
+Windows path was only type-checked — no linked build and no session ran — so the observed live
+path remains the v1.0 JPEG/canvas one above. The H.264 1080p60 target remains **UNVERIFIED**
+until a Windows run records frame-count identity plus per-stage copy counters over ≥60 s
+(see `ZERO_COPY_IMPLEMENTATION.md`, `GPU_VALIDATION.md`). The 2026-12-07 JPEG result stands.

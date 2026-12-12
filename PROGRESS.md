@@ -6,6 +6,88 @@
 
 ---
 
+## Snapshot — 2026-12-12 (Phase Next continued: Linux GPU-native presentation in the app, Z1 measured)
+
+| Item | State |
+|---|---|
+| Phase | Continuation of the 2026-12-12 directive, priority P2: remove the GPU→CPU readback from the primary Linux H.264 viewer path. Audio untouched; TLS/TOFU/pairing/permissions unchanged; JPEG and OpenH264 fallbacks preserved; no commit/push. |
+| Machine | Linux CachyOS 7.3.7 (KWin 6.8.3, Wayland), NVIDIA RTX 3050, driver 620.85.02, i5-11400; builds use the rsproxy offline config; smoke runs are `target/release` (and one `target/debug` 640×360 run as labelled). |
+| Architecture | **ADR-031 Accepted** (GtkGLArea overlay + CUDA↔GL interop presenter). The Tauri window is wrapped in a GTK `Overlay`; a pass-through `GtkGLArea` is positioned from the WebView-reported video rect. The decode thread maps the NVDEC surface and hands device pointers to the GTK main loop (mutex slot + `queue_render`, bounded 150 ms ack); the render callback copies Y/UV device→device into GL-registered CUDA arrays (`cuMemcpy2D_v2`, counted as `gpu_to_gpu_bytes`) and draws a BT.709 limited-range NV12→RGB shader. One frame in flight; stale frames replaced; ack timeouts counted as drops. All FFI stays in `ssc-media-hw`. |
+| Colour correctness | 64×48 NV12 pattern through the same interop into an FBO, compared with an independent CPU BT.709 reference (U in `.r`, V in `.g`, flip; quadrant-boundary pixels excluded; tolerance ≤2): **max_diff=1, bad_channels=0**. Two defects were found and fixed by this gate during the session: sampler uniforms were set without binding the program (chroma sampled the luma plane → 255-diff failure, session demoted, no wrong colours shown), and the comparison skipped the luma-16/12 boundaries instead of the luma w/2/h/2 quadrant edges. |
+| 5-minute release smoke (1080p30) | `SSC_GPU_SMOKE` + `SSC_GPU_SMOKE_SECONDS=300 W=1920 H=1080`, release, synthetic NVENC source (presentation-stage evidence, no capture): presenter active, 9000/9000 encoded→decoded→presented, 31.0 presented fps, **0 drops**, decode 3.59 ms, GL copy 0.077 ms, `gpu_to_cpu_bytes=0`, `cpu_to_gpu_bytes=0`, `cpu_copy_bytes=0`, `gpu_to_gpu_bytes=27,993,600,000 B` (= 9000 × 1920×1080×1.5), **Z1 (GPU→GPU only)**. Evidence `out/gpu-present/smoke-release-1080p-300.json/.log`. |
+| Short smoke (640×360 debug) | Same harness, 6 s: 180/180 presented at 30.0 fps, 0 drops, `g2c=0`, `cpu=0`, `g2g=62,208,000 B`, Z1. Evidence `out/gpu-present/smoke-fix2.json`. |
+| Fallback runs (same harness) | `SSC_FORCE_NO_GPU_PRESENT=1` → canvas, `g2c=51,840,000 B`, `cpu_copy=138,240,000 B`, **Z2** (`smoke-nogpu.json`); `SSC_FORCE_NO_HW_DECODE=1` → OpenH264, `g2c=0`, `cpu_copy=138,240,000 B`, **Z3** (`smoke-soft.json`). Demotion from a failed presenter init/present hides the overlay and continues on the canvas without failing the session. |
+| Limits | The smoke proves the **presentation stage** only: frames are NVENC-generated, not portal-captured. M13-T6 (real capture + NVDEC + presenter, ≥5 min) remains **BLOCKED** on KDE ScreenCast consent; a resume runner is recreated at `out/gpu-present/run_real_session.sh` (accept the dialog manually). No Zero-Copy (Z0) claim: one GPU→GPU copy per frame remains; compositor internals are UNKNOWN. |
+| Gates | `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test --workspace` PASS (**141 passed, 0 failed, 7 ignored** — new `stage_grade_reports_only_measured_transfers`); UI `tsc`/build PASS (see below). |
+| Docs | ADR-031 (Accepted) + DECISIONS summary, ARCHITECTURE §10 budget row + §13.1 as-built, SPEC §12.5, TESTING §9.3 (GPU-presenter grading + smoke caveat), TASKS M13-T3, HARDWARE_ACCELERATION_REPORT §4, ZERO_COPY_VALIDATION_REPORT §2d/§6/§7/§8, LINUX_VALIDATION_REPORT §7/§8/§9. |
+| Git | Uncommitted per instruction; no push. |
+
+## Snapshot — 2026-12-12 (Phase Next: Linux NVDEC verified in-app, Windows audit fixed, docs)
+
+| Item | State |
+|---|---|
+| Phase | Continue the 2026-12-12 directive: Linux hardware decode (NVDEC), GPU presentation, host copy reduction, Windows audit, real-machine validation, Z classification, docs. Audio untouched; TLS/TOFU/pairing/permissions unchanged; JPEG fallback kept. No commit/push. |
+| Linux NVDEC (M13-T1/T2) | New `ssc-media-hw` backend: CUVID parser via vendored MIT `nv-codec-headers`, C shim `ssc_nvdec_cuda.c`, `dlopen libnvcuvid.so.1`; one NV12 readback per displayed picture (Y+UV `cuMemcpy2D_v2` into pinned staging); probe-gated; safe wrapper inside ADR-021; no new crate. Crate loopback NVENC→NVDEC: **120/120 pictures**, 1280×720, decode+readback avg 1.10–1.20 ms, p95 1.13 ms, 165 MB read back over the run. |
+| App decode thread | NVDEC opened first; one-way demotion to OpenH264 on runtime error + IDR resync; `SSC_FORCE_NO_HW_DECODE`/`SSC_FORCE_NO_NVDEC`; backend/`stage_z` in `ViewerSnapshot`, status file and logs. Ignored app-level test (release, real thread, 640×360, 90 frames/leg): NVDEC leg 90/90, `gpu_to_cpu_bytes=31,104,000` (= 90×640×360×1.5, exactly one readback/frame), `cpu_copy_bytes=82,944,000`, **Z2**; forced-OpenH264 leg 90/90, `gpu_to_cpu_bytes=0`, **Z3**. |
+| Real-capture NVDEC session (M13-T6) | **BLOCKED** — run3/run4 NO-STREAM: `capture backend error: ScreenCast Start: no response` (KDE consent dialog not answered; not bypassed). Resume: `/tmp/ssc-e2e/run_app.sh run5 47604 300` + accept dialog; verify `decoder_backend=NVIDIA NVDEC`, `stage_z=Z2`. Last verified in-app H.264 sessions remain run1/run2 (OpenH264 viewer, 6m21s/6m47s). |
+| Linux GPU presentation (M13-T3) | **NOT IMPLEMENTED** — WebView canvas stays (allowed fallback); renderer options recorded in ADR-030; no Z1/Z0 claim. *(Superseded later on 2026-12-12: ADR-031 + the Z1 snapshot above.)* |
+| Host copy reduction (M13-T4) | One reused NV12 buffer per session (`bgra_to_nv12_into`); parallel conversion: 1080p 1.26 ms BGRA→NV12, 1.72 ms NV12→RGBA (8 workers, release). DMA-BUF remains BLOCKED (not retried). |
+| Windows audit (M13-T5) | MSVC-target `cargo check` found and fixed three defects: `SurfaceFrame` ManuallyDrop construction/release (the Windows target had **never compiled**), shared device missing `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` + `SetMultithreadProtected`, and `H264Decoder` dropping `CoUninitialize` before its COM interfaces. Texture path reviewed: register→encode→lock→unregister, no pixel readback. **IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS**; G1–G8 unrun; full-workspace cross-check impossible here (`ring`, `audiopus_sys` need MSVC). |
+| Gates run | `cargo fmt --all -- --check` PASS; `cargo clippy --workspace --all-targets -- -D warnings` PASS; `cargo test --workspace` PASS (**140 passed, 0 failed**, hardware/timing tests ignored); Windows-target check PASS for `ssc-media-hw`, `ssc-render`, `ssc-core`, `ssc-capture`; UI `npm run build` PASS. |
+| Docs | ADR-030 (Accepted), DECISIONS open-decisions summary, ARCHITECTURE §10 budget row, TESTING §9.3 (Linux NVDEC row + Windows audit note), WINDOWS_VERIFICATION_PLAN §9 second audit pass + remaining risks, HARDWARE_ACCELERATION_REPORT §1/§2.4/§4/§6/§7/§8, ZERO_COPY_VALIDATION_REPORT §2b note/§2c/§3/§6/§7/§8, LINUX_VALIDATION_REPORT §1/§6/§7/§8/§9, TASKS M13. |
+| Git | Uncommitted per instruction; no push. |
+
+## Snapshot — 2026-12-12 (app-level H.264 on Linux: NVENC host + OpenH264 viewer, VERIFIED)
+
+| Item | State |
+|---|---|
+| Phase | Execution of the "connect Hardware Acceleration to the SSC app" directive, Priority 1 on Linux: the real app (not the CLI) now runs H.264 from capture through encode, transport, decode and canvas. Audio untouched; TLS/TOFU/pairing/permissions unchanged; JPEG fallback kept. |
+| Run 1 (6m21s) | Release `ssc-app`, Host+Viewer on this machine, 1920x1080 @ 30 fps, loopback. Host: `media negotiated reason=H.264 Main/Nv12 path HW→SW`, `accelerated host path active (Linux NVENC, T1 counted upload)`, per-second `media stage codec=h264 stage_z=Z2 gpu_to_cpu_bytes=0`, avg **105.8 MB/s** CPU→GPU, encode avg **29.87 fps**. Viewer: `media selected codec="h264"`, `software H.264 decoder active (Linux, CPU decode -> RGBA canvas) Z3`, rx 29.86 fps, served 28.92 fps, p50 10.44 / p95 14.27 / p99 16.94 ms, wire 3.30 Mbit/s avg, **0** reconnects/decoder resets. Status frames: host 11,395 / viewer 11,407. Evidence `out/linux-e2e-2026-12-12/run1/`. |
+| Run 2 (6m47s, telemetry) | New 4-line `SSC_STATUS_FILE` output validated live. Host: `host-media video_codec=h264 hw_encode=true encoder_backend="NVIDIA NVENC (H.264, CUDA)" stage_z="Z2" gpu_to_cpu_bytes=0 cpu_to_gpu_bytes=93312000 ...` (per-second window). Viewer: `viewer-media video_codec=h264 stage_z="Z3 (CPU decode + RGBA IPC)" native_video=true decoder_backend="OpenH264 (software)" renderer_backend="WebView canvas (RGBA)" decoded_frames=11948 presented_fps=30.0 dropped_frames=102 decode_ms=4.32` (3.8–7.3 ms across samples; 102 drops over ~6.8 min = 0.25/s queue pressure, no decode failures), viewer cpu_copy_bytes ≈ 2 × 8,294,400 B/frame (decoder RGBA write + served copy). RSS flat: host 443–480 MB, viewer 259–299 MB over the run; 0 reconnect/capture-lost lines. `present_ms` is the slot hand-off (<0.01 ms) — canvas draw cadence is reported as `ui_draw_fps` (unmeasured, see below). |
+| Codec selection | Selection is runtime-verified, not configured: host encoder probe succeeds → offers H.264; viewer decoder probe (OpenH264 fixture) succeeds → advertises `hw_decode=false`; both select H.264. JPEG fallback is proven in-app by the 2026-12-11 runs (JPEG-only viewer vs H.264-capable host → JPEG selected with reason); the forced-switch variant (`SSC_FORCE_NO_HW`/`SSC_FORCE_NO_DECODE`/`SSC_FORCE_NO_ZC`) is unit-tested but its in-app run was blocked this session (KDE portal consent not given, NO-STREAM after 300 s). |
+| Canvas draw meter | The UI-reported `ui_draw_fps`/`ui_raf_hz` were wired and the app rebuilt, but the run with the new UI could not start (same portal-consent block), so H.264 canvas draw cadence is **unmeasured**; frames delivered to the canvas are measured (`served_fps` 28–30). Re-run command: `sh /tmp/ssc-e2e/run_app.sh run3 47602 75` (requires the human dialog). |
+| Docs | ADR-029 (Accepted), ARCHITECTURE §10/§13.1, SPEC §12.5, TESTING §9.3, WINDOWS_VERIFICATION_PLAN §5/§9, HARDWARE_ACCELERATION_REPORT §1/§2.3/§4/§6, LINUX_VALIDATION_REPORT §7/§8, ZERO_COPY_VALIDATION_REPORT §2b updated in this session. |
+| Windows | Unchanged: code complete + Windows-target type-check where the toolchain allows; **IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS**; Wine/Proton excluded. |
+| Git | Uncommitted per instruction; no push. |
+
+
+
+| Item | State |
+|---|---|
+| Phase | Continuation of the 2026-12-12 directive: implement on **both** platforms; Windows verification limits only constrain claims. Same Linux machine (CachyOS, RTX 3050, KWin 6.8.3, PipeWire 1.6.12). Audio untouched. |
+| Linux NVENC backend | `ssc-media-hw` now compiles the vendor C shim for Linux (`dlopen` libnvidia-encode/libcuda, CUDA context on the encoder thread, H.264 low-latency, NV12 via legacy lockable input). `probe_h264_encoder()` succeeds here (`NVIDIA NVENC (H.264, CUDA)`, driver API 0xd1). |
+| Linux CLI verification | `media-probe` release 1080p60: 600 frames, encode p50 **2.47 ms** / p95 2.85 ms, `upload=1 readback=0` (T1/Z2, ~405 fps encode-only ceiling). `media-capture` via KDE portal: 160 frames/20.1 s, convert p50 119.19 ms (debug CPU BGRA→NV12 dominates), encode p50 2.72 ms, 1.8 MB Annex-B dump. Post-edit regression: 64 frames/8.1 s, convert p50 118.77 ms, `upload=1 readback=0`. Logs `~/ssc-runs/2026-12-12/`. |
+| Linux DMA-BUF negotiation | Implemented behind `SSC_CAPTURE_DMABUF=1` (linear `VideoModifier`, `SPA_PARAM_BUFFERS` default DmaBuf + MemFd/MemPtr fallback, one-time granted-type log). Two attempts (pod correction; fallback flags) both produced ~823 format renegotiations, **zero buffers**, `Backend("capture stream produced no frames for 3 s")`. **BLOCKED**: KWin does not grant DMA-BUF for this request; DMA-BUF→CUDA import/fences not attempted (no buffer obtained). Default MemFd path verified unaffected. |
+| Linux app path | Unchanged: JPEG/Z3 (no Linux decoder; viewer honestly declines H.264). Host now reports the real `encoder_backend` in its snapshot/UI when H.264 starts; capture-resolution change demotes to JPEG. |
+| Windows code | Audited/updated this track: texture encode (DXGI dup → NVENC DIRECTX input, Z0 design), MF HW decode → NV12 texture → D3D11 VideoProcessor (g2g), resolution-change demotion, `encoder_backend` diagnostics. Type-checked for `x86_64-pc-windows-msvc`: ssc-media-hw, ssc-render, ssc-core, ssc-capture, ssc-input. `ssc-app` cannot be type-checked here (`ring` needs MSVC `lib.exe`). **IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS**; no Wine/Proton claims. |
+| Gates run | `cargo fmt --check`, `clippy --workspace --all-targets -D warnings`, `cargo test --workspace` — PASS; UI `tsc` — PASS; Windows-target check of the five crates — PASS. |
+| Reports | `HARDWARE_ACCELERATION_REPORT.md` and `ZERO_COPY_VALIDATION_REPORT.md` rewritten with independent Linux/Windows sections, measured numbers, and the DMA-BUF BLOCKED finding; `WINDOWS_VERIFICATION_PLAN.md` §9 added. |
+| Git | Uncommitted per instruction; no push. |
+
+## Snapshot — 2026-12-11 (M12-T4…T9: viewer decode/render + docs, Linux host)
+
+| Item | State |
+|---|---|
+| Phase | Continuation of the same Linux session: implement the viewer leg in source and sync docs. **No Windows build or run** was possible (no MSVC toolchain, no Windows machine/network). |
+| Viewer decode (M12-T4) | `apps/ssc-app/src/media_decode.rs`: H.264 Annex-B is split into AUs, queued to a dedicated thread (`synchronized` bounded queue, depth 8), decoded by a Media Foundation **hardware** H.264 MFT bound to a D3D11 device manager; output must be an NV12 `ID3D11Texture2D` (CPU-backed output is an explicit error). IDR resynchronisation on queue pressure; AU length-normalised to 4-byte NAL lengths for the MFT. |
+| Viewer render (M12-T5/T6) | `crates/ssc-render` (Windows): flip-discard swap chain + `ID3D11VideoProcessor` in a click-through `WS_CHILD` window (`D3D11Renderer`); `fit_contain()` letterboxing is unit-tested cross-platform. Decode thread presents the latest texture, applies UI-reported rect (`viewer_video_rect`), counts g2g bytes only; decode/present failures stop the native plane and reconnect JPEG-only (no protocol message exists for viewer→host reselect; recorded). |
+| Viewer negotiation | `media_view.rs` now offers H.264 + JPEG **only when** the decoder probe and renderer probe both succeed (`caps_for_h264`), still always offering JPEG with a reason; otherwise JPEG-only. Native stats (decoded/presented/fps/drop/decode ms/present ms/g2c/c2g/g2g/cpu-copy/stage_z/fallback) are surfaced in the UI. |
+| Unit tests | `ssc-render` `fit_contain` 3 tests; `media_decode` IDR/admission 2 tests run on Linux and Windows; `media_view` caps matrix 3 tests deterministic. All green in the out-of-tree harness (`/tmp/ssc-wincheck`). |
+| Verification limit | Windows-only code was **type-checked and clippy-checked for `x86_64-pc-windows-msvc`**, not linked or executed. `viewing.rs`/`main.rs` were not compiled for Windows here, and the full app was not built on Linux (`libspa` blocker 10) or Windows (`ring` needs MSVC `lib.exe`, blocker 11). |
+| Claims | No hardware decode/render session exists; no copy-counter run exists; no Z grade is claimed. M12-T8 is **Blocked (environment)**. |
+
+## Snapshot — 2026-12-11 (M12 phase 1: in-app negotiation on a Linux workstation)
+
+| Item | State |
+|---|---|
+| Phase | Stage-by-stage GPU-first refactor (ADR-026/027). This session ran on **Linux CachyOS** (Wayland/XWayland, RTX 3050 driver 620.85.02), which cannot compile `cfg(windows)` code. |
+| Protocol | `VideoFrameV2` (id 18) existed from the previous commit; added `caps_from_select` + viewer-side validation tests. `cargo test -p ssc-core`: 29 passed, 1 ignored. ARCHITECTURE §4 / SPEC §12 updated. |
+| Viewer negotiation | App viewer now sends `MediaCaps` after auth, reads `MediaSelect` (2 s, early frames prefetched), handles `MediaSwitch`→`MediaSwitchAck` and `VideoFrameV2` defensively; snapshot exposes `video_codec`. New `media_view.rs` advertises **JPEG only** until a decode→present backend exists. |
+| Host fixes | Removed two `expect` panics, fixed repeated-demotion state (`media_dead`/`selected` cleared after ack), H.264 packets now timestamped at capture, per-second copy counters + `stage_z` in `HostSnapshot` and `tracing`, `SSC_FORCE_NO_ZC` added. |
+| Pre-existing breakage fixed | The committed host code did not compile (`u32` vs `u16` fps, `demotion.take()` pattern, non-exhaustive `MediaMode`, `libspa`-independent formatting break in `platform/windows.rs`) and failed clippy (`too_many_arguments`, needless `return`). All fixed; app modules compile + clippy clean + 20 tests pass in an out-of-tree harness. |
+| Not implemented | MF H.264 decode, `ssc-render` D3D11 renderer, viewer H.264 plane, JS native plane, stats UI rows. H.264 therefore never activates in the real app; sessions stay on JPEG (honest caps). |
+| Verification limit | Full `cargo test --workspace` is **BLOCKED on this host**: Linux capture → `scap` → `pipewire 0.8`/`libspa 0.8` fails to compile against the system PipeWire headers (E0609). Windows-only code was not compiled. |
+
 ## Snapshot — 2026-12-07 (virtual LAN FPS drop diagnosis: stalled session)
 
 | Item | State |
@@ -110,15 +192,16 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | Item | Status | Where / evidence |
 |---|---|---|
 | H.264 HW encode (NVENC) | 🟨 **Verified on one machine** (encode only) | `ssc-media-hw` + `ssc-cli media-probe`; 1080p30 p50 3.0 / p95 3.5 ms, 0 readbacks, 1 upload/frame; ffmpeg decodes the dump cleanly (Main profile); forced-failure via `SSC_FORCE_NO_HW` |
-| H.264 HW decode + GPU present | 🟨 Decode capability verified; decoding/present not implemented | `media-probe` reports `D3D11VA H.264 profile=true NV12-format=true` (driver-reported, same device); no access unit decoded, no wgpu present |
-| End-to-end H.264 streaming (host→viewer) | ⬜ Not implemented | Viewer still canvas/JPEG; no `VideoFrame` codec field yet |
+| H.264 HW decode + GPU present | 🟨 Implemented + Windows type-checked; not run | MF hardware MFT → NV12 `ID3D11Texture2D` → `ssc-render` VideoProcessor flip-model presenter in source (2026-12-11); probe-gated viewer caps. Type-check + clippy clean for `x86_64-pc-windows-msvc`; **no linked build, no decoded frame, no present on real hardware** |
+| End-to-end H.264 streaming (host→viewer) | 🟨 Viewer leg implemented; unverified | `VideoFrameV2` (18) → AU split → HW decode → native present, with reconnect-to-JPEG on failure; requires probe success on both ends. No real session has selected H.264 (no Windows build/run; JPEG remains default) |
+| In-app media negotiation (both roles) | 🟨 Built + unit tested, session run pending | `media_host.rs` (probe-gated H.264 caps, counters, forced switches) and `media_view.rs` (H.264 bundle only when decode+render probes pass, JPEG always); module tests pass in the Linux harness; no app-level run (Blockers 10/11) |
 | JPEG/software fallback | ✅ v1.0 path unchanged | default; `bench` regression still required (M8-T11) |
 | Capability negotiation (schema 3) | ✅ Role-specific caps (codec/profile/pixel format/fps/audio/features/tier), per-leg intersection, JPEG always legal | `ssc-core::protocol::negotiate`; `FEATURE_H264_WIRE` gate (clear in this build ⇒ live sessions select JPEG with reason); 10-pair simulated vendor matrix + degradation tests; `serve/connect --media-h264 --no-hw/--no-decode` |
-| Mid-session reselection | ✅ Versioned + authenticated mechanism | `MediaSwitch` (16) / `MediaSwitchAck` (17), `selection_is_allowed`; `ssc-net` host/viewer switch fns; duplex tests accept/reject/stale-schema; not yet triggered by a real accelerated stream |
+| Mid-session reselection | ✅ Versioned + authenticated mechanism; app viewer acks | `MediaSwitch` (16) / `MediaSwitchAck` (17), `selection_is_allowed`; viewer rebuilds the granted bundle with `caps_from_select` and accepts only demotions; duplex tests accept/reject/stale-schema; live trigger awaits a real accelerated stream |
 | CPU-only endpoints | ✅ First-class via JPEG; measured | `media-matrix` 4/4 combos over loopback TLS; release bench 22–26 fps, 33–38 Mbit/s, p95 ≈105 ms, 38 s CPU/20 s (i5-11400, loaded); soak pending |
 | QUIC/TLS media channel | ⬜ Not implemented | ADR-018 Proposed; no UDP path exists |
 | DXGI DD / WGC interop capture surfaces | ✅ Windows DD → `ID3D11Texture2D` (T1) | `ssc-media-hw::DesktopDuplicator` + `NvencEncoder::with_device/encode_texture`; `media-capture --surface`; WGC/CPU fallback |
-| Copy tiers T0/T1/T2 | 🟨 T1 measured on Windows (65 s, 0/0); T2 pending decoder/presenter | `media-capture` copy lines; TESTING §9.3 |
+| Copy tiers T0/T1/T2 | 🟨 T1 measured on Windows (65 s, 0/0); in-app counters added (unmeasured); T2 code exists, unmeasured | `media-capture` copy lines; `HostSnapshot`/`NativeVideoStats` per-second counters with derived `stage_z`; TESTING §9.3. No viewer counter run yet |
 | H.264 licensing | **Unresolved** (ADR-022) | blocks public installers |
 | Presentation clock / A/V sync ≤ 40 ms | ⬜ Not implemented | ADR-023 Proposed |
 | macOS SCK/VideoToolbox/Metal | ⬜ Env-blocked — **no hardware** | M9-T1…T3 |
@@ -133,16 +216,16 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
    with no AMF/oneVPL runtime present; no macOS or Linux host. NVENC encode is verified here;
    AMF/oneVPL/VideoToolbox/VA-API and all cross-OS paths remain unverified (env).
 3. **H.264 licensing unresolved** (ADR-022) — blocks any public installer containing H.264.
-4. **Media v2 ADRs partly Proposed** — ADR-017 (decode/render legs unproven), 018 (transport not
-   built), 020 (renderer), 023 (presentation clock) remain Proposed; ADR-021 and ADR-019
-   (Windows portion) were Accepted with implementation evidence. ADR-017's text gates its
-   acceptance on the M8 gate, so it stays Proposed until decode/render exist.
-5. **H.264 transport needs a decision** — the selected codec is negotiated but not carried: the
-   stream is still JPEG. Moving H.264 access units requires ADR-018 (QUIC datagrams) or a
-   recorded interim TCP-carriage decision plus a protocol version/fixture change (AGENTS §8).
-   Exact next step: accept ADR-018 or write a Proposed ADR for interim `VideoPayload` carriage,
-   then wire host encode → viewer decode → present (M8-T7/T10). Until then `FEATURE_H264_WIRE`
-   stays clear and live sessions negotiate JPEG (ADR-024 honesty rule).
+4. **Media v2 ADRs partly Proposed** — ADR-017, 018, 020, 023 remain Proposed. ADR-026
+   (GPU-first in-app pipeline) and ADR-027 (stage copy counters/Z tiers) are Accepted
+   (2026-12-11); their acceptance covers the decision and code, not a measurement. The renderer
+   is D3D11 VideoProcessor (not wgpu as originally sketched in ADR-020); that deviation is
+   recorded in ADR-026 and ARCHITECTURE §13.1.
+5. **H.264 transport decision recorded, not measured** — H.264 is carried as Annex-B
+   `VideoFrameV2` (id 18) over TLS/TCP per ADR-026; QUIC datagrams (ADR-018) remain
+   unbuilt. The app host and viewer both implement the path, but **no session has selected
+   H.264 on real hardware** (no Windows build/run here), so JPEG remains the only observed
+   live path. `FEATURE_H264_WIRE` is probe-gated, not build-gated.
 6. **Physical heterogeneous matrix + CPU-only soak** - vendor pairs and HW↔CPU-only on real
    machines (SPEC §12.9 HX-2/HX-3), driver reset, and a 60-120 min RSS soak remain unrun
    (TESTING §10.2). The loopback matrix proves the logic only and is labelled simulated.
@@ -152,6 +235,17 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
    fallback instead (M8-T17); this is a product gap for bandwidth, not for connectivity.
 8. **Settings manual matrix unrun (M10-T10)** — theme/scaling/smoothing/fullscreen click-through, physical NIC removal/switch, VPN/virtual adapters, IPv6-only links, DHCP/route changes, session-limit expiry, named-device switching, and macOS/Linux builds were not exercised. Non-interactive runs cannot prove DOM behavior or device switching; rows stay UNVERIFIED (TESTING §11.2). Windows loopback settings behavior is verified.
 9. **UI visual matrix partial (M11-T8/T9)** — harness multi-width screenshots were captured after the Browser surface returned: `out/m11/sizes-settings.png` (settings at 1280/900/700/600, dark) and `out/m11/sizes-states.png` (Performance validation error at 1280, light theme at 900). Native Tauri/WebView2 click-through, macOS/Linux WebView behavior, forced-colors, and screen-reader passes (NVDA/VoiceOver/Orca) remain unrun. Do not claim full visual verification until these are recorded.
+10. **Linux full-build blocker (2026-12-11)** — `cargo test/clippy --workspace` fails before reaching app code: Linux-only capture depends on `scap 0.1.0-beta.1` → `pipewire 0.8`/`libspa 0.8.0`, which does not compile against this system's PipeWire headers (`error[E0609]: no field 'data' on type 'spa_pod_builder'`). Fixing it needs a dependency change (ADR-010 Proposed ADR: bump `pipewire`/`libspa` or pin `scap`). Until then: buildable crates are verified individually (see Verification log 2026-12-11), and app modules are verified in an out-of-tree harness (`/tmp/ssc-wincheck`, stubbed capture crate). Windows `cfg` code for `ssc-media-hw`, `ssc-render`, `media_decode.rs`/`media_view.rs` **is** type-checked for `x86_64-pc-windows-msvc` in that harness; `viewing.rs`/`main.rs` are not.
+11. **Windows full-app build blocker (2026-12-11)** — cross-checking the whole app for `x86_64-pc-windows-msvc` stops in `ring 0.17.14`'s build script: no MSVC `lib.exe`/Windows SDK on this Linux host (clang-cl alone is not enough; `ring` rejects GNU). There is also no Windows machine, no second peer, and no Windows network available. Consequently **nothing was linked, installed, or run on Windows**, no hardware decode/render occurred, and no copy-counter or Z measurement exists. M12-T8 stays **Blocked** — do not claim otherwise. Code signing, installers, and Tauri bundling were likewise not run.
+12. **KDE ScreenCast consent (2026-12-12, late)** — post-NVDEC app runs run3/run4 ended NO-STREAM because the portal dialog was not answered within its timeout (`ScreenCast Start: no response`). Consent is human-gated and was not bypassed. M13-T6 stays Blocked until a human accepts the dialog; resume command in `## In-flight`. *(2026-12-12 later: the GPU-presenter work is verified without the portal through `SSC_GPU_SMOKE`; M13-T6 is still the only open real-capture item. Runner recreated at `out/gpu-present/run_real_session.sh`.)*
+
+*Status notes on older blockers (append-only, 2026-12-12):* #5 is resolved — H.264 has been
+selected and streamed in-app on real hardware (run1/run2). #7 is resolved on the viewer side
+(OpenH264 software decode, ADR-029) and partially on the host side (NVDEC hardware decode);
+SW encode still absent. #10 is resolved — `scap` was replaced by the first-party portal+PipeWire
+backend (ADR-028) and the workspace builds/tests green. #11 stands for the **app** crate; four
+non-`ring` crates pass the Windows-target check, and three Windows-only defects were fixed by
+the 2026-12-12 audit (see the snapshot).
 
 ## Verification log
 
@@ -229,6 +323,15 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
 | 2026-12-06 | M11-T7 | Responsive/layout: 1280/900/700/600 px — no page horizontal overflow; settings dialog fits (`scrollWidth == clientWidth`); nav orientation attribute follows 860 px breakpoint; footer wraps ≤620; start choices stack at 600; brand tagline hidden at 600; `show_stats=false` hides stats immediately | `sizes.html` iframe geometry assertions | ✅ |
 | 2026-12-06 | M11-T8 (harness part) | Visual matrix on visible surface: settings dialog at 1280/900/700/600 in `sizes.html` iframes (vertical nav at 1280/900, horizontal tab strip at 700/600, footer stacks at 600, dialog inside frame at 600×560); Performance validation error (`performance.stream_fps: must be 15-60 fps`, field row highlighted) at 1280; light theme at 900. Screenshots inspected | `out/m11/sizes-settings.png`, `out/m11/sizes-states.png` | ✅ (harness) / 🟨 native Tauri build not run |
 | 2026-12-06 | M11 gate | `tsc -p tsconfig.json` green; harness full pass produced no console errors and no failed `/frame`/`/remote` requests; no Rust code changed in this pass (fmt/clippy/test unaffected) | `npx tsc`; console/network lists | ✅ (with M11-T8/T9 open) |
+| 2026-12-11 | M12 | Protocol: `caps_from_select` + viewer-side selection tests; `cargo test -p ssc-core` | 29 passed, 1 ignored (Linux, rustc 1.100.1) | ✅ |
+| 2026-12-11 | M12 | Viewer negotiation/switch handling added; app modules type-check, clippy-clean, 20 unit tests pass on Linux with a stubbed capture crate | `cargo test`/`cargo clippy -D warnings` in `/tmp/ssc-verify` | ✅ (unit only; no app session) |
+| 2026-12-11 | M12 | Buildable workspace crates: fmt, clippy `-D warnings`, tests | `cargo fmt --check`; clippy `-p ssc-core -p ssc-net -p ssc-input -p ssc-audio -p ssc-media-hw`; tests 29/28/22/17/2 passed | ✅ (Linux) |
+| 2026-12-11 | M12 | Full workspace / app / CLI build | fails in `libspa 0.8.0` (Linux capture chain); Windows full app fails in `ring` (no `lib.exe`) | ❌ BLOCKED (env) |
+| 2026-12-11 | M12-T4…T7 | Windows type-check + clippy `-D warnings`: `ssc-media-hw` (MF hardware decoder), `ssc-render` (D3D11 VideoProcessor), app modules `media_decode.rs` + `media_view.rs` incl. tests | `cargo check/clippy --tests --target x86_64-pc-windows-msvc` in `/tmp/ssc-wincheck` (NVENC shim skipped via `SSC_SKIP_NATIVE=1`; not a shippable build) | ✅ (type-check only; nothing linked/run) |
+| 2026-12-11 | M12-T4…T7 | Unit tests: `fit_contain` letterbox 3, IDR/admission 2, viewer caps matrix 3; plus crate suites | harness `cargo test` on Linux: 6 passed; `ssc-render` 3; crate suites 29/28/22/17/2; fmt clean | ✅ (Linux) |
+| 2026-12-11 | M12-T8 | Real Windows host→viewer H.264 session, hardware decode, native present, ≥60 s copy counters / Z grade | none — no Windows build (blocker 11), no Windows machine/network | ❌ BLOCKED (env) |
+| 2026-12-11 | M12-T7 | Settings capability text updated; harness now also compiles `settings.rs` | harness `cargo test` on Linux: 17 passed incl. `capabilities_never_claim_unverified_h264` | ✅ (Linux) |
+| 2026-12-11 | M12-T9 | Docs sync: SPEC §12.5/HW-8/HX-5, ARCHITECTURE §13.1, TESTING §9, TASKS M12, ROADMAP M12, README status, settings capabilities text, GPU/FPS/ZERO-COPY reports, PROGRESS | this file + listed docs; `cargo fmt --check`; `tsc` re-emitted `main.js` | ✅ (docs only) |
 
 ## Environment notes (for future sessions)
 
@@ -243,8 +346,39 @@ Legend: ⬜ Not started · 🟨 In progress · ✅ Done (all ACs verified) · �
   - Rust toolchain was installed with `RUSTUP_DIST_SERVER=https://rsproxy.cn` /
     `RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup`; use the same env vars if another toolchain is needed.
 - **PATH:** each shell must `export PATH="$HOME/.cargo/bin:$PATH"` (or call binaries by full path).
+- **2026-12-11 session (different machine):** Linux CachyOS 7.3.7, Wayland + XWayland `:0`, RTX 3050
+  (driver 620.85.02), rustc/cargo 1.100.1 via rustup (`CARGO_HOME=/tmp/cargo-home`);
+  `x86_64-pc-windows-msvc` target installed, `clang-cl`/`llvm-lib` present but **no MSVC
+  `lib.exe`/Windows SDK**. `crates.io` blocked, `rsproxy.cn` works; pass it per-command with
+  `--config` (do not commit mirror config). Node/npm are offline; `tsc` exists only under
+  `apps/ssc-app/ui/node_modules/.bin`. Full app build: Linux blocked by `libspa` (blocker 10),
+  Windows blocked by `ring` (blocker 11). New media modules were checked for Windows through
+  the out-of-tree harness `/tmp/ssc-wincheck` (outside the repo).
 
 ## In-flight
+
+**2026-12-12 (Phase Next — Linux GPU-native presentation, ADR-031):** implemented and verified
+in the app smoke; not committed. Files: `apps/ssc-app/src/gpu_present.rs` (GTK overlay +
+session), `crates/ssc-media-hw/native/ssc_gl_presenter.c` (interop presenter + selftest),
+`crates/ssc-media-hw/src/platform/linux_gl.rs` (safe wrapper), `apps/ssc-app/src/media_decode.rs`
+(Step/present integration + grading test), `apps/ssc-app/src/viewing.rs`, `main.rs`,
+`ui/main.ts` (rect reporting for the connected H.264 session). Open item: M13-T6 real-capture
+session — start with `sh out/gpu-present/run_real_session.sh 300` and **accept the KDE
+ScreenCast dialog manually**; then check `viewer-status.txt` for
+`decoder_backend=NVIDIA NVDEC`, `renderer_backend=OpenGL …`, `stage_z=Z1 (GPU→GPU only)`.
+If the dialog is refused the host log shows `ScreenCast Start: no response`. No commit or
+push was made.
+
+**2026-12-12 (app H.264 on Linux, task M12-T10):** run 1 (6m21s) and run 2 (telemetry,
+359 s) are archived under `out/linux-e2e-2026-12-12/`; the app negotiates H.264 on both
+roles (host NVENC Z2, viewer OpenH264 Z3), 0 drops, RSS flat. Remaining in this session:
+the H.264 run with the rebuilt UI (canvas draw meter) and one forced-JPEG fallback run
+were attempted but blocked — the KDE ScreenCast consent dialog was not approved within
+300 s (run 3 logged `NO-STREAM after 300s`, processes stopped, nothing archived as
+evidence). Commands to resume when a human can approve the dialog:
+`sh /tmp/ssc-e2e/run_app.sh run3 47602 75` and
+`sh /tmp/ssc-e2e/run_app.sh run4 47603 60 "SSC_FORCE_NO_DECODE=1"`. The canvas
+`ui_draw_fps` for H.264 stays **unmeasured** until then; `served_fps` (28–30) is measured.
 
 M0–M7 are implemented; everything that can be verified on this Windows machine is verified:
 M5 closed with the 10-minute bench, M6 UI paths driven end-to-end, M7 installers built and the
@@ -331,3 +465,65 @@ click-through (theme/scaling/smoothing/fullscreen), physical adapter removal/VPN
 timing, session-limit expiry, named audio-device switching, audio audibility, macOS/Linux builds.
 Test artifacts `out/settings-int/` and the temporary `%APPDATA%/com.ssc.desktop/config.json`
 were used for the runs; the config file predates none and should be removed if unwanted.
+
+**M12 in-app GPU pipeline (2026-12-11, Linux session):** completed this session — protocol
+`caps_from_select` + viewer validation tests; app viewer negotiation (`MediaCaps` send,
+`MediaSelect`/`MediaSwitch`/`VideoFrameV2` handling with JPEG-only honest caps); host hardening
+(no `expect`, single demotion, capture-time timestamps, per-second counters + `stage_z`,
+`SSC_FORCE_NO_ZC`); fixed pre-existing compile/clippy/format breakage in `hosting.rs` and
+`platform/windows.rs`; ARCHITECTURE §4, SPEC §12.5/§12.6/§12.9 HX-5 updated. Remaining before
+M12 can close: Media Foundation H.264 MFT decode (M12-T4), `ssc-render` D3D11 VideoProcessor
+renderer + JS activation (M12-T5/T6), stats UI rows (M12-T7), a real Windows 1080p60 session with
+frame-count identity and ≥60 s counter evidence (M12-T8), then README/TESTING/PROGRESS sync
+(M12-T9). Next session should start on a Windows machine with `cargo check -p ssc-app` before
+writing FFI, then M12-T4.
+
+**M12 viewer leg (2026-12-11, Linux session, continuation):** M12-T4…T7 implemented in source —
+MF hardware H.264 MFT decode into NV12 D3D11 textures, `ssc-render` VideoProcessor presenter on
+a click-through child window, bounded decode thread with IDR resynchronisation, probe-gated
+viewer caps, native stats rows, `viewer_video_rect` from the UI, and JPEG-only reconnect on any
+native failure. Windows code is type-check + clippy clean for `x86_64-pc-windows-msvc`; Linux
+unit tests are green. M12-T9 docs synced. **Not done:** any Windows link/install/run, any
+hardware decode/present, any copy-counter/Z measurement, and any two-machine session — M12-T8
+is Blocked on environment (blockers 10/11). Next session must start on a Windows machine with
+MSVC: build the app, run a Host→Viewer session, confirm H.264 selection, then record ≥60 s
+counters per ADR-027 before grading. No commit or push was made in this session.
+
+
+**Linux real capture + FPS investigation (2026-12-11, real KDE ScreenCast):** upstream
+`pipewire 0.10.1` + `dbus 0.9.7` replaced scap (ADR-028 Proposed); workspace fmt/clippy/tests
+green. Real capture through the KDE portal consent dialog: 5 frames 1920x1080 PNG, negotiated
+BGRA 1920x1080, DP-2. Two-process app sessions with production TLS/pairing: 30 fps loopback
+(encode p50 17.7 ms, capture→sent p50 20.9 ms, viewer draw 29.8 fps, rAF 62.2 Hz) and 60 fps
+same-machine LAN 192.168.100.11 (capture 60.0; sent p50 58.4, mean 55.9; queue_full 0; quality
+70→85 adaptive; capture→sent p50 21–30 ms; viewer rx/draw ≈58–60; wire ~119 Mbit/s; rAF ≈62 Hz).
+Historical ~55.5/58.1 fps ceiling explained: the CLI host encodes one frame at a time
+(encode ~17–18 ms ⇒ ~56–58 fps); the app's two-worker JPEG pool sustains 60 while CPU allows.
+5-minute stability run: capture stalled silently at 2m43s (last windows 36–52 fps, adaptive
+quality fell to 65) and never resumed; no error logged, both processes alive and responsive,
+queue_full 0, RSS flat (host 230–258 MB, viewer ~213 MB), CPU host ~120%, viewer ~22–30%.
+Stall cause unresolved — next session: add stream-stall detection/recovery and check portal
+D-Bus session lifetime. Raw logs + screenshots: `~/ssc-runs/2026-12-11/` (out of tree).
+CLI synthetic grid (30/45/60/75/90/120/144/165/240, 60 s each, mock loopback): all targets
+≥60 measure 58.1–60.9 fps; q85 rows reproduce the historical 58.3/58.1 figures, confirming
+single-worker JPEG encode (~17–18 ms/frame) as the CLI ceiling; adaptive drops quality to
+55–80 above 60. JPEG path is Z3; no accelerated Linux path ran; no Z claim made.
+`LINUX_VALIDATION_REPORT.md`, `FPS_BENCHMARK_REPORT.md`, and `WINDOWS_VERIFICATION_PLAN.md`
+were rewritten/updated with today's evidence; `TASKS.md` gained M9-T13 (silent-stall
+detection/recovery) and a dated note on M9-T4 (portal capture verified, DMA-BUF import still
+open). No commit or push.
+
+**Linux GPU presentation (2026-12-12, ADR-031):** the viewer presents NVDEC surfaces through a
+`GtkGLArea` overlay and a CUDA↔GL interop shader, with no GPU→CPU readback on the primary
+H.264 path. A 64×48 colour self-test through the same interop (CPU BT.709 reference, tolerance
+≤2) gates activation: `max_diff=1, bad_channels=0`; it caught and forced fixes for a
+sampler-uniform binding bug and a quadrant-boundary skip error before any frame was shown.
+App-level synthetic smoke (`SSC_GPU_SMOKE`, production decode thread + overlay, NVENC source —
+presentation-stage evidence only): 640×360 debug 180/180 @ 30.0 fps, 0 drops, `g2c=0`,
+`cpu=0`, `g2g=62,208,000 B`; 1920×1080 release 300 s 9000/9000 @ 31.0 presented fps, 0 drops,
+`g2c=0`, `cpu=0`, `g2g=27,993,600,000 B`, decode 3.59 ms / GL copy 0.077 ms — **Z1** both. Forced
+legs: `SSC_FORCE_NO_GPU_PRESENT=1` → `Z2` canvas; `SSC_FORCE_NO_HW_DECODE=1` → `Z3` OpenH264.
+Gates after the final change: `cargo fmt --check`, `clippy -D warnings`, `cargo test
+--workspace` (141 passed, 0 failed, 7 ignored), UI `tsc`/build — PASS. A real-capture session
+with NVDEC + presenter remains blocked on KDE ScreenCast consent (Blocker 12); resume runner:
+`out/gpu-present/run_real_session.sh`. No Zero-Copy (Z0) claim is made. No commit or push.

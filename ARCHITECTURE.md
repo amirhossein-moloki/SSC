@@ -43,7 +43,7 @@ ssc/
 ├─ DECISIONS.md  TESTING.md  PROGRESS.md
 ├─ crates/
 │  ├─ ssc-core/              # protocol, framing, message types, errors (no I/O)
-│  ├─ ssc-capture/           # screen capture abstraction over `scap`
+│  ├─ ssc-capture/           # screen capture abstraction (WGC on Windows; portal+PipeWire on Linux)
 │  ├─ ssc-input/             # input injection abstraction over `enigo`
 │  ├─ ssc-audio/             # audio loopback capture, Opus encode/decode, playback
 │  ├─ ssc-net/               # TLS transport, session state machine, reconnect
@@ -125,11 +125,14 @@ session. v1 peers never send or accept them.
 | 15 | `MediaSelect` | H→V | codec, w, h, fps, profile, pixel format, audio on/off, feature mask, copy tier, reason |
 | 16 | `MediaSwitch` | H→V | schema version, new `MediaSelect`, reason |
 | 17 | `MediaSwitchAck` | V→H | accepted, reason |
+| 18 | `VideoFrameV2` | H→V | frame_id u64, capture_ts_us u64, width u16, height u16, codec, payload bytes (Annex-B for H.264) |
 
 `MediaCaps` is role-specific (host = encode/capture, viewer = decode/render). `MediaSelect` is
 always an intersection of the two sets and is never allowed to fail the session. The
 `FEATURE_H264_WIRE` bit means "this build can actually carry H.264 access units"; a peer that
 only negotiates must leave it clear, which demotes the session to JPEG with an explicit reason.
+`VideoFrameV2` (ADR-026) is sent only when the selection is H.264; JPEG sessions keep id 5
+unchanged. Its payload is one encoded access unit and is never interpreted by the transport.
 
 ### Handshake sequence
 
@@ -205,7 +208,7 @@ Exact per-OS paths via Tauri's path API; never hardcode.
 
 | Crate | Use | Risk |
 |---|---|---|
-| `scap` | cross-platform capture | Wayland support varies — check at M2 |
+| `pipewire` 0.10.1 + `dbus` 0.9.7 | Linux capture via xdg-desktop-portal ScreenCast (ADR-028; replaced `scap`) | requires the desktop consent dialog; raw formats are BGRx/BGRA/RGBx/RGB |
 | `enigo` | input injection | Wayland caveat; verify macOS accessibility flow |
 | `wasapi` | Windows loopback | Windows-only path, gates M5 |
 | `cpal` | playback + Linux monitor capture | macOS loopback needs extra path |
@@ -216,6 +219,9 @@ Exact per-OS paths via Tauri's path API; never hardcode.
 | `tracing`, `tracing-subscriber` | logging, `diagnostics.log_level` | none |
 | `serde_json` | settings persistence + fixtures | schema drift — covered by version field |
 | `if-addrs` | settings interface list | link-local/tentative addresses skipped by validation |
+| `openh264` 0.9.10 (Linux only) | software H.264 decode (viewer, ADR-029) | bundled BSD-2 source; installer H.264 gate stays ADR-022 |
+| `nv-codec-headers` (vendored headers only, MIT) + C shims `native/ssc_nvenc*.c`, `ssc_nvdec_cuda.c` | NVENC encode (host, both OSes) and NVDEC decode (Linux viewer, ADR-030) behind the ADR-021 `unsafe` boundary | vendor runtimes are `dlopen`ed (`libnvidia-encode`, `libnvcuvid`); nothing is redistributed |
+| `gtk` 0.19 (Linux app only) + C shim `native/ssc_gl_presenter.c` | `GtkGLArea` video overlay and CUDA↔GL interop presentation (ADR-031); `libGL`/`libEGL`/`libcuda` are `dlopen`ed | same gtk version Tauri 2/tao already links; GTK3 is upstream-deprecated but is what tao uses on Linux |
 | `tauri` 2 | shell/UI | keep frontend dependency-free (plain HTML/TS) |
 
 Any substitution must be recorded as a new ADR before merging.
@@ -232,7 +238,6 @@ corresponding ADR is Accepted:
 | `windows` (Win32/DXGI/D3D11/D3D11VA) | capture surface, decode, present | ADR-019/020 |
 | `windows-capture` current version | WGC fallback (already in tree) | ADR-015 |
 | `nvenc`/`cudarc`, `amf` bindings, `onevpl`/`vpl` bindings | HW encode | ADR-017/021 |
-| `openh264` | software H.264 encode/decode | ADR-017/022 |
 | Objective-C bindings (`objc2-*`) | ScreenCaptureKit, VideoToolbox, Metal | ADR-019/020/021 |
 | VA-API bindings + PipeWire/portal crates | Linux capture/decode | ADR-019/020/021 |
 
@@ -288,22 +293,64 @@ ssc-app (UI, session coordinator, role logic)
 `ssc-media-hw` exposes only safe traits (`VideoEncoder`, `VideoDecoder`, `EncoderCaps`) defined
 in `ssc-core`/`ssc-media-hw`; raw handles never cross crate boundaries (ADR-021).
 
-**As built (2026-12-06, M8 partial):** `ssc-media-hw` exists with one backend — NVENC H.264
-behind a vendored `nvEncodeAPI.h` C shim (`native/ssc_nvenc.c`); the safe API is
+**As built (2026-12-06, M8 partial; extended 2026-12-11, M12):** `ssc-media-hw` exists with one
+encoder backend — NVENC H.264 behind a vendored `nvEncodeAPI.h` C shim
+(`native/ssc_nvenc.c`); the safe API is
 `NvencEncoder::{new, with_device, encode_nv12, encode_texture}` plus `probe_h264_encoder`.
 Capture has two paths: v1 WGC → CPU NV12 (Tier T0) and `DesktopDuplicator` (DXGI Desktop
 Duplication) → `NvencEncoder::encode_texture` on the same D3D11 device (Tier T1, measured
-readback=0/upload=0 over 65 s on the RTX 3050). `ssc-view`/`ssc-render` do not exist yet, so
-decode/present (T2) and the generic traits remain target state. Media protocol ids 14–17 are
-implemented in `ssc-core` under schema 3 with golden fixtures: `MediaCaps` now carries H.264
-profiles, pixel formats, max fps, audio caps and a feature mask; `MediaSelect` carries the full
-per-leg result; `MediaSwitch`/`MediaSwitchAck` provide authenticated mid-session reselection
-(ADR-024). `ssc-net` exposes host/viewer handshake and switch functions (all **after auth**,
-opt-in on both sides), and `ssc-cli` exercises them via `serve/connect --media-h264`
-(plus `--no-hw` / `--no-decode` and `SSC_FORCE_NO_HW` / `SSC_FORCE_NO_DECODE` to simulate
-CPU-only endpoints). `ssc-cli media-matrix` runs the four HW/CPU-only combinations over loopback
-TLS. The stream itself is still JPEG: because no build currently carries H.264 access units,
-`FEATURE_H264_WIRE` is clear and every live session honestly negotiates JPEG.
+readback=0/upload=0 over 65 s on the RTX 3050). Media protocol ids 14–18 are implemented in
+`ssc-core` under schema 3 with golden fixtures: `MediaCaps` now carries H.264 profiles, pixel
+formats, max fps, audio caps and a feature mask; `MediaSelect` carries the full per-leg result;
+`MediaSwitch`/`MediaSwitchAck` provide authenticated mid-session reselection (ADR-024);
+`VideoFrameV2` (id 18) carries codec-tagged Annex-B access units (ADR-026). `ssc-net` exposes
+host/viewer handshake and switch functions (all **after auth**, opt-in on both sides), and
+`ssc-cli` exercises them via `serve/connect --media-h264` (plus `--no-hw` / `--no-decode` and
+`SSC_FORCE_NO_HW` / `SSC_FORCE_NO_DECODE` to simulate CPU-only endpoints). `ssc-cli
+media-matrix` runs the four HW/CPU-only combinations over loopback TLS.
+
+**Viewer leg as built (2026-12-11):** `ssc-media-hw::H264Decoder` enumerates hardware H.264 MFTs
+with `MFT_ENUM_FLAG_HARDWARE`, rejects a CPU-backed output buffer (no silent software decode),
+and returns NV12 `ID3D11Texture2D` frames through a shared D3D11 device. `ssc-render` exists as
+the FFI-isolated presenter crate: a click-through STATIC child HWND of the Tauri window plus a
+BGRA8 flip-discard swap chain, `ID3D11VideoProcessor` NV12→BGRA with letterboxed
+`fit_contain`, resize and device-loss mapping; the wgpu path in §13.4 is not built. The app
+runs decode+present on a dedicated `ssc-decode` thread with a depth-8 bounded queue and an
+IDR-resynchronising drop policy (`media_decode.rs`); the UI reports the video-element rect in
+physical pixels via `viewer_video_rect` and hides the canvas visually while the native plane is
+active. On any decoder/renderer failure the viewer records the reason and reconnects with
+JPEG-only caps (no protocol message was added). All Windows-only code is **type-checked** for
+`x86_64-pc-windows-msvc` here; nothing has been linked or run on Windows in this session, so no
+Z grade or hardware claim follows from it.
+
+**Linux viewer leg as built (2026-12-12, ADR-029):** `ssc-media-hw::SoftwareH264Decoder`
+wraps the `openh264` crate (safe API, bundled BSD-2 source) and decodes Annex-B access units to
+RGBA8; the probe decodes an embedded fixture, and H.264 is advertised with `hw_decode=false`,
+`copy_tier=T0`. `media_decode::linux_impl` uses the same depth-8 queue and IDR resync policy as
+Windows, then publishes the newest RGBA frame through a slot that `ssc://remote` serves with
+`X-Frame-Format: rgba` (a `?seq=` gate avoids cloning unchanged frames); the WebView draws it on
+a canvas. When OpenH264 is the active decoder the pipeline is `cpu_only`, so its stage grade is
+`Z3 (CPU decode + RGBA IPC)` — a CPU path by construction, never a tier claim.
+`SSC_FORCE_NO_DECODE=1` hides the decoder so the JPEG demotion stays testable, and a decode
+failure drops the session back to JPEG.
+
+**Linux viewer leg, NVDEC + GPU presentation (2026-12-12, ADR-030/ADR-031):** the decode thread
+opens NVDEC (CUVID parser + hardware decoder, `native/ssc_nvdec_cuda.c`) first and demotes once
+to OpenH264 on a runtime error, resynchronising on the next IDR. The decoder's CUDA context is
+shared with a GL presenter (`native/ssc_gl_presenter.c`, `libGL`/`libcuda` via `dlopen`): a
+`GtkGLArea` is overlaid on the Tauri window (GTK `Overlay`, pass-through input) and positioned
+from the WebView-reported video rect; the decode thread maps the NVDEC surface and hands the
+device pointers through a mutex slot + `queue_render` with a bounded ack. The render callback
+copies Y/UV into GL-registered CUDA arrays (`cuMemcpy2D_v2`, device→device, counted as
+`gpu_to_gpu_bytes`) and draws a BT.709 limited-range NV12→RGB shader (U in `.r`, V in `.g`,
+vertical flip). One frame is in flight, stale frames are replaced and ack timeouts are counted
+as drops. Before the first frame a 64×48 NV12 pattern runs through the same interop into an FBO
+and is compared with a CPU BT.709 reference (tolerance ≤2); a failure demotes to the previous
+path before anything is shown. Demotion on init/present failure switches the decoder to
+`surface_to_staging` (NV12 readback → RGBA canvas) and hides the overlay; `SSC_FORCE_NO_GPU_PRESENT=1`
+forces that canvas path. With NVDEC+presenter active the app-level smoke grades Z1 (one
+GPU→GPU copy, zero GPU→CPU bytes); no Zero-Copy claim is made beyond the measured counters. A
+real capture+presentation session is still pending KDE ScreenCast consent (M13-T6).
 
 ### 13.2 Capture adapters (host)
 

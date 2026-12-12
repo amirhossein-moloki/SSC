@@ -15,6 +15,7 @@ ssc-net = { path = "../../crates/ssc-net" }
 ssc-input = { path = "../../crates/ssc-input" }
 ssc-audio = { path = "../../crates/ssc-audio" }
 ssc-media-hw = { path = "../../crates/ssc-media-hw" }
+ssc-render = { path = "../../crates/ssc-render" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { workspace = true }
 jpeg-encoder = "0.6"
@@ -23,3 +24,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi"] }
 serde_json = { workspace = true }
 if-addrs = "0.13"
+
+# GTK video overlay (ADR-031); the same gtk version tauri 2 already links.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", features = ["v3_24"] }

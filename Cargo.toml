@@ -7,6 +7,7 @@ members = [
     "crates/ssc-audio",
     "crates/ssc-net",
     "crates/ssc-media-hw",
+    "crates/ssc-render",
     "crates/ssc-cli",
     "apps/ssc-app",
 ]

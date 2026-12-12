@@ -3,10 +3,13 @@
 //! Provides a backend-neutral [`Frame`] so encoding and transport never depend
 //! on a platform capture API. Backends:
 //! - Windows: `windows-capture` 1.5 (Graphics Capture API) — ADR-015
-//! - Linux/macOS: `scap` 0.1 beta, compile-gated (unverified on this machine)
+//! - Linux: xdg-desktop-portal ScreenCast + PipeWire 0.10 — ADR-028
+//! - macOS: `scap` 0.1 beta, compile-gated (unverified)
 //! - Any platform: deterministic [`mock::MockCapture`] for CI and tests
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod mock;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,8 +69,8 @@ impl Frame {
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
     #[error(
-        "screen capture is not supported on this platform or session — on Linux, log in with \
-         an X11 session (Wayland is not supported yet)"
+        "screen capture is not supported in this session — grant the desktop ScreenCast \
+         permission, then start sharing again"
     )]
     NotSupported,
     #[error(
@@ -292,106 +295,22 @@ mod windows_impl {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod scap_impl {
-    use std::time::UNIX_EPOCH;
-
-    use crate::{now_us, CaptureError, CaptureSource, Frame};
-
-    /// Primary-monitor capture via `scap` (X11 / ScreenCaptureKit).
-    ///
-    /// NOTE: compile-gated and unverified on the Windows dev machine — see ADR-015
-    /// and the M2 blocker in `PROGRESS.md`.
-    pub struct ScapCapture {
-        capturer: scap::capturer::Capturer,
-        started: bool,
-    }
-
-    impl ScapCapture {
-        pub fn new(fps: u32) -> Result<Self, CaptureError> {
-            let options = scap::capturer::Options {
-                fps: fps.max(1),
-                show_cursor: true,
-                show_highlight: true,
-                target: None,
-                crop_area: None,
-                output_type: scap::frame::FrameType::BGRAFrame,
-                output_resolution: scap::capturer::Resolution::Captured,
-                excluded_targets: None,
-                captures_audio: false,
-                exclude_current_process_audio: false,
-            };
-            let capturer = scap::capturer::Capturer::build(options).map_err(|e| match e {
-                scap::capturer::CapturerBuildError::NotSupported => CaptureError::NotSupported,
-                scap::capturer::CapturerBuildError::PermissionNotGranted => {
-                    CaptureError::PermissionDenied
-                }
-            })?;
-            Ok(Self {
-                capturer,
-                started: false,
-            })
-        }
-    }
-
-    impl CaptureSource for ScapCapture {
-        fn next_frame(&mut self) -> Result<Frame, CaptureError> {
-            if !self.started {
-                self.capturer.start_capture();
-                self.started = true;
-            }
-            loop {
-                let raw = self
-                    .capturer
-                    .get_next_frame()
-                    .map_err(|_| CaptureError::Closed)?;
-                let video = match raw {
-                    scap::frame::Frame::Video(v) => v,
-                    scap::frame::Frame::Audio(_) => continue,
-                };
-                let (width, height, bgra, display_time) = match video {
-                    scap::frame::VideoFrame::BGRA(f) => (f.width, f.height, f.data, f.display_time),
-                    _ => return Err(CaptureError::UnexpectedFormat("expected BGRA video frame")),
-                };
-                if width <= 0 || height <= 0 {
-                    return Err(CaptureError::SizeMismatch("non-positive frame dimensions"));
-                }
-                let width = width as u32;
-                let height = height as u32;
-                let expected = (width as usize) * (height as usize) * 4;
-                if bgra.len() != expected {
-                    return Err(CaptureError::SizeMismatch("bgra payload size != w*h*4"));
-                }
-                let captured_at_us = display_time
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_micros() as u64)
-                    .unwrap_or_else(|_| now_us());
-                return Ok(Frame {
-                    width,
-                    height,
-                    bgra,
-                    captured_at_us,
-                });
-            }
-        }
-
-        fn stop(&mut self) {
-            if self.started {
-                self.capturer.stop_capture();
-                self.started = false;
-            }
-        }
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use scap_impl::ScapCapture as NativeCapture;
+#[cfg(target_os = "linux")]
+pub use linux::LinuxCapture as NativeCapture;
 #[cfg(target_os = "windows")]
 pub use windows_impl::WinCapture as NativeCapture;
 
 /// Builds the native primary-monitor capture source for this platform.
 pub fn primary(fps: u32) -> Result<Box<dyn CaptureSource>, CaptureError> {
-    Ok(Box::new(NativeCapture::new(fps)?))
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        Ok(Box::new(NativeCapture::new(fps)?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = fps;
+        Err(CaptureError::NotSupported)
+    }
 }
 
 #[cfg(test)]

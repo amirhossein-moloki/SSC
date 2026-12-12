@@ -137,29 +137,81 @@ pub struct Capability {
     pub note: String,
 }
 
+fn hardware_encode_capability() -> Capability {
+    if cfg!(target_os = "linux") {
+        Capability {
+            name: "Hardware encode".into(),
+            value: "NVENC (Linux, probe-gated)".into(),
+            available: true,
+            note: "the host offers H.264 only after an NVENC probe at the session size; Linux \
+                   in-app sessions measured Z2/T1 host counters (one counted upload, no readback)"
+                .into(),
+        }
+    } else if cfg!(windows) {
+        Capability {
+            name: "Hardware encode".into(),
+            value: "NVENC (Windows, probe-gated)".into(),
+            available: false,
+            note: "implemented for DXGI texture input; not verified on a real Windows machine, \
+                   so no capability is claimed"
+                .into(),
+        }
+    } else {
+        Capability {
+            name: "Hardware encode".into(),
+            value: "not available".into(),
+            available: false,
+            note: "no hardware encoder backend exists for this platform".into(),
+        }
+    }
+}
+
+fn hardware_decode_capability() -> Capability {
+    if cfg!(target_os = "linux") {
+        Capability {
+            name: "Hardware decode".into(),
+            value: "NVDEC (Linux, probe-gated)".into(),
+            available: true,
+            note: "the viewer decodes with NVDEC (CUVID) only when the fixture probe succeeds \
+                   and demotes to OpenH264 otherwise; one NV12 readback per frame is counted \
+                   (Z2 viewer), presentation is the WebView canvas"
+                .into(),
+        }
+    } else if cfg!(windows) {
+        Capability {
+            name: "Hardware decode".into(),
+            value: "Media Foundation MFT (Windows, probe-gated)".into(),
+            available: false,
+            note: "implemented with a D3D11 VideoProcessor presenter; not verified on a real \
+                   Windows machine, so no capability is claimed"
+                .into(),
+        }
+    } else {
+        Capability {
+            name: "Hardware decode".into(),
+            value: "not available".into(),
+            available: false,
+            note: "the viewer draws JPEG in the WebView on this platform".into(),
+        }
+    }
+}
+
 /// Honest capability readout for the current build (no optimistic claims).
 #[must_use]
 pub fn capabilities() -> Vec<Capability> {
     vec![
         Capability {
             name: "Video codec".into(),
-            value: "JPEG (software)".into(),
+            value: "JPEG (software) default".into(),
             available: true,
-            note: "H.264 wire transport is not implemented in this build; sessions negotiate JPEG"
+            note: "H.264 is negotiated only when both peers' runtime probes succeed; otherwise \
+                   sessions negotiate JPEG with a recorded reason. Linux in-app H.264 sessions \
+                   are measured (NVENC host, NVDEC/OpenH264 viewer); Windows hardware sessions \
+                   are implemented but not verified on a real Windows machine"
                 .into(),
         },
-        Capability {
-            name: "Hardware encode".into(),
-            value: "not used by the JPEG path".into(),
-            available: false,
-            note: "ADR-017 acceleration is gated by its ADR; no setting can enable it today".into(),
-        },
-        Capability {
-            name: "Hardware decode".into(),
-            value: "not used by the JPEG path".into(),
-            available: false,
-            note: "the viewer decodes JPEG in the WebView canvas".into(),
-        },
+        hardware_encode_capability(),
+        hardware_decode_capability(),
         Capability {
             name: "Transport".into(),
             value: "TLS 1.3 over TCP".into(),
@@ -418,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_never_claim_h264_on_the_wire() {
+    fn capabilities_never_claim_unverified_h264() {
         let caps = capabilities();
         let video = caps
             .iter()
@@ -426,6 +478,27 @@ mod tests {
             .expect("video");
         assert!(video.value.contains("JPEG"));
         assert!(!video.value.contains("H.264"));
+        assert!(video.note.contains("probes"));
+        let decode = caps
+            .iter()
+            .find(|c| c.name == "Hardware decode")
+            .expect("decode");
+        let encode = caps
+            .iter()
+            .find(|c| c.name == "Hardware encode")
+            .expect("encode");
+        if cfg!(target_os = "linux") {
+            // Measured in-app on Linux (ADR-029/030): the capability may say so.
+            assert!(encode.available);
+            assert!(encode.value.contains("NVENC"));
+            assert!(decode.available);
+            assert!(decode.value.contains("NVDEC"));
+            assert!(decode.note.contains("Z2"));
+        } else {
+            // Windows/macOS claims stay off until a real-machine run exists.
+            assert!(!decode.available);
+            assert!(!decode.value.contains("measured"));
+        }
     }
 
     #[test]

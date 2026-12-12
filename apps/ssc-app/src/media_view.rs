@@ -1,0 +1,317 @@
+//! Viewer media leg (ADR-026/027/029/030): honest capabilities and reselection
+//! checks.
+//!
+//! Windows: H.264 is advertised only after real probes of both a hardware
+//! decoder MFT and the D3D11 renderer. Linux: H.264 is offered when either the
+//! NVIDIA NVDEC probe decodes the fixture on this GPU or the OpenH264 software
+//! decoder really decodes it; `hw_decode` is true only for the NVDEC backend,
+//! and the copy tier stays T0 because presentation is still the WebView canvas.
+//! Any failed probe, a forced-failure switch, or a runtime decode/render
+//! failure keeps the viewer on JPEG. Nothing here claims acceleration the
+//! machine did not prove.
+
+// Windows-only H.264 path: on other targets some helpers are unused by design.
+#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
+use ssc_core::protocol::{
+    caps_from_select, selection_is_allowed, AudioCaps, CopyTier, MediaCaps, MediaSelect,
+    MediaSwitch, MediaSwitchAck, PixelFormat, VideoCodec, FEATURE_H264_WIRE,
+    MEDIA_PROTOCOL_VERSION,
+};
+
+/// `SSC_FORCE_NO_DECODE=1` hides the decoder so the capability demotion stays
+/// testable on capable hardware.
+pub fn force_no_decode() -> bool {
+    matches!(
+        std::env::var("SSC_FORCE_NO_DECODE").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// `SSC_FORCE_NO_ZC=1` simulates a peer without zero-copy media support
+/// (ADR-027); it must demote to the JPEG path.
+pub fn force_no_zc() -> bool {
+    matches!(
+        std::env::var("SSC_FORCE_NO_ZC").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// `SSC_FORCE_NO_HW_DECODE=1` keeps the OpenH264 fallback testable on a
+/// machine where NVDEC works (AGENTS §12.2).
+pub fn force_no_hw_decode() -> bool {
+    matches!(
+        std::env::var("SSC_FORCE_NO_HW_DECODE").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+/// Linux: true only after the NVDEC probe really decoded the fixture on this
+/// GPU. Windows hardware decode is already covered by `native_decode_available`.
+fn hardware_decode_available() -> bool {
+    if force_no_hw_decode() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ssc_media_hw::probe_h264_nvdec().is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// True only when an H.264 receive leg exists on this machine. Windows needs
+/// an activatable hardware MFT plus a D3D11 renderer; Linux needs either NVDEC
+/// or the OpenH264 software decoder to decode the probe stream. Swap-chain
+/// creation is still verified per session (a failure there demotes to JPEG via
+/// reconnect).
+fn native_decode_available() -> bool {
+    if crate::media_host::force_no_hw() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        ssc_media_hw::probe_h264_decoder_mft().is_ok() && ssc_render::probe().is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        hardware_decode_available() || ssc_media_hw::probe_h264_software_decoder().is_ok()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+fn h264_enabled(no_decode: bool, no_zc: bool) -> bool {
+    !no_decode && !no_zc && native_decode_available()
+}
+
+/// Capabilities for an explicit decode decision; separated so tests stay
+/// deterministic on machines where the probe would succeed. `hw` selects the
+/// accelerated bundle (Windows MF/D3D11, T2); software decode is T0.
+fn caps_for_h264(h264: bool, hw: bool) -> MediaCaps {
+    let mut codecs = vec![VideoCodec::Jpeg];
+    let mut profiles = Vec::new();
+    let mut formats = vec![PixelFormat::Bgra];
+    if h264 {
+        codecs.insert(0, VideoCodec::H264);
+        profiles = vec![
+            ssc_core::protocol::H264Profile::Baseline,
+            ssc_core::protocol::H264Profile::Main,
+            ssc_core::protocol::H264Profile::High,
+        ];
+        formats.insert(0, PixelFormat::Nv12);
+    }
+    MediaCaps {
+        protocol_version: MEDIA_PROTOCOL_VERSION,
+        codecs,
+        h264_profiles: profiles,
+        pixel_formats: formats,
+        hw_encode: false,
+        hw_decode: h264 && hw,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 60,
+        audio: AudioCaps {
+            opus_48k_stereo: true,
+        },
+        media_features: if h264 { FEATURE_H264_WIRE } else { 0 },
+        // T2 (native GPU presentation) exists only on Windows today; Linux
+        // decodes on the GPU but still presents through the RGBA canvas.
+        copy_tier: if h264 && hw && cfg!(windows) {
+            CopyTier::T2
+        } else {
+            CopyTier::T0
+        },
+    }
+}
+
+/// Viewer capabilities for the media handshake. H.264 is offered only when a
+/// working decoder exists; JPEG and Opus playback always are.
+pub fn viewer_caps_with(no_decode: bool, no_zc: bool) -> MediaCaps {
+    let h264 = h264_enabled(no_decode, no_zc);
+    let hw = h264 && (cfg!(windows) || hardware_decode_available());
+    caps_for_h264(h264, hw)
+}
+
+/// Capabilities used by the session: forced-failure switches applied.
+pub fn viewer_caps() -> MediaCaps {
+    viewer_caps_with(force_no_decode(), force_no_zc())
+}
+
+/// Validates the host's `MediaSelect` against what this viewer advertised.
+/// The host's own caps are unknown on this side; the announced selection is a
+/// faithful reconstruction of the granted bundle, so the normal negotiation
+/// and allow-list rules still apply unchanged.
+pub fn accept_select(caps: &MediaCaps, select: &MediaSelect) -> Result<(), String> {
+    if select.codec == VideoCodec::H264 && !caps.codecs.contains(&VideoCodec::H264) {
+        return Err("host selected H.264 but this viewer did not offer it".into());
+    }
+    if !selection_is_allowed(&caps_from_select(select), caps, select) {
+        return Err("host selection exceeds this viewer's capabilities".into());
+    }
+    Ok(())
+}
+
+/// Verdict for a mid-session `MediaSwitch`: a switch may only lower the bundle
+/// granted by the latest selection, never upgrade it (ADR-024).
+pub fn switch_verdict(
+    last: Option<&MediaSelect>,
+    caps: &MediaCaps,
+    switch: &MediaSwitch,
+) -> MediaSwitchAck {
+    if switch.protocol_version != MEDIA_PROTOCOL_VERSION {
+        return MediaSwitchAck {
+            accepted: false,
+            reason: format!(
+                "media schema {} does not match {MEDIA_PROTOCOL_VERSION}",
+                switch.protocol_version
+            ),
+        };
+    }
+    let Some(last) = last else {
+        return MediaSwitchAck {
+            accepted: false,
+            reason: "no media selection was negotiated".into(),
+        };
+    };
+    if switch.select.codec == VideoCodec::H264 && !caps.codecs.contains(&VideoCodec::H264) {
+        return MediaSwitchAck {
+            accepted: false,
+            reason: "H.264 is not decodable by this viewer".into(),
+        };
+    }
+    if selection_is_allowed(&caps_from_select(last), caps, &switch.select) {
+        MediaSwitchAck {
+            accepted: true,
+            reason: "within the negotiated bundle".into(),
+        }
+    } else {
+        MediaSwitchAck {
+            accepted: false,
+            reason: "switch exceeds the negotiated bundle".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssc_core::protocol::negotiate;
+
+    fn host_with_h264() -> MediaCaps {
+        MediaCaps {
+            protocol_version: MEDIA_PROTOCOL_VERSION,
+            codecs: vec![VideoCodec::H264, VideoCodec::Jpeg],
+            h264_profiles: vec![ssc_core::protocol::H264Profile::Main],
+            pixel_formats: vec![PixelFormat::Nv12, PixelFormat::Bgra],
+            hw_encode: true,
+            hw_decode: false,
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            audio: AudioCaps {
+                opus_48k_stereo: true,
+            },
+            media_features: FEATURE_H264_WIRE,
+            copy_tier: CopyTier::T1,
+        }
+    }
+
+    #[test]
+    fn viewer_never_advertises_h264_without_a_backend() {
+        // Forced-failure switches and a failed probe all collapse to the JPEG
+        // bundle; the pure builder makes that independent of this machine.
+        let jpeg_only = caps_for_h264(false, false);
+        assert_eq!(jpeg_only.codecs, vec![VideoCodec::Jpeg]);
+        assert!(!jpeg_only.hw_decode);
+        assert_eq!(jpeg_only.media_features, 0);
+        assert_eq!(jpeg_only.copy_tier, CopyTier::T0);
+    }
+
+    #[test]
+    fn h264_bundle_matches_the_activated_backend() {
+        // Windows-style hardware bundle.
+        let hw = caps_for_h264(true, true);
+        assert_eq!(hw.codecs, vec![VideoCodec::H264, VideoCodec::Jpeg]);
+        assert!(hw.hw_decode);
+        assert_eq!(hw.media_features, FEATURE_H264_WIRE);
+        if cfg!(windows) {
+            assert_eq!(hw.copy_tier, CopyTier::T2);
+        } else {
+            // Linux decodes on the GPU but presents through the RGBA canvas,
+            // so no zero-copy tier is claimed.
+            assert_eq!(hw.copy_tier, CopyTier::T0);
+        }
+
+        // Linux software bundle: real decode, no acceleration claim.
+        let sw = caps_for_h264(true, false);
+        assert_eq!(sw.codecs, vec![VideoCodec::H264, VideoCodec::Jpeg]);
+        assert!(!sw.hw_decode);
+        assert_eq!(sw.media_features, FEATURE_H264_WIRE);
+        assert_eq!(sw.copy_tier, CopyTier::T0);
+    }
+
+    #[test]
+    fn negotiation_with_a_capable_host_demotes_to_jpeg() {
+        let viewer = caps_for_h264(false, false);
+        let expected = negotiate(&host_with_h264(), &viewer);
+        assert_eq!(expected.codec, VideoCodec::Jpeg);
+        assert!(
+            expected.reason.contains("not offered"),
+            "{}",
+            expected.reason
+        );
+        assert!(accept_select(&viewer, &expected).is_ok());
+        // A host must not select H.264 for a viewer that did not offer it.
+        let upgrade = MediaSelect {
+            codec: VideoCodec::H264,
+            h264_profile: Some(ssc_core::protocol::H264Profile::Main),
+            pixel_format: PixelFormat::Nv12,
+            ..expected
+        };
+        assert!(accept_select(&viewer, &upgrade).is_err());
+    }
+
+    #[test]
+    fn negotiation_selects_h264_when_the_software_bundle_is_offered() {
+        let viewer = caps_for_h264(true, false);
+        let expected = negotiate(&host_with_h264(), &viewer);
+        assert_eq!(expected.codec, VideoCodec::H264);
+        assert!(accept_select(&viewer, &expected).is_ok());
+    }
+
+    #[test]
+    fn switch_verdict_rejects_upgrades_and_unknown_schema() {
+        let viewer = caps_for_h264(true, false);
+        let granted = negotiate(&host_with_h264(), &viewer);
+        assert_eq!(granted.codec, VideoCodec::H264);
+        let demote = MediaSwitch {
+            protocol_version: MEDIA_PROTOCOL_VERSION,
+            select: MediaSelect {
+                fps: granted.fps.saturating_sub(1).max(1),
+                ..granted.clone()
+            },
+            reason: "test".into(),
+        };
+        assert!(switch_verdict(Some(&granted), &viewer, &demote).accepted);
+        let bigger_frame = MediaSwitch {
+            protocol_version: MEDIA_PROTOCOL_VERSION,
+            select: MediaSelect {
+                width: granted.width + 2,
+                ..granted.clone()
+            },
+            reason: "test".into(),
+        };
+        assert!(!switch_verdict(Some(&granted), &viewer, &bigger_frame).accepted);
+        let stale_schema = MediaSwitch {
+            protocol_version: MEDIA_PROTOCOL_VERSION + 1,
+            select: granted.clone(),
+            reason: "test".into(),
+        };
+        assert!(!switch_verdict(Some(&granted), &viewer, &stale_schema).accepted);
+        assert!(!switch_verdict(None, &viewer, &demote).accepted);
+    }
+}

@@ -326,6 +326,28 @@ function setText(el, text) {
         el.textContent = text;
     }
 }
+function codecLabel(codec) {
+    if (codec === "h264") {
+        return "H.264";
+    }
+    if (codec === "jpeg") {
+        return "JPEG";
+    }
+    return codec === "" ? "–" : codec;
+}
+function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) {
+        return "0 B/s";
+    }
+    const units = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+    let value = bytes;
+    let unit = 0;
+    while (value >= 1024 && unit < units.length - 1) {
+        value /= 1024;
+        unit += 1;
+    }
+    return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
 function setNotice(el, text) {
     el.textContent = text ?? "";
     el.dataset.visible = text ? "true" : "false";
@@ -348,6 +370,13 @@ const hostTargetEl = document.querySelector("#host-target");
 const hostControlEl = document.querySelector("#host-control");
 const hostAudioFramesEl = document.querySelector("#host-audio-frames");
 const hostAudioEl = document.querySelector("#host-audio");
+const hostCodecEl = document.querySelector("#host-codec");
+const hostEncoderEl = document.querySelector("#host-encoder");
+const hostG2cEl = document.querySelector("#host-g2c");
+const hostC2gEl = document.querySelector("#host-c2g");
+const hostG2gEl = document.querySelector("#host-g2g");
+const hostCpuCopyEl = document.querySelector("#host-cpu-copy");
+const hostStageZEl = document.querySelector("#host-stage-z");
 const hostNoticeEl = document.querySelector("#host-notice");
 const hostErrorEl = document.querySelector("#host-error");
 let hostTimer;
@@ -376,6 +405,17 @@ function renderHost(snapshot) {
     setText(hostControlEl, snapshot.running ? (snapshot.control_active ? "REMOTE CONTROL ACTIVE" : "idle") : "–");
     setText(hostAudioFramesEl, String(snapshot.audio_frames));
     setText(hostAudioEl, snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
+    setText(hostCodecEl, snapshot.running ? codecLabel(snapshot.video_codec) : "–");
+    setText(hostEncoderEl, snapshot.running
+        ? snapshot.video_codec === "h264"
+            ? snapshot.encoder_backend || (snapshot.hw_encode ? "NVENC (HW)" : "H.264 (SW)")
+            : "JPEG (CPU)"
+        : "–");
+    setText(hostG2cEl, formatBytes(snapshot.gpu_to_cpu_bytes));
+    setText(hostC2gEl, formatBytes(snapshot.cpu_to_gpu_bytes));
+    setText(hostG2gEl, formatBytes(snapshot.gpu_to_gpu_bytes));
+    setText(hostCpuCopyEl, formatBytes(snapshot.cpu_copy_bytes));
+    setText(hostStageZEl, snapshot.running ? snapshot.stage_z : "–");
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
     hostStartBtn.disabled = snapshot.running || hostStarting;
@@ -511,6 +551,20 @@ const viewerQualityEl = document.querySelector("#viewer-quality");
 const viewerTargetEl = document.querySelector("#viewer-target");
 const viewerAudioFramesEl = document.querySelector("#viewer-audio-frames");
 const viewerAudioBufEl = document.querySelector("#viewer-audio-buf");
+const viewerCodecEl = document.querySelector("#viewer-codec");
+const viewerDecoderEl = document.querySelector("#viewer-decoder");
+const viewerRendererBackendEl = document.querySelector("#viewer-renderer-backend");
+const viewerDecodedEl = document.querySelector("#viewer-decoded");
+const viewerPresentedFpsEl = document.querySelector("#viewer-presented-fps");
+const viewerDroppedEl = document.querySelector("#viewer-dropped");
+const viewerDecodeMsEl = document.querySelector("#viewer-decode-ms");
+const viewerPresentMsEl = document.querySelector("#viewer-present-ms");
+const viewerG2cEl = document.querySelector("#viewer-g2c");
+const viewerC2gEl = document.querySelector("#viewer-c2g");
+const viewerG2gEl = document.querySelector("#viewer-g2g");
+const viewerCpuCopyEl = document.querySelector("#viewer-cpu-copy");
+const viewerStageZEl = document.querySelector("#viewer-stage-z");
+const viewerFallbackEl = document.querySelector("#viewer-fallback");
 const viewerFullscreenBtn = document.querySelector("#viewer-fullscreen");
 const viewerBadgeEl = document.querySelector("#viewer-badge");
 const viewerNoticeEl = document.querySelector("#viewer-notice");
@@ -519,6 +573,9 @@ let viewerTimer;
 let remoteRunning = false;
 let remoteGeneration = 0;
 let remoteLastSeq = 0;
+/// Wire format of the live remote stream: "jpeg" bytes or "rgba" pixels from
+/// the in-app software H.264 decoder (Linux, ADR-029).
+let remoteFormat = "jpeg";
 let pendingMove = null;
 let pendingInput = [];
 function normalizedPoint(event) {
@@ -607,16 +664,70 @@ function stopRemotePump() {
 }
 let remoteDrawn = 0;
 let remoteDrawStart = performance.now();
+// rAF cadence the WebView actually delivers; reported together with the draw
+// rate so presentation evidence comes from measurement, never a claim.
+let rafTicks = 0;
+let rafWindowStart = performance.now();
+let uiRafHz = 0;
+function meterRaf() {
+    rafTicks += 1;
+    const now = performance.now();
+    if (now - rafWindowStart >= 1000) {
+        uiRafHz = (rafTicks * 1000) / (now - rafWindowStart);
+        rafTicks = 0;
+        rafWindowStart = now;
+    }
+    window.requestAnimationFrame(meterRaf);
+}
+window.requestAnimationFrame(meterRaf);
 async function pullRemote(gen) {
     if (!remoteRunning || gen !== remoteGeneration) {
         return;
     }
     let consumed = false;
     try {
-        const response = await fetch(`${remoteBase}?t=${Date.now()}`, { cache: "no-store" });
+        const response = await fetch(`${remoteBase}?seq=${remoteLastSeq}&t=${Date.now()}`, {
+            cache: "no-store",
+        });
+        const format = response.headers.get("X-Frame-Format") ?? "jpeg";
+        if (format !== remoteFormat) {
+            remoteFormat = format;
+            remoteLastSeq = 0;
+        }
         const seqHeader = response.headers.get("X-Frame-Seq");
         const seq = seqHeader ? Number.parseInt(seqHeader, 10) : 0;
-        if (response.ok && seq !== remoteLastSeq) {
+        if (format === "rgba") {
+            const width = Number.parseInt(response.headers.get("X-Frame-Width") ?? "0", 10);
+            const height = Number.parseInt(response.headers.get("X-Frame-Height") ?? "0", 10);
+            if (response.status === 200 && width > 0 && height > 0 && seq !== remoteLastSeq) {
+                const buffer = await response.arrayBuffer();
+                if (buffer.byteLength === width * height * 4 &&
+                    remoteRunning &&
+                    gen === remoteGeneration) {
+                    if (remoteCanvas.width !== width || remoteCanvas.height !== height) {
+                        remoteCanvas.width = width;
+                        remoteCanvas.height = height;
+                    }
+                    const image = new ImageData(new Uint8ClampedArray(buffer), width, height);
+                    remoteContext.putImageData(image, 0, 0);
+                    remoteLastSeq = seq;
+                    remoteCanvas.style.display = "block";
+                    remotePlaceholder.style.display = "none";
+                    remoteDrawn += 1;
+                    const drawNow = performance.now();
+                    const drawElapsed = drawNow - remoteDrawStart;
+                    if (drawElapsed >= 1000) {
+                        const drawFps = (remoteDrawn * 1000) / drawElapsed;
+                        viewerRenderEl.textContent = `${drawFps.toFixed(1)} fps`;
+                        void invoke("viewer_ui_report", { drawFps, rafHz: uiRafHz });
+                        remoteDrawn = 0;
+                        remoteDrawStart = drawNow;
+                    }
+                    consumed = true;
+                }
+            }
+        }
+        else if (response.ok && seq !== remoteLastSeq) {
             const bitmap = await createImageBitmap(await response.blob());
             if (remoteRunning && gen === remoteGeneration) {
                 if (remoteCanvas.width !== bitmap.width || remoteCanvas.height !== bitmap.height) {
@@ -654,6 +765,7 @@ function startRemotePump() {
     remoteRunning = true;
     remoteGeneration += 1;
     remoteLastSeq = 0;
+    remoteFormat = "jpeg";
     remoteDrawn = 0;
     remoteDrawStart = performance.now();
     viewerRenderEl.textContent = "–";
@@ -664,6 +776,58 @@ function startRemotePump() {
 let lastViewerState = "";
 let lastViewer = null;
 let viewerConnecting = false;
+let videoRectRaf = 0;
+let lastVideoRectKey = "";
+function scheduleVideoRect() {
+    if (videoRectRaf !== 0) {
+        return;
+    }
+    videoRectRaf = window.requestAnimationFrame(() => {
+        videoRectRaf = 0;
+        void reportVideoRect();
+    });
+}
+/// Windows renders H.264 in an external D3D11 child surface; Linux (when the
+/// GPU presenter initialises) renders it in a GTK/GL overlay. Both cover the
+/// canvas, so the canvas is hidden and its rect is reported to the backend.
+/// When the renderer backend says "canvas", H.264 stays in the WebView.
+function usesExternalPlane(snapshot) {
+    return (snapshot.running &&
+        snapshot.native_video &&
+        snapshot.renderer_backend.length > 0 &&
+        !/canvas/i.test(snapshot.renderer_backend));
+}
+async function reportVideoRect() {
+    const snapshot = lastViewer;
+    // A native H.264 session may be handed to an external plane as soon as it
+    // connects, so the rect must flow before the backend string arrives.
+    const active = snapshot !== null && snapshot.state === "connected" && snapshot.native_video;
+    const rect = remoteCanvas.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const payload = active
+        ? {
+            x: Math.round(rect.left * dpr),
+            y: Math.round(rect.top * dpr),
+            width: Math.round(rect.width * dpr),
+            height: Math.round(rect.height * dpr),
+        }
+        : { x: 0, y: 0, width: 0, height: 0 };
+    const key = `${payload.x},${payload.y},${payload.width},${payload.height}`;
+    if (key === lastVideoRectKey) {
+        return;
+    }
+    lastVideoRectKey = key;
+    try {
+        await invoke("viewer_video_rect", payload);
+    }
+    catch {
+        // Session may have ended between the rect change and the invoke.
+        lastVideoRectKey = "";
+    }
+}
+window.addEventListener("resize", scheduleVideoRect);
+document.addEventListener("fullscreenchange", scheduleVideoRect);
+new ResizeObserver(scheduleVideoRect).observe(remoteCanvas);
 function renderViewer(snapshot) {
     lastViewer = snapshot;
     if (snapshot.running) {
@@ -689,6 +853,24 @@ function renderViewer(snapshot) {
     setText(viewerTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
     setText(viewerAudioFramesEl, String(snapshot.audio_frames));
     setText(viewerAudioBufEl, snapshot.audio_active ? `${snapshot.audio_buf_ms.toFixed(0)} ms` : "off");
+    const nativePlane = snapshot.running && snapshot.native_video;
+    const externalPlane = usesExternalPlane(snapshot);
+    setText(viewerCodecEl, snapshot.running ? codecLabel(snapshot.video_codec) : "–");
+    setText(viewerDecoderEl, nativePlane ? snapshot.decoder_backend : snapshot.running ? "canvas (JPEG)" : "–");
+    setText(viewerRendererBackendEl, nativePlane ? snapshot.renderer_backend : snapshot.running ? "2D canvas" : "–");
+    setText(viewerDecodedEl, nativePlane ? String(snapshot.decoded_frames) : "–");
+    setText(viewerPresentedFpsEl, nativePlane && snapshot.presented_fps > 0 ? `${snapshot.presented_fps.toFixed(1)} fps` : "–");
+    setText(viewerDroppedEl, nativePlane ? String(snapshot.dropped_frames) : "–");
+    setText(viewerDecodeMsEl, nativePlane && snapshot.decode_ms > 0 ? `${snapshot.decode_ms.toFixed(2)} ms` : "–");
+    setText(viewerPresentMsEl, nativePlane && snapshot.present_ms > 0 ? `${snapshot.present_ms.toFixed(2)} ms` : "–");
+    setText(viewerG2cEl, nativePlane ? formatBytes(snapshot.gpu_to_cpu_bytes) : "–");
+    setText(viewerC2gEl, nativePlane ? formatBytes(snapshot.cpu_to_gpu_bytes) : "–");
+    setText(viewerG2gEl, nativePlane ? formatBytes(snapshot.gpu_to_gpu_bytes) : "–");
+    setText(viewerCpuCopyEl, nativePlane ? formatBytes(snapshot.cpu_copy_bytes) : "–");
+    setText(viewerStageZEl, snapshot.running ? snapshot.stage_z : "–");
+    setText(viewerFallbackEl, snapshot.running ? (snapshot.fallback_reason ?? "none") : "–");
+    remoteCanvas.style.opacity = externalPlane ? "0" : "";
+    scheduleVideoRect();
     if (snapshot.running) {
         const quality = snapshot.quality !== null ? `q${snapshot.quality}` : "q–";
         const rtt = snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–";

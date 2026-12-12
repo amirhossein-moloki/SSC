@@ -398,6 +398,25 @@
 - [ ] M9-T4 Linux PipeWire ScreenCast portal capture (DMA-BUF) — research spike
   - Deps: M8 gate. Acceptance: portal handshake + DMA-BUF frame on at least one compositor, or
     a documented "not feasible in v1.1" decision with evidence.
+  - 2026-12-11: portal handshake + real BGRA frames verified through KDE ScreenCast on this
+    machine (5×1920x1080 PNG, node 89, DP-2) with upstream `pipewire 0.10.1` (ADR-028
+    Proposed). Frames are read via the PipeWire buffer, **not** imported as DMA-BUF, so the
+    DMA-BUF half of this item stays open. Evening run confirmed the runtime buffer type:
+    `DataType::MemFd`, maxsize = chunk = 8,294,400 B (CPU-visible shared memory); no
+    SPA buffer-param negotiation for DMA-BUF modifiers exists yet. Evidence:
+    `LINUX_VALIDATION_REPORT.md` §3,
+    `~/ssc-runs/2026-12-11/`.
+  - 2026-12-12: DMA-BUF request implemented behind `SSC_CAPTURE_DMABUF=1`: format pod with
+    linear `VideoModifier` and a `SPA_PARAM_BUFFERS` pod defaulting to `SPA_DATA_DmaBuf` with
+    MemFd/MemPtr fallback advertised; the process callback logs the granted fd/modifier once.
+    Result on KWin 6.8.3 + PipeWire 1.6.12: two runs (pod correction; fallback flags) both
+    produced ~823 repeated `negotiated VideoFormat` lines and **zero** buffers, ending
+    `Backend("capture stream produced no frames for 3 s")` — KWin does not allocate a
+    DMA-BUF for this request. The default MemFd path is unaffected (regression run 64 frames/
+    8.1 s, NVENC `upload=1 readback=0`). **BLOCKED** (compositor behavior; 2 fix attempts,
+    ADR-compatible evidence recorded). Logs: `~/ssc-runs/2026-12-12/linux-media-capture-
+    dmabuf{2,3}.log`, `...-regress.log`. DMA-BUF→NVENC import was therefore not attempted
+    (no buffer was ever granted); see `HARDWARE_ACCELERATION_REPORT.md` §3.
 - [ ] M9-T5 Linux X11 capture + VA-API encode/decode (T1)
   - Deps: M8-T5 (VA-API backend). Acceptance: measured T1 (one upload, zero readback); vendor
     matrix recorded (Mesa/NVIDIA proprietary).
@@ -423,6 +442,13 @@
     shipped codec set.
 - [ ] M9-T12 Packaged smoke per OS (accelerated and `SSC_FORCE_SOFTWARE=1`)
   - Deps: all above. Acceptance: install → session → uninstall, both modes, per OS.
+- [ ] M9-T13 Linux real-capture stall detection + recovery
+  - 2026-12-11 observation: real capture stalled silently at 2m43s of a 5-minute 60 fps run
+    (no error logged, processes healthy, queues empty, RSS flat); the session never resumed.
+    Acceptance: host detects zero produced frames for N seconds, surfaces a readable state, and
+    re-establishes capture (or ends the session) without a reconnect storm; proven by a 5-minute
+    real-capture run. Evidence log must show detection + recovery timestamps. See
+    `LINUX_VALIDATION_REPORT.md` §6.
 
 
 ## M10 — Settings system (implemented 2026-12-06)
@@ -488,28 +514,81 @@
 
 ## M12 — GPU-first in-app video pipeline (ADR-026/027, directive 2026-12-11)
 
-- [ ] M12-T1 Protocol: `VideoFrameV2` (MsgType 18, codec-tagged `payload`), encode/decode,
+- [x] M12-T1 Protocol: `VideoFrameV2` (MsgType 18, codec-tagged `payload`), encode/decode,
       golden fixture, round-trip + adversarial tests; ARCHITECTURE §4 + SPEC §12 updated.
-- [ ] M12-T2 Host negotiation in the app: `MediaCaps` exchange after auth, `MediaSelect`
+- [x] M12-T2 Host negotiation in the app *(verified live on Linux 2026-12-12: `media negotiated reason=H.264 Main/Nv12 path HW→SW` → `MediaSelect` h264; JPEG-only when caps decline)*: `MediaCaps` exchange after auth, `MediaSelect`
       applied, `FEATURE_H264_WIRE` set only when the encoder probe succeeds, `MediaSwitch`
       send/ack path; JPEG-only behavior unchanged when HW absent.
-- [ ] M12-T3 Host accelerated path: DXGI `DesktopDuplicator` → NVENC ARGB texture encode
+- [ ] M12-T3 Host accelerated path *(code in tree; compiles in Linux harness without Windows cfg; Windows run pending)*: DXGI `DesktopDuplicator` → NVENC ARGB texture encode
       worker (bounded queues, drop-oldest, keyframe on join), counters (readback/upload/gpu/
       cpu bytes), fallback to WGC+JPEG on any failure; forced-failure switches.
-- [ ] M12-T4 `ssc-media-hw` decoder: Media Foundation H.264 MFT + DXGI device manager → NV12
-      D3D11 texture output (+ CPU BGRA path for tools/tests); probe extends to a real decode.
-- [ ] M12-T5 `ssc-render`: D3D11 flip-model swap chain + `ID3D11VideoProcessor` NV12→RGB on a
+- [ ] M12-T4 `ssc-media-hw` decoder *(Implemented 2026-12-11: hardware MFT enumeration/activation, DXGI device manager, NV12 texture output, CPU-buffer rejection, reset; Windows type-checked — not linked/run)*: Media Foundation H.264 MFT + DXGI device manager → NV12
+      D3D11 texture output; probe extends to a real decode. **Real hardware: Blocked (no Windows host).**
+- [ ] M12-T5 `ssc-render` *(Implemented 2026-12-11: flip-discard swap chain, click-through child HWND, VideoProcessor NV12→BGRA, fit_contain letterbox, resize, device-loss mapping; Windows type-checked; Linux unit tests for geometry)*: D3D11 flip-model swap chain + `ID3D11VideoProcessor` NV12→RGB on a
       child window (hit-test transparent to the WebView), resize/aspect/vsync/frame pacing,
-      fullscreen; safe public API per ADR-021 discipline.
-- [ ] M12-T6 Viewer wiring: decode→render thread, `MediaSwitchAck` validation, canvas fallback
-      for JPEG selection, decoder/renderer loss demotion; JS: activate native plane on H.264.
-- [ ] M12-T7 Telemetry: per-stage Z0–Z3 + copy counters through tracing + stats UI rows;
+      fullscreen; safe public API per ADR-021 discipline. **VideoProcessor render unverified.**
+- [ ] M12-T6 Viewer wiring *(Implemented 2026-12-11: dedicated decode thread with depth-8 queue + IDR drop policy, native plane + rect reporting, failure→JPEG reconnect; `media_decode`/`media_view` Windows type-check + unit tests, viewing/main not compiled for Windows)*: decode→render thread, `MediaSwitchAck` validation, canvas fallback
+      for JPEG selection, decoder/renderer loss demotion; JS: activate native plane on H.264. **In-app Windows session unverified.**
+- [ ] M12-T7 Telemetry *(stats UI rows for both roles added and `main.js` rebuilt with tsc; 2026-12-12: Linux CLI host counters `upload=1 readback=0` (T1/Z2); app `SSC_STATUS_FILE` extended to 4 lines and validated live on Linux — `host-media` (codec/backend/stage_z/counters) and `viewer-media` (decoder/renderer/decoded/dropped/decode_ms/present_ms/counters) measured during real H.264 sessions; Windows/live-H.264 app rows still unverified)*: per-stage Z0–Z3 + copy counters through tracing + stats UI rows;
       capabilities panel reflects the real runtime path only (AGENTS §13).
-- [ ] M12-T8 Verification: unit + integration tests green; real-machine matrix 1080p30/60,
+- [ ] M12-T8 Verification *(partial 2026-12-12: Linux app H.264 run 6m21s + telemetry run —
+      negotiation, Z2 host counters, decode 3.8–7.3 ms, 0.25 drops/s queue pressure, RSS
+      flat; JPEG fallback preserved; gates green 135 passed/0 failed/3 ignored)*: unit + integration tests green; real-machine matrix 1080p30/60,
       CPU-only, NVIDIA (AMD/Intel/macOS/Linux recorded UNVERIFIED); frame-count identity
       capture→encode→send→recv→decode→render; ≥60 s release evidence for tier claims;
       reports `ZERO_COPY_IMPLEMENTATION.md`, `GPU_VALIDATION.md`, `FPS_60_VALIDATION.md`.
-- [ ] M12-T9 Docs sync: SPEC/ARCHITECTURE/TESTING/README/PROGRESS + honest settings rows.
+      **Windows rows remain BLOCKED (no Windows machine/toolchain; `ring` cannot cross-build
+      without MSVC); no second physical machine. Nothing fabricated.**
+- [ ] M12-T9 Docs sync *(done 2026-12-11: SPEC §12.5/§12.7, ARCHITECTURE §13, TESTING §9,
+      README, ROADMAP, PROGRESS, this file, implementation/validation reports)*: SPEC/ARCHITECTURE/TESTING/README/PROGRESS + honest settings rows.
+- [x] M12-T10 Linux app H.264 end-to-end *(ADR-029; verified 2026-12-12)*: the real app
+      negotiates H.264 (host NVENC probe → `MediaSelect`), streams over the existing
+      TLS/TCP session, and the viewer decodes with `openh264` and presents on the WebView
+      canvas. Evidence: 6m21s run (host Z2/T1, 105.8 MB/s counted upload, 29.87 fps
+      encode; viewer Z3, rx 29.86 fps, p50 10.44 ms; 0 reconnects) and telemetry run
+      (`viewer-media` decode_ms 3.8–7.3, 102 drops/6.8 min queue pressure, RSS flat). Logs
+      `out/linux-e2e-2026-12-12/`. Windows hardware decode/render remains M12-T4/T5,
+      unverified on real Windows.
+
+## M13 — Phase Next: hardware decode, GPU rendering, copy audit (directive 2026-12-12)
+
+- [x] M13-T1 Linux NVDEC decoder (ADR-030): CUVID parser via vendored nv-codec-headers, one
+      NV12 readback per displayed picture, probe-gated, safe wrapper inside ADR-021. Verified:
+      crate loopback 120/120 pictures (1280×720, ~1.13 ms p95), app decode thread 90/90
+      (640×360, `gpu_to_cpu_bytes = 31,104,000 B`). Real-capture app session blocked by portal.
+- [x] M13-T2 Decoder backend selection and visibility: NVDEC → OpenH264 with one-way demotion
+      + IDR resync; `SSC_FORCE_NO_HW_DECODE` / `SSC_FORCE_NO_NVDEC`; backend and `stage_z`
+      in `ViewerSnapshot`, status file and logs; app-level forced-demotion test green.
+- [x] M13-T3 Linux GPU-native presentation (ADR-031): `GtkGLArea` overlay on the Tauri window
+      (input pass-through) + CUDA↔GL interop presenter (`native/ssc_gl_presenter.c`, all FFI
+      inside `ssc-media-hw`); decode thread maps the NVDEC surface and hands it to the GTK main
+      loop (mutex slot + bounded ack, one frame in flight, stale frames replaced); Y/UV copied
+      device→device into GL-registered arrays and drawn with a BT.709 NV12 shader. 64×48 colour
+      self-test through the real interop gates activation; init/present failure demotes to the
+      readback/canvas path, NVDEC runtime failure to OpenH264. `SSC_FORCE_NO_GPU_PRESENT=1`
+      forces the canvas leg. Verified in the app-level synthetic smoke (production decode
+      thread + overlay, NVENC frames — presentation stage only): 640×360 debug 180/180 @ 30.0
+      fps, 0 drops, `g2c=0`, `cpu_copy=0`, `g2g=62,208,000 B`, **Z1**; 1920×1080 release
+      5-minute run recorded in PROGRESS (2026-12-12). Fallback runs: GPU-off → Z2,
+      software decode → Z3. A real Host→Viewer capture session is still blocked under M13-T6.
+- [x] M13-T4 Host copy reduction (partial, measured): one reused NV12 buffer per session
+      (`bgra_to_nv12_into`), parallel BGRA→NV12 / NV12→RGBA (1080p: 1.26 ms / 1.72 ms on
+      8 workers). DMA-BUF stays BLOCKED (KWin refuses; not retried).
+- [x] M13-T5 Windows audit + fixes (IMPLEMENTED — NOT VERIFIED ON REAL WINDOWS): MSVC-target
+      `cargo check` exposed and fixed `SurfaceFrame` ManuallyDrop errors (target had never
+      compiled); shared device now `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` + multithread-protected;
+      `H264Decoder` COM interfaces released before `CoUninitialize`; texture path reviewed
+      (register→encode→lock→unregister, no pixel readback). G1–G8 still unrun (no Windows).
+- [ ] M13-T6 Real Linux validation ≥5 min with NVDEC (+ GPU presenter): **BLOCKED** — KDE
+      ScreenCast consent not answered (run3/run4 NO-STREAM, `ScreenCast Start: no response`).
+      Resume: `sh out/gpu-present/run_real_session.sh 300` + accept the dialog; then verify
+      `decoder_backend=NVIDIA NVDEC`, `renderer_backend=OpenGL …`, `stage_z=Z1 (GPU→GPU only)`,
+      fps/drops/latency and copy counters. Historical 6m21s/6m47s H.264 runs (OpenH264
+      viewer) remain the last verified real sessions.
+- [x] M13-T7 Zero-copy classification + docs: ADR-030, ARCHITECTURE §10 budget row, TESTING
+      §9.3 Linux NVDEC row + Windows audit note, ZERO_COPY_VALIDATION_REPORT §2c/§6/§7/§8,
+      HARDWARE_ACCELERATION_REPORT §1/§2.4/§4/§7/§8, LINUX_VALIDATION_REPORT §1/§6/§7/§8/§9,
+      WINDOWS_VERIFICATION_PLAN §9, PROGRESS snapshot. No Z0/Z1 claim anywhere.
 
 ## Post-M9 backlog (do not start without a milestone + ADR)
 

@@ -65,35 +65,59 @@ session is authenticated, and every teardown path releases all held keys/buttons
 - Any host/viewer combination may be mixed: NVIDIA, AMD, Intel, integrated GPU,
   or no GPU, in either role. Nothing requires both machines to match vendors,
   codecs, or rendering APIs.
-- The v1.1 negotiation schema (developer tooling today) exchanges role-specific
-  capabilities — codecs, H.264 profiles, pixel formats, fps, resolution, audio,
-  hardware encode/decode, feature versions — and picks the intersection. Any
-  missing or incompatible capability demotes that leg to JPEG; it never fails
-  the connection. See `SPEC.md` §12.9 and `TESTING.md` §10.
-- Honest status: this build has **no H.264 wire transport yet**, so the
-  negotiation advertises no H.264 transport feature and every live session
-  selects JPEG with a recorded reason. Hardware encode/decode probes are
-  developer evidence only (`ssc-cli media-probe`), not a product promise.
+- The v1.1 negotiation schema (now used by the app handshake on both roles)
+  exchanges role-specific capabilities — codecs, H.264 profiles, pixel formats,
+  fps, resolution, audio, hardware encode/decode, feature versions — and picks
+  the intersection. Any missing or incompatible capability demotes that leg to
+  JPEG; it never fails the connection. See `SPEC.md` §12.9 and `TESTING.md` §10.
+- Honest status: the app host advertises an H.264 wire capability **only when
+  the runtime NVENC probe succeeds at the session size**. The app viewer now
+  carries a Media Foundation H.264 hardware-decoder + D3D11 GPU-presenter path
+  (`ssc-render`), but advertises H.264 **only when both probes succeed at
+  session start** — on Linux, macOS, or a machine without an activatable
+  hardware decoder MFT and VideoProcessor, it advertises JPEG only and the
+  session demotes with a recorded reason. The Windows path was
+  **type-checked, not built or run** in this session, so no session in this
+  tree is claimed to have decoded or rendered H.264 on real hardware.
+  Hardware encode/decode probes remain developer evidence only
+  (`ssc-cli media-probe`), not a product promise.
 - Developer checks: `cargo run -p ssc-cli -- media-matrix` runs the four
   HW/CPU-only combinations over loopback TLS; add `--no-hw` / `--no-decode`
   (or `SSC_FORCE_NO_HW=1` / `SSC_FORCE_NO_DECODE=1`) to simulate CPU-only
   endpoints. These are capability-path tests, not physical GPU validation.
 
-## Roadmap — hardware media (v1.1, not shipped)
+## Roadmap — hardware media (v1.1, partially landed)
 
-v1.0 encodes each frame as JPEG in software and sends it over TLS/TCP. A planned v1.1 track
-(hardware-first H.264 encode/decode, GPU-resident capture/encode, GPU rendering, secured
-datagram media transport, A/V presentation clock) is **designed and documented but not
-implemented or verified** — see `SPEC.md` §12 and `ARCHITECTURE.md` §13. Do not expect
-hardware acceleration, zero-copy tiers, or lower bandwidth from this build. No "zero-copy" or
-hardware-acceleration claim is made anywhere until a measurement exists in `PROGRESS.md`.
+v1.0 encodes each frame as JPEG in software and sends it over TLS/TCP. The v1.1 track is
+tracked in `SPEC.md` §12 and `ARCHITECTURE.md` §13. What has actually landed and been built:
+
+- **Negotiation (implemented):** schema v3 `MediaCaps`/`MediaSelect`/`MediaSwitch` in
+  `ssc-core`, exchanged in the app handshake by both roles, demotion-only reselection, and
+  a 2 s fallback when the peer stays silent. Exercised by unit tests and the loopback
+  `ssc-cli media-matrix`.
+- **H.264 carriage (implemented, ADR-026):** when the host's NVENC probe succeeds, the
+  host captures via DXGI Desktop Duplication, encodes H.264, and sends access units as
+  protocol id 18 `VideoFrameV2` **over the same TLS/TCP connection** — there is still no
+  QUIC/datagram media transport. `SSC_FORCE_NO_HW=1` / `SSC_FORCE_NO_ZC=1` demote to JPEG.
+- **Viewer decode/render (implemented in source, 2026-12-11):** Media Foundation hardware
+  H.264 MFT → NV12 D3D11 texture → `ID3D11VideoProcessor` into a flip-model swap chain on a
+  click-through child window (`ssc-render`), with a depth-bounded decode queue, IDR
+  resynchronisation and automatic JPEG-only reconnect on any decode/present failure. The
+  Windows-only code is type-checked for `x86_64-pc-windows-msvc`, but **no Windows build,
+  session, or copy measurement exists yet**; the viewer advertises H.264 only when its
+  runtime probes pass.
+
+Not implemented or verified: a linked Windows build of the app, any real hardware
+decode/render run, QUIC/datagram media, A/V presentation clock. Do not expect lower bandwidth
+from this build. No "zero-copy" or hardware-acceleration claim is made anywhere until a
+measurement exists in `PROGRESS.md` (copy counters and Z grades are defined in ADR-027).
 H.264 distribution is additionally gated on a licensing decision (ADR-022).
 
-Development status: an NVENC H.264 **encode probe** (`ssc-cli media-probe`) and NVENC session
-open/encode were verified on one RTX 3050 machine (see `PROGRESS.md`). The heterogeneous
-capability negotiation and mid-session reselection are implemented in `ssc-core`/`ssc-net`
-and exercised by tests plus a loopback matrix, but this is developer tooling only — the app
-still streams JPEG and contains no H.264 distribution path.
+Development status: an NVENC H.264 **encode probe** (`ssc-cli media-probe`) and a host-side
+NVENC encode→record run were verified on one RTX 3050 machine (see `PROGRESS.md` and
+`GPU_VALIDATION.md`); there is no recorded end-to-end GPU-validation run with a decoding
+viewer, and no Windows-side build of the app has been exercised from this repository
+(Linux CI host).
 
 ## Build from source
 

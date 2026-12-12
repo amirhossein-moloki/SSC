@@ -145,11 +145,12 @@ A task is done only when:
 4. `TASKS.md` box checked, `PROGRESS.md` updated (what, when, evidence link).
 5. No Accepted ADR violated; if conflict found, a Proposed ADR is opened instead.
 
-## 9. Media v2 benchmark suite (planned — gates M8/M9)
+## 9. Media v2 benchmark suite (partially implemented — gates M8/M9/M12)
 
-> Nothing here exists yet. It is the measurement contract for SPEC §12 and ADR-017…ADR-023.
-> A media task cannot be ticked without a recorded run from a **release** build, on a named
-> machine, with the build profile and commit stated.
+> The measurement contract for SPEC §12 and ADR-017…ADR-023 is below. Host-side counters and
+> the CLI media tools exist; the viewer-side counters exist in code but have **no recorded run**
+> (see §9.3). A media task cannot be ticked without a recorded run from a **release** build, on
+> a named machine, with the build profile and commit stated.
 
 ### 9.1 Metrics and sources
 
@@ -191,6 +192,68 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
   accepted evidence.
 - Current Windows NVENC path (CPU NV12 input, M8 partial): `ssc-cli media-probe` prints
   `copies/frame : upload=1 readback=0` — Tier **T0**, not a T1 claim.
+- In-app counters (ADR-027, 2026-12-11): the host session aggregates the four byte counters per
+  1 s and derives `stage_z` (`unmeasured`/`Z0`/`Z1`/`Z2`; `Z3 (JPEG)` on the CPU path). They are
+  exposed in `HostSnapshot` and one `tracing` line per second. **No in-app tier/grade claim is
+  permitted** until a ≥60 s release run on named hardware shows the counters at the claimed
+  value; the JPEG path is `Z3` by definition and proves nothing about the accelerated leg.
+- Viewer-side grade (implemented 2026-12-11, **unmeasured**): the native decode→present thread
+  counts decoded/presented/dropped frames, last decode/present time, presented fps and the four
+  byte counters; `NativeVideoStats::snapshot()` derives the grade from those counters only —
+  `unmeasured` until a frame is presented, `Z1 (GPU→GPU only)` when only the VideoProcessor
+  blit copied bytes, `Z0` when all four counters are zero, otherwise `Z2`. The counters are
+  exposed in `ViewerSnapshot` and rendered in the stats panel. No viewer Z row may be shown as
+  measured until a ≥60 s release run on Windows exists; `Z3 (JPEG)` is the canvas path.
+- Linux viewer leg (ADR-029, implemented 2026-12-12): software decode (`openh264`) → RGBA frame
+  slot → `ssc://remote` (`X-Frame-Format: rgba`) → canvas. The pipeline is `cpu_only`, so the
+  grade is `Z3 (CPU decode + RGBA IPC)` by construction; `cpu_copy_bytes` counts the decoder's
+  RGBA write plus one served copy per delivered frame (the `?seq=` gate avoids cloning unchanged
+  frames). Decode/present times are `NativeVideoStats::snapshot()` values and appear in
+  `ViewerSnapshot.decode_ms/present_ms`.
+- Linux hardware leg (ADR-030, implemented 2026-12-12): NVDEC via the CUVID parser; the viewer
+  opens NVDEC first and demotes to `openh264` once on a runtime error (with IDR resync).
+  `gpu_to_cpu_bytes` counts exactly one NV12 readback per displayed picture
+  (`cuMemcpy2D_v2` Y + UV into pinned staging); `cpu_copy_bytes` counts the parallel NV12→RGBA
+  conversion written into the frame slot. The grade is therefore `Z2 (GPU↔CPU transfers)` when
+  frames are presented, and stays `unmeasured` before the first frame — a zero counter on the
+  software/JPEG leg proves nothing about NVDEC. `SSC_FORCE_NO_HW_DECODE=1` (or
+  `SSC_FORCE_NO_NVDEC=1`) forces `openh264` so both legs stay testable. H.264 is advertised
+  with `hw_decode=true` only when `probe_h264_nvdec()` decodes the fixture (96×64, split AUs +
+  ENDOFSTREAM flush). Evidence in code: `crates/ssc-media-hw/tests/nvdec.rs` (ignored,
+  GPU machine), the app-level ignored test
+  `media_decode::linux_impl::pipeline_tests::pipeline_prefers_nvdec_and_demotes_to_openh264_when_forced`
+  (90/90 frames per leg; NVDEC leg `g2c = 31,104,000 B` at 640×360 = 90 × 345,600 B, measured
+  2026-12-12 on i5-11400/RTX 3050), and the `ssc-cli bench` records in PROGRESS.
+- Linux GPU presentation (ADR-031, implemented 2026-12-12): when the `GtkGLArea`/CUDA-interop
+  presenter is active, each decoded surface is copied device→device into GL-registered arrays
+  (`gpu_to_gpu_bytes`) and rendered by a BT.709 NV12 shader; nothing is read back to the CPU.
+  The grade is `Z1 (GPU→GPU only)` only when `presented_frames > 0` **and** `gpu_to_cpu_bytes`,
+  `cpu_to_gpu_bytes` and `cpu_copy_bytes` are all zero for the run. The presenter must first
+  pass a 64×48 colour self-test through the real interop path against a CPU BT.709 reference
+  (`max_diff ≤ 2`); a failed self-test demotes before any frame is shown and is never counted as
+  presented. `SSC_FORCE_NO_GPU_PRESENT=1` forces the canvas readback path (`Z2`) and
+  `SSC_FORCE_NO_HW_DECODE=1` the OpenH264 path (`Z3`), so all three grades stay demonstrable.
+  `SSC_GPU_SMOKE=<json>` + `SSC_GPU_SMOKE_SECONDS/W/H` run the production decode thread +
+  overlay against NVENC-generated frames: this is **presentation-stage evidence only** (no
+  capture, no portal) and must never be quoted as a capture or end-to-end session result.
+- `SSC_STATUS_FILE=<path>` (or `diagnostics.status_writer`) mirrors both snapshots to a text file
+  every 500 ms. Lines 1–2 are the legacy host/viewer state; lines 3–4 (`host-media`,
+  `viewer-media`) carry `video_codec`, `stage_z`, encoder/decoder/renderer backends, copy
+  counters, `decode_ms`, `present_ms` and dropped/decoded frames. The UI reports its canvas draw
+  rate and rAF cadence through `viewer_ui_report`, which feeds the viewer `ui_draw_fps` /
+  `ui_raf_hz` fields of the per-second bench line. Both are measurements, not capability
+  claims.
+- Windows check status (2026-12-12): `ssc-media-hw`, `ssc-render`, `ssc-core` and `ssc-capture`
+  type-check for `x86_64-pc-windows-msvc` with `SSC_SKIP_NATIVE=1 cargo check`; the NVENC C
+  shim is intentionally not compiled in that mode, so this is not a linkable build and proves no
+  runtime behavior. A full-workspace cross-check from Linux is **impossible** because `ring`
+  (rustls) and `audiopus_sys` compile C for the target and need a real MSVC toolchain — the
+  documented Windows gate is the MSVC/Windows SDK command set in
+  `WINDOWS_VERIFICATION_PLAN.md`, run on a Windows machine. The 2026-12-12 audit fixed three
+  Windows-only defects that this check exposed: `SurfaceFrame` `ManuallyDrop` construction and
+  release, missing `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` + `SetMultithreadProtected` on the shared
+  device, and the `H264Decoder` COM guard dropping before its MFT interfaces. See
+  `WINDOWS_VERIFICATION_PLAN.md` for the G1–G8 checklist.
 - Hardware test commands (GPU machine only):
   `cargo test -p ssc-media-hw -- --include-ignored` (session init + 1-frame encode),
   `ssc-cli media-probe --width 1920 --height 1080 --frames 120 --dump out/media/probe.h264`,
@@ -210,6 +273,8 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 |---|---|---|
 | Encoder init failure | env/CLI force-fail each vendor | next tier selected, one notice, session alive |
 | Decoder init failure | same on viewer | codec renegotiation or host JPEG fallback |
+| Viewer probe failure (M12) | `SSC_FORCE_NO_DECODE=1` or no HW MFT | H.264 is not advertised; selection is JPEG with a reason; no crash |
+| Native present failure (M12) | kill device / force renderer init failure on the viewer | session drops, reconnects JPEG-only, `fallback_reason` names the failure |
 | Driver reset | disable/re-enable device mid-session (manual) | re-init or software fallback, session survives |
 | No HW at all | force software | SW H.264/JPEG path meets its own latency class |
 | Capability mismatch (v2) | `serve --media-h264` with/without `SSC_FORCE_NO_HW=1` + `connect --media-h264` | intersection selected; no shared codec → JPEG with reason, session alive |

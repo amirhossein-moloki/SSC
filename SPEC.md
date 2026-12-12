@@ -260,14 +260,33 @@ is not claimed anywhere.
 ### 12.5 Decoding and rendering
 
 - Hardware decode when negotiated (D3D11VA / VideoToolbox / VA-API); software otherwise.
-- Video plane rendered by a GPU surface (wgpu with per-OS interop; native swap chain fallback);
-  WebView retains UI only.
-- The renderer presents on arrival (JPEG) or on the presentation clock (v1.1 scheduler, ADR-023).
+  **As built (2026-12-12):** Linux viewers decode with NVDEC (CUVID, probe-gated) and demote
+  once to `openh264` on a runtime error; when NVDEC is unavailable the software path draws
+  RGBA frames on a canvas fed by `ssc://remote` (CPU-only, stage `Z3`, `hw_decode=false`).
+  Windows keeps the hardware path below.
+- Video plane rendered by a GPU surface; the WebView retains UI only. **As built (2026-12-11):**
+  Windows uses a Media Foundation hardware H.264 MFT (NV12 `ID3D11Texture2D` output, DXGI device
+  manager) and an `ID3D11VideoProcessor` blit into a flip-model swap chain on a click-through
+  child HWND (`ssc-render`). **As built (2026-12-12, Linux):** NVDEC surfaces are presented by a
+  `GtkGLArea` overlay through CUDA↔GL interop (device→device NV12 copy + BT.709 shader, stage
+  `Z1` when measured; ADR-031), with the canvas as the automatic demotion. The wgpu surface in
+  ARCHITECTURE §13.4 remains the cross-platform target; macOS has no GPU adapter yet.
+- A viewer advertises H.264 only when a real decode→present backend exists and passes its probe
+  (hardware MFT enumeration/activation **and** a VideoProcessor probe). Until then its
+  `MediaCaps` are JPEG-only, so negotiation demotes the session with a reason instead of
+  promising a stream the viewer cannot render (AGENTS §12.1/§13.3).
+- A decode or present failure mid-session never shows garbage: the viewer stops the native
+  plane, records the reason, and reconnects advertising JPEG-only caps (the protocol has no
+  viewer→host reselect message; this keeps ADR-024's message set unchanged).
+- The renderer presents on arrival (JPEG) or on each decoded frame's arrival order (H.264,
+  ADR-026); the audio-master presentation clock (ADR-023) is still target state.
 
 ### 12.6 Transport and synchronization
 
-- Control/input/auth stay on TLS 1.3 TCP; media moves to a QUIC/TLS 1.3 channel with datagram
-  video/audio (ADR-018). No plaintext mode, no unauthenticated media.
+- Control/input/auth stay on TLS 1.3 TCP. H.264 media currently rides the same authenticated
+  TLS/TCP session as `VideoFrameV2` (ADR-026); a QUIC/TLS 1.3 datagram channel (ADR-018) stays
+  Proposed and may only land if this path misses its latency/fps NFRs. No plaintext mode, no
+  unauthenticated media.
 - Viewer presentation clock is audio-master; target presentation offset ≤ 40 ms; stream skew
   remains reported as a separate metric.
 
@@ -282,7 +301,7 @@ is not claimed anywhere.
 | HW-5 | Encode latency (hardware) | p95 ≤ 8 ms | ✅ p95 5.87 ms (T1) / 6.71 ms (T0), 1080p30, RTX 3050, release, 2026-12-06 |
 | HW-6 | End-to-end p95 latency, two-machine wired LAN | ≤ 150 ms | Target (no second machine in this environment) |
 | HW-7 | Capture readback eliminated on Windows/macOS | Tier T1+ measured | ✅ Windows T1 measured (8301 frames, readback=0); macOS Target |
-| HW-8 | Decode→present copy eliminated where supported | Tier T2 measured | Target (decoder/renderer not implemented) |
+| HW-8 | Decode→present copy eliminated where supported | Tier T2 measured | 🟨 Windows decode→NV12 texture→VideoProcessor path Implemented + Windows type-checked; no measured run yet (2026-12-11) |
 | HW-9 | A/V presentation offset | ≤ 40 ms | Target (v1 stream skew measured; presentation clock not implemented) |
 | HW-10 | Fallback matrix: every failure row in ARCHITECTURE §13 produces a readable notice | works | 🟨 encode-init + capability-mismatch rows verified; driver-reset/hybrid rows manual, pending |
 
@@ -303,7 +322,7 @@ build profile, and simulated (mock/loopback) runs are labelled as such.
 | HX-2 | HW host ↔ CPU-only viewer, and CPU-only host ↔ HW viewer: same functionality as HX-1 | works | ✅ loopback TLS matrix; real 1080p JPEG frames from the local host |
 | HX-3 | Different GPU vendors interoperate on a mutually supported codec | works | 🟨 negotiation matrix simulated (NVIDIA/AMD/Intel) + JPEG fallback live; no second vendor GPU in this environment |
 | HX-4 | Missing encoder, missing decoder, failed HW init, or missing GPU never blocks the secure connection | works | ✅ `--no-hw`, `--no-decode`, `SSC_FORCE_NO_HW`, `SSC_FORCE_NO_DECODE`; session stays up on JPEG |
-| HX-5 | Advertised capabilities reflect what the build can actually do (no false H.264-on-wire claim) | works | ✅ `FEATURE_H264_WIRE` gate; live sessions negotiate JPEG until ADR-018 transport lands |
+| HX-5 | Advertised capabilities reflect what the build can actually do (no false H.264-on-wire claim) | works | 🟨 Host offers H.264 only after a real encoder probe; viewer offers it only when its hardware-decoder and renderer probes both pass (2026-12-11). Windows path type-checked, not run — no H.264 session has been observed, so live evidence remains JPEG |
 | HX-6 | Independent per-leg adaptation; drop fps/resolution before unbounded latency or buffering; no stale-frame growth | works | 🟨 v1 PerfAdjust (quality→fps floor 15) applies unchanged; per-leg H.264 adaptation awaits the wire codec |
 | HX-7 | Runtime encoder loss or device reset triggers a versioned, authenticated reselection; failure falls back to JPEG or ends with a readable notice | works | 🟨 `MediaSwitch`/`MediaSwitchAck` implemented + duplex tests; the JPEG-only build has no runtime codec state to lose |
 | HX-8 | Sustained CPU-only streaming is measured (fps, bitrate, latency, process CPU) without memory growth | measured | 🟨 1080p30 mock loopback, release: 22–26 fps, 33–38 Mbit/s, p95 ≈105 ms, 38 s CPU per 20 s wall (i5-11400, loaded dev machine); memory-growth soak pending |
