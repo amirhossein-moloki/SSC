@@ -101,6 +101,7 @@ int32_t ssc_nvenc_create(
     uint32_t height,
     uint32_t fps,
     uint32_t bitrate_kbps,
+    uint32_t rgb_input,
     SscNvencEncoder **out,
     char *err,
     uint32_t err_cap)
@@ -198,6 +199,25 @@ int32_t ssc_nvenc_create(
     cfg.encodeCodecConfig.h264Config.idrPeriod = cfg.gopLength;
     cfg.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
     cfg.encodeCodecConfig.h264Config.outputAUD = 1;
+
+    /* State the RGB->YUV matrix the session really produces, so the viewer's
+     * VideoProcessor converts with it. BGRA surfaces are converted by NVENC
+     * itself, measured to use BT.601 (SMPTE 170M); CPU-converted NV12 comes
+     * from nv12.rs, which is BT.709. Both 8-bit limited range. */
+    NV_ENC_CONFIG_H264_VUI_PARAMETERS *vui =
+        &cfg.encodeCodecConfig.h264Config.h264VUIParameters;
+    vui->videoSignalTypePresentFlag = 1;
+    vui->videoFullRangeFlag = 0;
+    vui->colourDescriptionPresentFlag = 1;
+    if (rgb_input) {
+        vui->colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_SMPTE170M;
+        vui->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE170M;
+        vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+    } else {
+        vui->colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        vui->transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        vui->colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    }
 
     NV_ENC_INITIALIZE_PARAMS ip;
     memset(&ip, 0, sizeof(ip));

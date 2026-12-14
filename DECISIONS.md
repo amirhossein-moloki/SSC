@@ -911,7 +911,74 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ---
 
-## Open decisions (summary, updated 2026-12-12)
+## ADR-032 — Windows viewer hardware H.264 decode via D3D11VA (NVDEC)
+
+- **Status:** Accepted (2026-12-13, Phase W1 "NVIDIA 120 FPS" mission). Implements the Windows
+  counterpart of ADR-030 without touching the protocol, TLS, pairing or the settings schema;
+  ADR-021 (FFI boundary, amended by ADR-026 §7) stays in force and this path adds no new
+  `unsafe` beyond the existing D3D11 FFI style.
+- **Context:** driver 610.88 registers no hardware H.264 *decoder MFT* on this machine, so the
+  viewer fell back to the Media Foundation **software** MFT and graded Z2 (one NV12 upload per
+  frame) at ~30 fps. The driver does report D3D11VA H.264 with NV12 output on the RTX 3050
+  (DXVA2_MODE_H264_E, VLD) — the operating system front end to the NVDEC fixed-function
+  engine. Using it required what the MFT path got for free: SPS/PPS/slice-header parsing, the
+  DXVA picture-parameter packing and the short-format slice-control layout.
+- **Decision:** decode H.264 on Windows with D3D11VA inside `ssc-media-hw`
+  (`platform/d3d11va.rs`, parser in `h264.rs`), feeding the same `ssc-render::D3d11Renderer`
+  (D3D11 VideoProcessor, flip-model swap chain) that the MFT path already used.
+  - **Supported subset, checked before submission:** frame pictures only (`frame_mbs_only`),
+    I and P slices, one non-redundant slice list. B/SP/SI slices, field coding, reference-list
+    modification, adaptive reference marking (MMCO), separate colour planes and scaling lists
+    are rejected as *unsupported slice features* — never guessed at. NVENC's own P streams set
+    `num_ref_idx_active_override_flag`, so the header parser reads the L0 override for P, the
+    L1 override only for B, and skips `pred_weight_table` exactly when the PPS asks for it.
+  - **Submission format:** the mandatory three-buffer set per picture — `DXVA_PicParams_H264`
+    (1040 B), an Annex-B buffer with 3-byte start codes padded to 128 B, and
+    `DXVA_Slice_H264_Short` entries for `ConfigBitstreamRaw = 2`. Decode targets a texture
+    array at macroblock-aligned size (1088 lines for 1080p); the renderer crops with the SPS
+    rectangle, so the viewer sees 1920×1080. `E_PENDING` is retried with a bounded backoff.
+  - **Fallback always (AGENTS §12.2):** the probe decides by actually decoding a fixture;
+    `SSC_FORCE_NO_HW_DECODE=1` or `SSC_FORCE_NO_D3D11VA=1` selects the MFT path (hardware MFT
+    when one exists, else the software MFT, still graded Z2). A decode or present failure
+    rebuilds the device/decoder/swap chain at most twice per session; after that the attempt
+    ends and the viewer demotes to the JPEG path on reconnect.
+  - **Failure reporting:** the first error wins — a `submit` racing the thread exit can no
+    longer overwrite the reason that actually stopped decoding.
+- **Alternatives considered:** MF hardware MFT (no such MFT on this driver — nothing to
+  enable); libavcodec/FFmpeg (dependency budget and licensing, ADR-010/022 — rejected);
+  decoding through CUVID on Windows (ADR-030's Linux shape; would need the NVIDIA Video Codec
+  SDK headers and a CUDA context — more moving parts than the OS decoder front end, rejected
+  for Windows where D3D11VA is the platform API).
+- **Performance implications (measured, this machine, RTX 3050, driver 610.88, release build):**
+  1080p60-class loopback run `out/w1/nv120-f` (2026-12-13): presented 116.0–116.5 fps for
+  150 s with `presented_fps` counted only on real presentations; decode p50 0.14–0.22 ms;
+  present p50 0.12–0.14 ms; capture→presented p50 2.6–2.9 ms, p99 ≤4.0 ms; host encode p50
+  2.06–2.41 ms; zero queue drops; viewer stage **Z1 (GPU→GPU only)**, `gpu_to_cpu_bytes = 0`.
+  The ceiling in that window is the desktop composition cadence (the bench’s animated window
+  is composed by DWM at ~117 fps), not the decoder.
+  Sustained runs (same build, unlocked session): `nv120-b2` 5 min — 134/134 samples ≥110 fps
+  (mean 116.1); `nv120-c3` 10 min — 268/268 samples ≥110 fps (mean 116.0, range
+  114.8–117.3), host arrivals 70,436, `queue_drops=0`, encode p50 2.34 ms, decode 0.148 ms,
+  present 0.129 ms, e2e p50 2.8 ms, `dropped_frames=6`, `gpu_to_gpu` ≈3.72 MiB per decoded
+  picture, all PCIe counters 0, zero reconnects.
+  Runs executed while the Windows session
+  was locked are capped by the OS at ~32 fps composition and are not used as performance
+  evidence (see the performance log and HARDWARE_ACCELERATION_REPORT §9.9).
+- **Security implications:** decode happens only on media that already passed TLS + pairing;
+  no new network surface, no telemetry, no pixel/key logging; the forced switches are local
+  env flags, not settings, and cannot enable plaintext.
+- **Dependency implications:** no new crate: the path uses the `windows` bindings already in
+  the `ssc-media-hw` budget row (ARCHITECTURE §10). No C shim was added on Windows.
+- **Cross-platform implications:** Windows only; Linux keeps ADR-030/031, macOS stays
+  out of scope, every other target keeps the JPEG path. No protocol change
+  (`protocol_version` unchanged; the wire stays Annex-B H.264 in `VideoFrameV2`).
+- **Migration strategy:** deleting the D3D11VA backend (or forcing the switches) restores the
+  previous MFT behaviour with no data or settings migration; the active backend, the stage
+  grade and the copy counters are published in the snapshot, the status file and the logs.
+
+---
+
+## Open decisions (summary, updated 2026-12-13)
 
 - **Accepted** and governing current code: ADR-004 (JPEG default), ADR-015 (WGC v1 capture),
   ADR-019 (Windows capture adapters, T1 measured), ADR-021 (FFI boundary, amended to cover
@@ -920,7 +987,9 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
   **ADR-029 (Linux viewer software H.264 decode via `openh264`, Z3)**, **ADR-030 (Linux
   viewer NVDEC decode via CUVID, Z2, with OpenH264 demotion)** and **ADR-031 (Linux viewer
   GPU-native presentation: GtkGLArea overlay + CUDA↔GL interop; Z1 measured in the synthetic
-  in-app smoke, real capture session still blocked on portal consent)**.
+  in-app smoke, real capture session still blocked on portal consent)** and **ADR-032 (Windows
+  viewer hardware H.264 decode via D3D11VA/NVDEC, Z1, with the MFT→software MFT→JPEG demotion
+  chain; measured 116 fps presented for 150 s on real hardware)**.
 - **Proposed** and still open: ADR-017 (as a formal record — its substance is now accepted
   policy via ADR-026 for the Windows/NVENC leg), ADR-018 (QUIC transport — no longer a gate
   for the H.264 wire), ADR-020 (wgpu render plane — superseded on Windows by ADR-026 §6;

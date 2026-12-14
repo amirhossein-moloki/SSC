@@ -1,0 +1,19 @@
+[package]
+name = "tdr-hog"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Developer test harness, intentionally outside the product workspace: it is
+# never built by `cargo test --workspace` and never linked into an SSC crate.
+[workspace]
+
+[dependencies.windows]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi_Common",
+]

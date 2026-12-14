@@ -280,7 +280,7 @@ Every frame carries `frame_id, capture_ts, encode_start, encode_end, send_ts`; t
 | Capability mismatch (v2) | `serve --media-h264` with/without `SSC_FORCE_NO_HW=1` + `connect --media-h264` | intersection selected; no shared codec → JPEG with reason, session alive |
 | Hybrid GPU | laptop with iGPU+dGPU (manual) | encode on capture adapter; cross-adapter copy counted |
 
-### 9.4a Windows hardware suite (Phase W1, 2026-12-12)
+### 9.4a Windows hardware suite (Phase W1, 2026-12-12; extended 2026-12-13)
 
 Everything below runs on a real Windows machine; none of it is a cross-check.
 
@@ -288,17 +288,39 @@ Everything below runs on a real Windows machine; none of it is a cross-check.
 |---|---|
 | `cargo test -p ssc-media-hw --test mft_enumerate -- --ignored --nocapture` | which decoder MFTs exist, hardware flag and D3D11 awareness (2026-12-12: 0 hardware, 1 software) |
 | `cargo test -p ssc-media-hw -- --ignored --nocapture` | NVENC session + D3D11VA profile/NV12 support |
-| `cargo test -p ssc-media-hw --test mf_decode -- --ignored --nocapture` | MF decode of the fixture and of NVENC output, DXGI-vs-upload accounting, real picture types/IDR, duplication→texture encode with `(0,0)` copies |
+| `cargo test -p ssc-media-hw --test mf_decode -- --ignored --nocapture` | MF decode of the fixture and of NVENC output, DXGI-vs-upload accounting, real picture types/IDR, duplication→texture encode with `(0,0)` copies, SPS-signalled colour on both NVENC input paths, and decoder reset→resume at a forced IDR (2026-12-13: 6/6 pass) |
 | `cargo test -p ssc-render -- --ignored --nocapture` | VideoProcessor colour (BT.601/BT.709, full/limited) against an independent CPU reference, and source-rectangle cropping |
 | `cargo test -p ssc-render --test present -- --ignored --nocapture` | flip-model swap chain on a real HWND: present, resize, picture-size change, hide/show, and that a hidden surface is **not** counted as presented |
+| `cargo test -p ssc-media-hw --test mf_decode -- --ignored --nocapture` (`d3d11va_decodes_into_a_gpu_texture`) | D3D11VA decode of the fixture end to end (slice parser → DXVA submission → decoded pictures in a GPU texture, 2026-12-13) |
+| `bash out/w1/nv120-run.sh <tag> <port> <seconds>` | two release app instances, animated desktop, per-stage rates sampled every 2 s: host arrivals/sent/held/queue drops/encode p50–p99, viewer decoded/presented/e2e percentiles/copy counters/`stage_z` (2026-12-13: 116 fps presented for 150 s `nv120-f`; 5 min `nv120-b2` 134/134 samples ≥110 fps; 10 min `nv120-c3` 268/268 ≥110 fps, Z1) |
+| same harness + `tools/set-resolution.ps1 -Width 1600 -Height 900` (then `-Width 1920 -Height 1080`) mid-run | scenario E: host demotes the live session to JPEG on `AcquireNextFrame` `0x887A0001`; viewer accepts the switch and keeps presenting (2026-12-13 `nv120-e2`: ≈90–98 fps at 1600×900, ≈75–84 fps after restore, no reconnect) |
+| same harness + `tools/tdr-hog/` (`cargo run --release` inside that dir) mid-run | scenario F: real TDR (`0x887A0006`, `nvlddmkm` Event 153); on this build the reset is isolated to the hog and the SSC session survives with a ≈3 s freeze (2026-12-13 `nv120-f2`: 116 fps before/after, `reconnects=0`, no codec switch). A full adapter removal is **not** attempted (unsafe) |
+| same harness, viewer env `SSC_INJECT_FAIL=decode\|setup\|rebuild\|present` + `SSC_INJECT_DECODE_FAIL_AT=n[,m]` / `SSC_INJECT_DECODE_FAIL_EVERY=n` (+ `BENCH_ANIM_MODE=motion\|detail` for the bench window) | controlled fault injection **without** device loss: selects the stage (`setup` = initial device/decoder/swap-chain setup, `rebuild` = decode failure then failed rebuild setup, `present` = swap-chain present; default `decode`); `AT` accepts a comma list. One decode failure → rebuild #1 and the session continues (`nv120-f1`, 2026-12-13); recurring failures exhaust the 2-rebuild budget → `native video stopped …; retrying on JPEG` (`nv120-f2`). The 8-scenario matrix runs via `bash out/w1/nv120-rebuild.sh`. Never a substitute for a real TDR (§9.12) |
+| `bash out/w1/nv120-cycles.sh 30 15` (optionally `TEST_ADDR=10.100.0.3`) | scenario D: repeated graceful start/stop; per cycle codec/frames/fps, WS/threads/handles, leftover processes and port release. 2026-12-14: **30/30 cycles H.264 HW→HW at 120 fps** (115.0–117.0 presented, e2e p50 2.5–2.7 ms) and 30/30 at `stream_fps=30`; 0 JPEG switches, 0 leftovers, all ports freed, no resource growth. Root cause of the 2026-12-13 2/8 fallback (`AcquireNextFrame` `0x887A0001` treated as fatal) fixed in §9.13 |
+| `bash out/w1/nv120-rebuild.sh 12` (viewer env set by the script) | 8-scenario device-rebuild matrix via staged injection: setup / rebuild-setup / present / decode / comma-list AT / EVERY; asserts rebuild #1 and #2, budget exhaustion, JPEG demotion, cleanup (2026-12-14: 21/21 PASS, `out/w1/nv120-rebuild/matrix.csv`). Software injection only — never device-loss evidence |
+| `bash out/w1/install-test.sh` (silent NSIS install of `target/release/bundle/nsis/SSC_1.0.2_x64-setup.exe`) | installed-product smoke: install → two installed instances over the LAN → H.264 negotiated/decoded → viewer input (`control_active=true`, cursor moved) → host disconnect → graceful close → silent uninstall → leftovers (2026-12-14 PASS: FileVersion 1.0.2, e2e p50 3.2 ms, 0 processes/ports/dir after uninstall; user config kept by design). Unsigned installer |
 | `bash out/w1/run_stability.sh <tag> <port> <seconds>` | two app instances, Host→Viewer session; writes host/viewer status files and logs |
 
 App-level fields that make a run auditable, all in the status file:
 `decoder_backend`, `renderer_backend`, `native_video`, `video_rect`,
 `presented_fps`, `dropped_frames`, `decode_ms`, `present_ms`,
 `e2e_ms_p50/p95/p99` (capture timestamp → presented frame; only meaningful on
-one clock), the copy counters, `stage_z`, `fallback_reason`. A presented frame
-is counted only when the surface was visible and the swap chain presented it.
+one clock), `queue_ms_p50/p95` (frame age at decode-thread dequeue: capture →
+decode start, i.e. host slot + wire + viewer queue), the copy counters,
+`stage_z`, `fallback_reason`. A presented frame is counted only when the
+surface was visible and the swap chain presented it.
+
+Session state is part of the measurement conditions: while the Windows session
+is **locked** the OS composes the desktop at ~30 Hz (`DwmFlush` shows ~32
+compositions/s and `nvidia-smi display_active` reports no active display), so
+duplication and every downstream stage cap near 32 fps no matter how fast the
+pipeline is. The same thing happens when the **animation window is occluded**:
+DWM stops presenting visible changes and duplication delivers only a few
+frames per second (runs `nv120-c`/`c2`); `bench-animate.ps1` therefore creates
+its window topmost. An occluded flip-model viewer window is throttled too.
+Bench runs must keep the session unlocked, the monitor on, and the animation
+window visible. Record both in the run notes; numbers taken under a locked
+session are not performance evidence.
 
 ### 9.5 Hybrid-GPU matrix (manual, per M8/M9)
 

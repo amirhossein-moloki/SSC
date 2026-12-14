@@ -357,8 +357,91 @@ memory traffic inside NVENC. Those remain UNKNOWN.
 * `presented_fps` counts only frames for which `present()` returned a real
   presentation; a hidden surface returns `None` and is not counted (this was a
   defect on the first app runs, now fixed and pinned by `tests/present.rs`).
-* GPU utilisation and GPU memory were not sampled; no probe was added.
+* GPU utilisation and GPU memory were not sampled in this run; no probe was added.
+  (Superseded 2026-12-13: per-process GPU sampled via PDH, see §9.4.)
 * End-to-end latency is capture-timestamp → presented-frame on the same
   machine (p50 12.1 ms / p95 14.6 ms / p99 14.6 ms in the 5-minute run).
 * The desktop was near-static during the run, so the presentation rate was
   5.0 fps; a 30 fps moving-desktop rate is **not measured**.
+
+### 9.4 Second 5-minute run and exact per-frame math (2026-12-13)
+
+Evidence: `out/w1/w1-t7/` (5-minute release Host→Viewer run, 1920×1080) and the
+94 s confirmation run `out/w1/w1-t7b/`. Z-levels are unchanged: host **Z0**,
+viewer **Z2** (the driver still registers only the software H.264 MFT).
+
+| Counter | Bytes | Per-frame math |
+|---|---|---|
+| viewer `cpu_to_gpu_bytes` | 10,838,568,960 | **3,133,440 B** × 3459 = NV12 of the padded 1920×**1088** surface (×1.5), one upload per presented picture |
+| viewer `gpu_to_gpu_bytes` | 14,458,066,560 | **4,179,840 B** × 3459 = 3,133,440 (NV12 read) + 1090×240×4 (BGRA back buffer write) |
+| viewer `gpu_to_cpu_bytes` / `cpu_copy_bytes` | 0 / 0 | none |
+| host all four counters | 0 | texture path, `last_copies() == (0, 0)` |
+
+Correction to §9's frame-size note: the upload moves the **padded** surface
+(1920×1088 = 3,133,440 B), not 3,110,400 B for 1920×1080; the older run's
+4,919,500,800 B was in fact 3,133,440 × 1570.
+
+The confirmation run also closed a counter-honesty gap: the upload counter used
+to count only the presented picture, so 55 discarded pictures per few thousand
+frames were uploaded but uncounted. It now sums `uploaded_bytes()` over every
+decoded picture: 4,816,097,280 B = 3,133,440 × **1537 decoded**, while
+`gpu_to_gpu_bytes` = 6,194,522,880 B = 4,179,840 × **1482 presented**
+(1537 − 55 dropped). Classification rule applied throughout: a stage is graded
+only from these counters, never from the absence of a readback call.
+
+### 9.5 Windows viewer — D3D11VA hardware decode, Z1 (VERIFIED 2026-12-13)
+
+ADR-032 removed the software-MFT upload: the viewer now decodes on the NVDEC
+engine through D3D11VA and presents the decoded texture array through the same
+D3D11 VideoProcessor swap chain. Counter evidence from run `out/w1/nv120-f`
+(release, loopback, 180 s; steady window 150 s, 116 fps presented):
+
+| Stage | Source | Destination | gpu→cpu | cpu→gpu | gpu→gpu | cpu copy | Grade |
+|---|---|---|---|---|---|---|---|
+| Windows viewer decode | NVENC Annex-B bitstream | D3D11 NV12 texture array (NVDEC) | 0 | 0 | counted per picture (GPU-side) | 0 | — |
+| Windows viewer present | NV12 texture array | Flip-model BGRA back buffer (VideoProcessor) | 0 | 0 | counted per present | 0 | **Z1** |
+
+Status file (`viewer-media` line): `stage_z="Z1 (GPU→GPU only)"`,
+`decoder_backend="D3D11VA hardware H.264 (DXVA VLD, NV12, NVDEC engine)
+(hardware, D3D11 NV12 texture array (decode output, no copies))"`,
+`gpu_to_cpu_bytes=0`, `cpu_to_gpu_bytes=0`, `cpu_copy_bytes=0`,
+`gpu_to_gpu_bytes` growing at ≈4.2 MB per decoded picture on the padded
+1920×1088 surface. In sample `viewer-1797137706.txt`, `gpu_to_gpu_bytes =
+15,166,237,440 B` with `decoded_frames = 3831`; the per-picture quotient
+(≈3.96 MB) sits between the padded-surface sizes because the counter mixes the
+decoder's per-picture copy with the per-present blit and the window scaled the
+plane during the run. The host stays `Z0` (NVENC reads the duplicated texture
+in place, all transfer counters 0 B).
+
+This is the first Windows viewer grade above Z2, and it is claimed only from
+these counters for the stated run — not from the backend name. The software MFT
+fallback still grades Z2 (one NV12 upload per frame, §9.4); the JPEG path
+stays Z3. No Zero-Copy (T0) claim: there is one GPU→GPU copy per picture plus
+the desktop compositor's own composition.
+
+**Sustained 10-minute counter check (2026-12-13, run `nv120-c3`):** viewer
+`stage_z="Z1 (GPU→GPU only)"`, `gpu_to_cpu_bytes=0`, `cpu_to_gpu_bytes=0`,
+`cpu_copy_bytes=0` at every sample; final `decoded_frames=70,465`,
+`gpu_to_gpu_bytes=274,750,023,360` (≈3.72 MiB per decoded picture),
+`dropped_frames=6`, `reconnects=0`, presented 116.2 fps. Host final
+`arrivals=70,436`, `sent=70,435`, `queue_drops=0`, all host transfer counters
+0 B, stage `Z0`. Same two-row accounting as above, now over ten minutes.
+
+**TDR drill counter check (2026-12-13, run `nv120-f2`):** a real TDR was
+forced mid-session (`tools/tdr-hog`). Across the reset the grading did not
+change: viewer `stage_z="Z1 (GPU→GPU only)"`, `gpu_to_cpu_bytes=0`,
+`cpu_to_gpu_bytes=0`, `cpu_copy_bytes=0`; final `decoded_frames=25,712`,
+`gpu_to_gpu_bytes=100,533,592,320` (≈3.73 MiB per decoded picture),
+`reconnects=0`, presented 115.7 fps; host stage `Z0`, arrivals 26,007,
+`sent=26,007`, `queue_drops=0`, all transfer counters 0 B. The ~3 s freeze
+during the reset does not re-route frames through CPU memory.
+
+**10-minute vLAN rerun counter check (2026-12-14, runs `nv120-g10`/`nv120-h10`
+and the D120 cycles):** both 10-minute runs report viewer
+`stage_z="Z1 (GPU→GPU only)"` with `gpu_to_cpu_bytes=0`, `cpu_to_gpu_bytes=0`,
+`cpu_copy_bytes=0` in every sampled snapshot (267 + 270 samples), and the host
+stays `Z0` with all transfer counters 0 B. D120 (30 start/stop cycles) shows
+the same per cycle (e2e p50 2.5–2.7 ms at 115–117 fps). The installed-NSIS
+smoke run also ended with `cpu_copy_bytes=0` and `Z1`. Grades unchanged by the
+duplication re-create fix (it re-creates the duplication interface, not the
+copy path).

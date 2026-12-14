@@ -84,6 +84,16 @@ pub struct HostSnapshot {
     /// Stage grade derived from the counters: "unmeasured", "Z0".."Z3", or
     /// "Z3 (JPEG)" while the CPU path is active. Never asserted without data.
     pub stage_z: String,
+    /// NVIDIA 120 FPS stage counters of the last one-second window (H.264).
+    pub arrival_fps: f64,
+    pub arrivals: u64,
+    pub held: u64,
+    pub queue_drops: u64,
+    pub sent: u64,
+    pub queue_depth_max: u64,
+    pub encode_ms_p50: f64,
+    pub encode_ms_p95: f64,
+    pub encode_ms_p99: f64,
 }
 
 pub struct HostShared {
@@ -497,13 +507,14 @@ async fn negotiate_with_viewer(
     shared: &Arc<HostShared>,
     _capture: &mut Option<(Box<dyn CaptureSource>, Frame)>,
 ) -> MediaMode {
-    let viewer_caps = match tokio::time::timeout(Duration::from_secs(1), read_message(stream)).await
+    let viewer_caps = match tokio::time::timeout(Duration::from_secs(2), read_message(stream)).await
     {
         Ok(Ok(Message::MediaCaps(caps))) => Some(caps),
         // v1 peer, timeout, or a dead connection the session loop will surface.
         _ => None,
     };
     let Some(viewer_caps) = viewer_caps else {
+        tracing::info!("no viewer media caps within 2 s; JPEG v1 mode");
         return MediaMode::V1Jpeg;
     };
     let host_caps = crate::media_host::host_caps(width, height, fps);
@@ -852,6 +863,10 @@ async fn stream_video(
     let mut available_fps = 0.0f32;
     let mut window_started = started;
     let mut last_counters = (0u64, 0u64, 0u64, 0u64);
+    // NVIDIA 120 FPS stage accounting: arrivals, early drops, encoded units,
+    // queue-full drops and network sends, with encode latency samples.
+    let mut last_stage_counts = (0u64, 0u64, 0u64, 0u64);
+    let mut media_encode_us: Vec<u64> = Vec::new();
     // §5 stage measurement (JPEG path): capture production, encoder admission,
     // queue-full and stale drops, and per-frame latency samples for percentiles.
     let mut submitted_frames = 0u64;
@@ -1086,6 +1101,7 @@ async fn stream_video(
                         frame_id += 1;
                         frames += 1;
                         window_frames += 1;
+                        let encode_us = pkt.encode_us;
                         let message = Message::VideoFrameV2(VideoFrameV2 {
                             frame_id,
                             capture_ts_us: pkt.ts_us,
@@ -1098,6 +1114,10 @@ async fn stream_video(
                             end_reason = e;
                             break 'session;
                         }
+                        if let Some(counters) = media_counters.as_ref() {
+                            counters.sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        media_encode_us.push(u64::from(encode_us));
                     }
                     None => media_rx = None, // encoder thread exited; watchdog demotes
                 }
@@ -1261,6 +1281,38 @@ async fn stream_video(
                         });
                     if let Some(((g2c, c2g, g2g, cpu), totals, z)) = stage {
                         last_counters = totals;
+                        let counts = media_counters.as_ref().map(|c| {
+                            (
+                                c.arrivals.load(Ordering::Relaxed),
+                                c.held.load(Ordering::Relaxed),
+                                c.dropped.load(Ordering::Relaxed),
+                                c.sent.load(Ordering::Relaxed),
+                            )
+                        });
+                        let (arrivals, early, dropped, sent) =
+                            counts.unwrap_or(last_stage_counts);
+                        let rates = (
+                            arrivals.saturating_sub(last_stage_counts.0) as f64 / window,
+                            early.saturating_sub(last_stage_counts.1) as f64 / window,
+                            dropped.saturating_sub(last_stage_counts.2) as f64 / window,
+                            sent.saturating_sub(last_stage_counts.3) as f64 / window,
+                        );
+                        last_stage_counts = (arrivals, early, dropped, sent);
+                        let mut latency = std::mem::take(&mut media_encode_us);
+                        let p50 = percentile_ms(&mut latency, 0.50);
+                        let p95 = percentile_ms(&mut latency, 0.95);
+                        let p99 = percentile_ms(&mut latency, 0.99);
+                        let queue_max = media_counters
+                            .as_ref()
+                            .map_or(0, |c| c.queue_depth_max.load(Ordering::Relaxed));
+                        let queue_avg = media_counters.as_ref().map_or(0.0, |c| {
+                            let samples = c.queue_samples.load(Ordering::Relaxed);
+                            if samples == 0 {
+                                0.0
+                            } else {
+                                c.queue_depth_sum.load(Ordering::Relaxed) as f64 / samples as f64
+                            }
+                        });
                         tracing::debug!(
                             codec = "h264",
                             stage_z = z,
@@ -1268,7 +1320,16 @@ async fn stream_video(
                             cpu_to_gpu_bytes = c2g,
                             gpu_to_gpu_bytes = g2g,
                             cpu_copy_bytes = cpu,
-                            fps,
+                            capture_fps = rates.0,
+                            early_fps = rates.1,
+                            encoded_fps = fps,
+                            dropped_fps = rates.2,
+                            sent_fps = rates.3,
+                            encode_ms_p50 = p50,
+                            encode_ms_p95 = p95,
+                            encode_ms_p99 = p99,
+                            queue_depth_avg = queue_avg,
+                            queue_depth_max = queue_max,
                             "media stage"
                         );
                         update(shared, |s| {
@@ -1277,6 +1338,15 @@ async fn stream_video(
                             s.gpu_to_gpu_bytes = g2g;
                             s.cpu_copy_bytes = cpu;
                             s.stage_z = z.into();
+                            s.arrival_fps = rates.0;
+                            s.arrivals = arrivals;
+                            s.held = early;
+                            s.queue_drops = dropped;
+                            s.sent = sent;
+                            s.queue_depth_max = queue_max;
+                            s.encode_ms_p50 = p50;
+                            s.encode_ms_p95 = p95;
+                            s.encode_ms_p99 = p99;
                         });
                     }
                     update(shared, |s| {

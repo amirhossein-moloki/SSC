@@ -40,8 +40,96 @@ pub struct NativeVideoStats {
     pub e2e_p50_us: AtomicU64,
     pub e2e_p95_us: AtomicU64,
     pub e2e_p99_us: AtomicU64,
+    /// Frame age when the decode thread dequeued it (capture → decode start),
+    /// i.e. the time spent in the host slot, on the wire and in this queue.
+    pub queue_p50_us: AtomicU64,
+    pub queue_p95_us: AtomicU64,
     backend: Mutex<Backend>,
     error: Mutex<Option<String>>,
+}
+
+/// Which pipeline stage an injected failure hits (`SSC_INJECT_FAIL`:
+/// `decode` | `setup` | `rebuild` | `present`; default `decode`).
+/// `rebuild` injects through the decode path (that is what drives the loop
+/// into a rebuild) and then fails the first rebuild's setup call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InjectStage {
+    #[default]
+    Decode,
+    /// Initial device/decoder/swap-chain setup fails before any frame.
+    Setup,
+    /// The setup call of the first post-failure rebuild fails.
+    RebuildSetup,
+    /// The swap-chain present after a successful decode fails.
+    Present,
+}
+
+/// Controlled decode-failure hook for the device/decoder/swap-chain rebuild
+/// path (AGENTS §12.2). `SSC_INJECT_FAIL` selects the stage; `SSC_INJECT_DECODE_FAIL_AT=n[,m]`
+/// fails the n-th (and optionally the m-th) call of that stage once each;
+/// `SSC_INJECT_DECODE_FAIL_EVERY=n` fails every n-th call so the rebuild budget
+/// is exhausted. Never set in production; every injection is logged with the
+/// `injected ... failure (test hook)` marker.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InjectFail {
+    stage: InjectStage,
+    at: Option<Vec<u64>>,
+    every: Option<u64>,
+}
+
+impl InjectFail {
+    #[must_use]
+    pub fn new(stage: InjectStage, at: Option<Vec<u64>>, every: Option<u64>) -> Self {
+        let positive = |v: Option<u64>| v.filter(|n| *n > 0);
+        Self {
+            stage,
+            at: at.map(|list| {
+                let mut v: Vec<u64> = list.into_iter().filter(|n| *n > 0).collect();
+                v.sort_unstable();
+                v
+            }),
+            every: positive(every),
+        }
+    }
+
+    #[must_use]
+    pub fn from_values(stage: InjectStage, at: Option<&str>, every: Option<&str>) -> Self {
+        let list = at.and_then(|s| {
+            let parsed: Result<Vec<u64>, _> =
+                s.trim().split(',').map(str::trim).map(str::parse).collect();
+            parsed.ok()
+        });
+        Self::new(stage, list, every.and_then(|s| s.trim().parse().ok()))
+    }
+
+    #[must_use]
+    pub fn from_env() -> Self {
+        let stage = match std::env::var("SSC_INJECT_FAIL").ok().as_deref() {
+            Some("setup") => InjectStage::Setup,
+            Some("rebuild") => InjectStage::RebuildSetup,
+            Some("present") => InjectStage::Present,
+            _ => InjectStage::Decode,
+        };
+        Self::from_values(
+            stage,
+            std::env::var("SSC_INJECT_DECODE_FAIL_AT").ok().as_deref(),
+            std::env::var("SSC_INJECT_DECODE_FAIL_EVERY")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    #[must_use]
+    pub fn stage(&self) -> InjectStage {
+        self.stage
+    }
+
+    /// `attempt` is the 1-based number of this call on the selected stage.
+    #[must_use]
+    pub fn should_fail(&self, attempt: u64) -> bool {
+        self.at.as_ref().is_some_and(|list| list.contains(&attempt))
+            || self.every.is_some_and(|n| attempt.is_multiple_of(n))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -64,6 +152,8 @@ pub struct NativeSummary {
     pub e2e_ms_p50: f64,
     pub e2e_ms_p95: f64,
     pub e2e_ms_p99: f64,
+    pub queue_ms_p50: f64,
+    pub queue_ms_p95: f64,
     pub gpu_to_cpu_bytes: u64,
     pub cpu_to_gpu_bytes: u64,
     pub gpu_to_gpu_bytes: u64,
@@ -107,6 +197,8 @@ impl NativeVideoStats {
             e2e_ms_p50: self.e2e_p50_us.load(Ordering::Relaxed) as f64 / 1000.0,
             e2e_ms_p95: self.e2e_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
             e2e_ms_p99: self.e2e_p99_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            queue_ms_p50: self.queue_p50_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            queue_ms_p95: self.queue_p95_us.load(Ordering::Relaxed) as f64 / 1000.0,
             gpu_to_cpu_bytes: g2c,
             cpu_to_gpu_bytes: c2g,
             gpu_to_gpu_bytes: g2g,
@@ -136,6 +228,8 @@ impl NativeVideoStats {
             &self.e2e_p50_us,
             &self.e2e_p95_us,
             &self.e2e_p99_us,
+            &self.queue_p50_us,
+            &self.queue_p95_us,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -145,7 +239,12 @@ impl NativeVideoStats {
     }
 
     pub(crate) fn fail(&self, reason: String) {
-        *self.error.lock().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+        // First error wins: the later "decode thread stopped" from a submit
+        // racing the thread exit must not hide the failure that ended it.
+        let mut slot = self.error.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(reason);
+        }
     }
 
     /// Records the activated backends. `cpu_only` keeps the stage grade honest:
@@ -780,6 +879,137 @@ mod windows_impl {
         }
     }
 
+    /// Device loss (GPU reset, driver update) is survivable: the pipeline
+    /// rebuilds device, decoder and swap chain this many times per session,
+    /// then reports the last failure instead of looping invisibly.
+    const MAX_REBUILDS: u32 = 2;
+
+    type Pipeline = (
+        ssc_media_hw::SharedDevice,
+        Decoder,
+        ssc_render::D3d11Renderer,
+    );
+
+    /// Windows decode leg: the D3D11 video decoder (NVDEC engine under the
+    /// DXVA front end) when the driver provides it (ADR-030), the Media
+    /// Foundation transform otherwise. The enum keeps the two backends behind
+    /// one call surface.
+    enum Decoder {
+        D3d11va(ssc_media_hw::D3d11vaDecoder),
+        Mf(ssc_media_hw::H264Decoder),
+    }
+
+    impl Decoder {
+        fn open(
+            device: &ssc_media_hw::SharedDevice,
+            width: u32,
+            height: u32,
+        ) -> Result<Self, String> {
+            match ssc_media_hw::D3d11vaDecoder::new(device.device(), width, height) {
+                Ok(decoder) => Ok(Self::D3d11va(decoder)),
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "D3D11VA unavailable; falling back to the Media Foundation decoder"
+                    );
+                    ssc_media_hw::H264Decoder::new(device, width, height)
+                        .map(Self::Mf)
+                        .map_err(|e| format!("H.264 decoder: {e}"))
+                }
+            }
+        }
+
+        fn decode(
+            &mut self,
+            access_unit: &[u8],
+            capture_ts_us: u64,
+            out: &mut Vec<ssc_media_hw::DecodedFrame>,
+        ) -> Result<(), ssc_media_hw::MediaError> {
+            match self {
+                Self::D3d11va(decoder) => decoder.decode(access_unit, capture_ts_us, out),
+                Self::Mf(decoder) => decoder.decode(access_unit, capture_ts_us, out),
+            }
+        }
+
+        fn reset(&mut self) {
+            match self {
+                Self::D3d11va(decoder) => decoder.reset(),
+                Self::Mf(decoder) => decoder.reset(),
+            }
+        }
+
+        fn backend(&self) -> &str {
+            match self {
+                Self::D3d11va(decoder) => decoder.backend(),
+                Self::Mf(decoder) => decoder.backend(),
+            }
+        }
+
+        fn hardware(&self) -> bool {
+            match self {
+                Self::D3d11va(decoder) => decoder.hardware(),
+                Self::Mf(decoder) => decoder.hardware(),
+            }
+        }
+
+        fn output_memory(&self) -> &'static str {
+            match self {
+                Self::D3d11va(decoder) => decoder.output_memory(),
+                Self::Mf(decoder) => decoder.output_memory(),
+            }
+        }
+
+        /// GPU→GPU bytes the decoder copied since the previous call (zero for
+        /// both the D3D11VA driver-written surface and the MFT path).
+        fn take_gpu_copy_bytes(&mut self) -> u64 {
+            match self {
+                Self::D3d11va(decoder) => decoder.take_copy_bytes(),
+                Self::Mf(_) => 0,
+            }
+        }
+    }
+
+    fn setup(
+        parent: isize,
+        width: u32,
+        height: u32,
+        rect: ssc_render::Rect,
+    ) -> Result<Pipeline, String> {
+        let device = ssc_media_hw::SharedDevice::new().map_err(|e| format!("D3D11 device: {e}"))?;
+        let decoder = Decoder::open(&device, width, height)?;
+        let mut renderer = ssc_render::D3d11Renderer::new(parent, &device, width, height)
+            .map_err(|e| format!("GPU renderer: {e}"))?;
+        renderer
+            .set_rect(rect)
+            .map_err(|e| format!("render surface: {e}"))?;
+        Ok((device, decoder, renderer))
+    }
+
+    fn publish(
+        stats: &NativeVideoStats,
+        decoder: &Decoder,
+        renderer: &ssc_render::D3d11Renderer,
+        rebuilds: u32,
+    ) {
+        let mut backend = stats.backend.lock().unwrap_or_else(PoisonError::into_inner);
+        // The decoder name comes from the activated transform itself, and
+        // the mode is whatever that transform turned out to be.
+        backend.decoder = format!(
+            "{} ({}, {})",
+            decoder.backend(),
+            if decoder.hardware() {
+                "hardware"
+            } else {
+                "software"
+            },
+            decoder.output_memory()
+        );
+        if rebuilds > 0 {
+            backend.decoder = format!("{}; rebuilt after device loss #{rebuilds}", backend.decoder);
+        }
+        backend.renderer = renderer.backend().to_string();
+    }
+
     fn run(
         parent: isize,
         width: u32,
@@ -788,196 +1018,245 @@ mod windows_impl {
         shared: Arc<Shared>,
         stats: Arc<NativeVideoStats>,
     ) {
-        let device = match ssc_media_hw::SharedDevice::new() {
-            Ok(device) => device,
-            Err(e) => {
-                stats.fail(format!("D3D11 device: {e}"));
-                return;
-            }
-        };
-        let mut decoder = match ssc_media_hw::H264Decoder::new(&device, width, height) {
-            Ok(decoder) => decoder,
-            Err(e) => {
-                stats.fail(format!("H.264 decoder: {e}"));
-                return;
-            }
-        };
         let initial_rect = *shared.rect.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut renderer = match ssc_render::D3d11Renderer::new(parent, &device, width, height) {
-            Ok(renderer) => renderer,
-            Err(e) => {
-                stats.fail(format!("GPU renderer: {e}"));
-                return;
-            }
-        };
-        if let Err(e) = renderer.set_rect(initial_rect) {
-            stats.fail(format!("render surface: {e}"));
+        let inject = super::InjectFail::from_env();
+        if inject.stage() == super::InjectStage::Setup {
+            let message = "injected setup failure (test hook)";
+            tracing::warn!(stage = "setup", "injected setup failure (test hook)");
+            stats.fail(message.to_string());
             return;
         }
-        {
-            let mut backend = stats.backend.lock().unwrap_or_else(PoisonError::into_inner);
-            // The decoder name comes from the activated transform itself, and
-            // the mode is whatever that transform turned out to be.
-            backend.decoder = format!(
-                "{} ({}, {})",
-                decoder.backend(),
-                if decoder.hardware() {
-                    "hardware"
-                } else {
-                    "software"
-                },
-                decoder.output_memory()
-            );
-            backend.renderer = renderer.backend().to_string();
-        }
+        let (mut device, mut decoder, mut renderer) =
+            match setup(parent, width, height, initial_rect) {
+                Ok(pipeline) => pipeline,
+                Err(e) => {
+                    stats.fail(e);
+                    return;
+                }
+            };
+        publish(&stats, &decoder, &renderer, 0);
 
+        let mut rebuilds = 0u32;
+        // Continuity broke (queue drops or a rebuilt decoder): resume the
+        // decoder only at an IDR, and reset its reference state there.
+        let mut continuity_lost = false;
         let mut last_rect = initial_rect;
         let mut decoded = Vec::new();
         let mut presented_window = 0u64;
         let mut window_started = Instant::now();
         // Capture→presented samples of the current window (microseconds).
         let mut latencies: Vec<u64> = Vec::with_capacity(64);
+        // Frame age at dequeue (capture → decode start) of the same window.
+        let mut queue_ages: Vec<u64> = Vec::with_capacity(64);
+        let mut attempts = 0u64;
 
-        'decode: loop {
-            if shared.stop.load(Ordering::Relaxed) {
-                break;
-            }
-            let unit = match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(unit) => unit,
-                Err(RecvTimeoutError::Timeout) => {
-                    if apply_rect(&mut renderer, &shared, &mut last_rect, &stats).is_err() {
-                        break 'decode;
+        'run: loop {
+            let failure = 'decode: loop {
+                if shared.stop.load(Ordering::Relaxed) {
+                    break 'decode None;
+                }
+                let unit = match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(unit) => unit,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Err(e) = apply_rect(&mut renderer, &shared, &mut last_rect) {
+                            break 'decode Some(e);
+                        }
+                        continue;
                     }
+                    Err(RecvTimeoutError::Disconnected) => break 'decode None,
+                };
+                if unit.payload.is_empty() {
                     continue;
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            if unit.payload.is_empty() {
-                continue;
-            }
-            // The decoder and the swap chain are bound to the negotiated size.
-            // A host that streams a different geometry (e.g. a monitor larger
-            // than the negotiated maximum) must not be rendered stretched.
-            if (unit.width & !1, unit.height & !1) != (width & !1, height & !1) {
-                stats.fail(format!(
-                    "stream size {}x{} does not match the negotiated {width}x{height}",
-                    unit.width, unit.height
-                ));
-                break;
-            }
-            let is_idr = contains_idr(&unit.payload);
-            if shared.needs_keyframe.load(Ordering::Relaxed) && !is_idr {
-                stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            shared.needs_keyframe.store(false, Ordering::Relaxed);
+                // The decoder and the swap chain are bound to the negotiated size.
+                // A host that streams a different geometry (e.g. a monitor larger
+                // than the negotiated maximum) must not be rendered stretched,
+                // and no rebuild can change that.
+                if (unit.width & !1, unit.height & !1) != (width & !1, height & !1) {
+                    stats.fail(format!(
+                        "stream size {}x{} does not match the negotiated {width}x{height}",
+                        unit.width, unit.height
+                    ));
+                    break 'run;
+                }
+                let is_idr = contains_idr(&unit.payload);
+                if shared.needs_keyframe.load(Ordering::Relaxed) && !is_idr {
+                    stats.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    continuity_lost = true;
+                    continue;
+                }
+                shared.needs_keyframe.store(false, Ordering::Relaxed);
+                if continuity_lost && is_idr {
+                    decoder.reset();
+                    continuity_lost = false;
+                }
 
-            decoded.clear();
-            let started = Instant::now();
-            if let Err(e) = decoder.decode(&unit.payload, unit.capture_ts_us, &mut decoded) {
-                stats.fail(format!("decode: {e}"));
-                break;
-            }
-            stats
-                .last_decode_us
-                .store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            let decoded_count = decoded.len() as u64;
-            stats
-                .decoded_frames
-                .fetch_add(decoded_count, Ordering::Relaxed);
-            if decoded_count > 1 {
+                // Frame age at dequeue: capture time, host slot, wire and this
+                // queue combined. Same-host clock as the latency samples.
+                let dequeued_us = ssc_capture::now_us();
+                if unit.capture_ts_us > 0 && dequeued_us > unit.capture_ts_us {
+                    queue_ages.push(dequeued_us - unit.capture_ts_us);
+                }
+                attempts += 1;
+                // `rebuild` stage also injects through the decode path: a
+                // decode failure is what drives the loop into the rebuild
+                // whose setup is then failed.
+                let decode_stage = !matches!(
+                    inject.stage(),
+                    super::InjectStage::Setup | super::InjectStage::Present
+                );
+                if decode_stage && inject.should_fail(attempts) {
+                    tracing::warn!(attempt = attempts, "injected decode failure (test hook)");
+                    break 'decode Some("injected decode failure (test hook)".to_string());
+                }
+
+                decoded.clear();
+                let started = Instant::now();
+                if let Err(e) = decoder.decode(&unit.payload, unit.capture_ts_us, &mut decoded) {
+                    break 'decode Some(format!("decode: {e}"));
+                }
                 stats
-                    .dropped_frames
-                    .fetch_add(decoded_count - 1, Ordering::Relaxed);
-            }
-            let Some(frame) = decoded.pop() else {
-                continue;
-            };
-            // A software decoder hands over system memory; the decoder already
-            // uploaded it into the texture, and that transfer is counted here
-            // so the stage grade never claims a zero-copy path it did not run.
-            let uploaded = frame.uploaded_bytes();
-            if uploaded > 0 {
+                    .last_decode_us
+                    .store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                // Every picture the decoder produced was copied into the
+                // presentation texture, including the extras dropped below.
+                let copied = decoder.take_gpu_copy_bytes();
+                if copied > 0 {
+                    stats.gpu_to_gpu_bytes.fetch_add(copied, Ordering::Relaxed);
+                }
+                let decoded_count = decoded.len() as u64;
                 stats
-                    .cpu_to_gpu_bytes
-                    .fetch_add(uploaded, Ordering::Relaxed);
-            }
-            if apply_rect(&mut renderer, &shared, &mut last_rect, &stats).is_err() {
-                break;
-            }
-            let present_started = Instant::now();
-            match renderer.present(&frame) {
-                // A hidden surface (no rectangle from the UI yet) delivers
-                // nothing to the screen, so it is not a presented frame.
-                Ok(Some(bytes)) => {
-                    stats.gpu_to_gpu_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    stats.last_present_us.store(
-                        present_started.elapsed().as_micros() as u64,
-                        Ordering::Relaxed,
-                    );
-                    stats.presented_frames.fetch_add(1, Ordering::Relaxed);
-                    presented_window += 1;
-                    // Same-host clock: the host stamps capture time with the
-                    // same wall clock the presenter reads here.
-                    let now_us = ssc_capture::now_us();
-                    if unit.capture_ts_us > 0 && now_us > unit.capture_ts_us {
-                        latencies.push(now_us - unit.capture_ts_us);
+                    .decoded_frames
+                    .fetch_add(decoded_count, Ordering::Relaxed);
+                if decoded_count > 1 {
+                    stats
+                        .dropped_frames
+                        .fetch_add(decoded_count - 1, Ordering::Relaxed);
+                }
+                // The decoder uploaded every picture it emitted, including the
+                // extras discarded below, so the counter sums all of them.
+                let uploaded = decoded.iter().map(|f| f.uploaded_bytes()).sum::<u64>();
+                if uploaded > 0 {
+                    stats
+                        .cpu_to_gpu_bytes
+                        .fetch_add(uploaded, Ordering::Relaxed);
+                }
+                let Some(frame) = decoded.pop() else {
+                    continue;
+                };
+                if let Err(e) = apply_rect(&mut renderer, &shared, &mut last_rect) {
+                    break 'decode Some(e);
+                }
+                let present_started = Instant::now();
+                if inject.stage() == super::InjectStage::Present && inject.should_fail(attempts) {
+                    tracing::warn!(attempt = attempts, "injected present failure (test hook)");
+                    break 'decode Some("injected present failure (test hook)".to_string());
+                }
+                match renderer.present(&frame) {
+                    // A hidden surface (no rectangle from the UI yet) delivers
+                    // nothing to the screen, so it is not a presented frame.
+                    Ok(Some(bytes)) => {
+                        stats.gpu_to_gpu_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        stats.last_present_us.store(
+                            present_started.elapsed().as_micros() as u64,
+                            Ordering::Relaxed,
+                        );
+                        stats.presented_frames.fetch_add(1, Ordering::Relaxed);
+                        presented_window += 1;
+                        // Same-host clock: the host stamps capture time with the
+                        // same wall clock the presenter reads here.
+                        let now_us = ssc_capture::now_us();
+                        if unit.capture_ts_us > 0 && now_us > unit.capture_ts_us {
+                            latencies.push(now_us - unit.capture_ts_us);
+                        }
                     }
+                    Ok(None) => {}
+                    Err(e) => break 'decode Some(format!("present: {e}")),
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    stats.fail(format!("present: {e}"));
-                    break;
+                let window = window_started.elapsed();
+                if window >= Duration::from_secs(1) {
+                    let fps = presented_window as f64 / window.as_secs_f64();
+                    stats
+                        .presented_fps_x100
+                        .store((fps * 100.0) as u32, Ordering::Relaxed);
+                    if !latencies.is_empty() {
+                        latencies.sort_unstable();
+                        let at = |q: f64| {
+                            let idx = ((latencies.len() - 1) as f64 * q).round() as usize;
+                            latencies[idx]
+                        };
+                        stats.e2e_p50_us.store(at(0.50), Ordering::Relaxed);
+                        stats.e2e_p95_us.store(at(0.95), Ordering::Relaxed);
+                        stats.e2e_p99_us.store(at(0.99), Ordering::Relaxed);
+                        latencies.clear();
+                    }
+                    if !queue_ages.is_empty() {
+                        queue_ages.sort_unstable();
+                        let at = |q: f64| {
+                            let idx = ((queue_ages.len() - 1) as f64 * q).round() as usize;
+                            queue_ages[idx]
+                        };
+                        stats.queue_p50_us.store(at(0.50), Ordering::Relaxed);
+                        stats.queue_p95_us.store(at(0.95), Ordering::Relaxed);
+                        queue_ages.clear();
+                    }
+                    presented_window = 0;
+                    window_started = Instant::now();
                 }
+            };
+
+            let Some(message) = failure else { break 'run };
+            tracing::warn!(error = %message, rebuilds, "native decode failure");
+            if rebuilds >= MAX_REBUILDS {
+                stats.fail(message);
+                break 'run;
             }
-            let window = window_started.elapsed();
-            if window >= Duration::from_secs(1) {
-                let fps = presented_window as f64 / window.as_secs_f64();
-                stats
-                    .presented_fps_x100
-                    .store((fps * 100.0) as u32, Ordering::Relaxed);
-                if !latencies.is_empty() {
-                    latencies.sort_unstable();
-                    let at = |q: f64| {
-                        let idx = ((latencies.len() - 1) as f64 * q).round() as usize;
-                        latencies[idx]
-                    };
-                    stats.e2e_p50_us.store(at(0.50), Ordering::Relaxed);
-                    stats.e2e_p95_us.store(at(0.95), Ordering::Relaxed);
-                    stats.e2e_p99_us.store(at(0.99), Ordering::Relaxed);
-                    latencies.clear();
+            rebuilds += 1;
+            let setup_result = if inject.stage() == super::InjectStage::RebuildSetup {
+                tracing::warn!(rebuilds, "injected rebuild failure (test hook)");
+                Err("injected rebuild failure (test hook)".to_string())
+            } else {
+                setup(parent, width, height, last_rect)
+            };
+            match setup_result {
+                Ok((fresh_device, fresh_decoder, fresh_renderer)) => {
+                    device = fresh_device;
+                    decoder = fresh_decoder;
+                    renderer = fresh_renderer;
+                    *stats.error.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    publish(&stats, &decoder, &renderer, rebuilds);
+                    continuity_lost = true;
+                    // Stop admitting non-IDR units until the host's next IDR.
+                    shared.needs_keyframe.store(true, Ordering::Relaxed);
                 }
-                presented_window = 0;
-                window_started = Instant::now();
+                Err(e) => {
+                    stats.fail(format!("{message}; rebuild failed: {e}"));
+                    break 'run;
+                }
             }
         }
+        let _ = &device;
     }
 
     fn apply_rect(
         renderer: &mut ssc_render::D3d11Renderer,
         shared: &Shared,
         last_rect: &mut ssc_render::Rect,
-        stats: &NativeVideoStats,
-    ) -> Result<(), ()> {
+    ) -> Result<(), String> {
         let rect = *shared.rect.lock().unwrap_or_else(PoisonError::into_inner);
         if rect == *last_rect {
             return Ok(());
         }
-        match renderer.set_rect(rect) {
-            Ok(()) => {
-                *last_rect = rect;
-                Ok(())
-            }
-            Err(e) => {
-                stats.fail(format!("render surface: {e}"));
-                Err(())
-            }
-        }
+        renderer
+            .set_rect(rect)
+            .map_err(|e| format!("render surface: {e}"))?;
+        *last_rect = rect;
+        Ok(())
     }
 
     #[cfg(test)]
     mod tests {
-        use super::super::{admit, contains_idr, Admit};
+        use super::super::{admit, contains_idr, Admit, InjectFail, InjectStage};
 
         #[test]
         fn idr_detection_handles_all_start_codes() {
@@ -985,6 +1264,46 @@ mod windows_impl {
             assert!(contains_idr(&[0, 0, 1, 0x25]));
             assert!(!contains_idr(&[0, 0, 1, 0x41, 0, 0, 1, 0x06]));
             assert!(!contains_idr(&[]));
+        }
+
+        #[test]
+        fn injection_fires_once_or_periodically() {
+            let none = InjectFail::new(InjectStage::Decode, None, None);
+            assert!(!(1..=5).any(|n| none.should_fail(n)));
+
+            let once = InjectFail::from_values(InjectStage::Decode, Some("3"), None);
+            assert!(!once.should_fail(2));
+            assert!(once.should_fail(3));
+            assert!(!once.should_fail(4));
+
+            let every = InjectFail::new(InjectStage::Decode, None, Some(2));
+            assert_eq!(
+                (1..=5)
+                    .filter(|n| every.should_fail(*n))
+                    .collect::<Vec<_>>(),
+                vec![2, 4]
+            );
+
+            // Zero / garbage disables the hook instead of failing decode #0.
+            let zero = InjectFail::from_values(InjectStage::Decode, Some("0"), Some("junk"));
+            assert!(!(1..=5).any(|n| zero.should_fail(n)));
+
+            // The AT list fires at each listed call exactly once.
+            let twice = InjectFail::from_values(InjectStage::Decode, Some("3,9"), None);
+            assert_eq!(
+                (1..=12)
+                    .filter(|n| twice.should_fail(*n))
+                    .collect::<Vec<_>>(),
+                vec![3, 9]
+            );
+        }
+
+        #[test]
+        fn injection_stage_defaults_to_decode() {
+            assert_eq!(InjectFail::default().stage(), InjectStage::Decode);
+            let setup = InjectFail::from_values(InjectStage::Setup, Some("1"), None);
+            assert_eq!(setup.stage(), InjectStage::Setup);
+            assert!(setup.should_fail(1));
         }
 
         #[test]
@@ -1041,6 +1360,19 @@ mod tests {
         stats.set_backend("NVDEC", "OpenGL", false);
         stats.gpu_to_cpu_bytes.store(1, Ordering::Relaxed);
         assert_eq!(stats.snapshot().stage_z, "Z2 (GPU↔CPU transfers)");
+    }
+
+    #[test]
+    fn first_failure_survives_a_later_submit_failure() {
+        let stats = NativeVideoStats::default();
+        stats.fail("decode: no free decode surface".into());
+        stats.fail("decode thread stopped".into());
+        assert_eq!(
+            stats.snapshot().error.as_deref(),
+            Some("decode: no free decode surface")
+        );
+        stats.reset();
+        assert!(stats.snapshot().error.is_none());
     }
 }
 

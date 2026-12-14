@@ -94,6 +94,8 @@ impl SelfTestReport {
 pub use capability::{probe_adapter, probe_h264_decoder, AdapterInfo, DecodeCaps};
 pub use capability::{probe_h264_decoder_mft, probe_h264_encoder};
 
+#[cfg(windows)]
+pub use platform::d3d11va::{probe_h264_d3d11va, D3d11vaDecoder, BACKEND as D3D11VA_BACKEND};
 #[cfg(target_os = "linux")]
 pub use platform::linux::{device_name as cuda_device_name, NvencEncoder};
 #[cfg(target_os = "linux")]

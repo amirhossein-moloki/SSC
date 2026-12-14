@@ -72,6 +72,10 @@ pub struct ViewerSnapshot {
     pub e2e_ms_p50: f64,
     pub e2e_ms_p95: f64,
     pub e2e_ms_p99: f64,
+    /// Frame age at decode-thread dequeue (capture → decode start): the time
+    /// a frame spent in the host slot, on the wire and in the viewer queue.
+    pub queue_ms_p50: f64,
+    pub queue_ms_p95: f64,
     pub dropped_frames: u64,
     pub decode_ms: f64,
     pub present_ms: f64,
@@ -989,6 +993,8 @@ async fn attempt(
                         s.e2e_ms_p50 = native.e2e_ms_p50;
                         s.e2e_ms_p95 = native.e2e_ms_p95;
                         s.e2e_ms_p99 = native.e2e_ms_p99;
+                        s.queue_ms_p50 = native.queue_ms_p50;
+                        s.queue_ms_p95 = native.queue_ms_p95;
                         s.dropped_frames = native.dropped_frames;
                         s.decode_ms = native.decode_ms;
                         s.present_ms = native.present_ms;

@@ -4,8 +4,10 @@ node_modules/
 apps/ssc-app/ui/dist/
 *.log
 /out/
+/dist/
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
 apps/ssc-app/gen/
+/tools/tdr-hog/target/

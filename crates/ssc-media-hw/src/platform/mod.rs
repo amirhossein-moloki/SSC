@@ -1,4 +1,7 @@
 #[cfg(windows)]
+pub(crate) mod d3d11va;
+
+#[cfg(windows)]
 pub(crate) mod decoder;
 
 #[cfg(target_os = "linux")]

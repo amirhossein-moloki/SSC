@@ -632,6 +632,11 @@
       reconnects on JPEG with the new geometry — re-creating the encoder mid-session would
       desynchronise the viewer's decoder and swap chain, which is the negotiated-size
       contract in ARCHITECTURE §4; recorded as an accepted behaviour, not a bug.
+      Added 2026-12-13: the stream states its real RGB→YUV matrix in the SPS VUI — measured
+      on this GPU, the texture path converts BGRA with BT.601 (pure red → yuv 81/90/240) and
+      the CPU NV12 path (BT.709 by construction) signals BT.709. Sessions opened with
+      `with_device` accept only texture input and `new` only NV12 input, so the signal can
+      never disagree with the pixels.
 - [x] W1-T3 **P3 — Windows Media Foundation decoder.** Prove the MFT is hardware-backed
       (`MF_SA_D3D11_AWARE` + friendly name), keep the DXGI-buffer refusal, map device-removal
       errors, flush/reset on stream loss, report actual decoder name/mode/output format.
@@ -639,8 +644,13 @@
       returns **0** decoder MFTs on this machine; the activated transform is
       `Microsoft H264 Video Decoder MFT` and both `hardware=false` and
       `system memory NV12 → D3D11 upload` are reported honestly. 90/90 NVENC access units
-      decode (mean 0.21 ms at 640×360; 640×368 padded surface, 640×360 display rectangle,
-      BT.601 limited from the SPS). The upload texture no longer requests
+      decode (mean 0.21 ms at 640×360; 640×368 padded surface, 640×360 display rectangle).
+      Geometry and colour come from the SPS (`h264.rs`): the CPU NV12 path signals
+      BT.709 limited, the texture path BT.601 limited (both explicit in the VUI since
+      2026-12-13). Fixed this session: `flush()` now sends `MFT_MESSAGE_COMMAND_DRAIN`;
+      without it the transform held 23 of 90 pictures and the pending stream change, and
+      `COMMAND_FLUSH` discarded them.
+      The upload texture no longer requests
       `D3D11_BIND_SHADER_RESOURCE` (that flag made every VideoProcessor input view fail with
       `E_INVALIDARG` — full hardware-decode path would have failed the same way).
       **BLOCKED**: a hardware H.264 decoder MFT is not installed by driver 610.88, so a
@@ -671,7 +681,13 @@
       the encoder thread drops encoder then duplicator. Regression coverage:
       `tests/present.rs` (resize, stream-size change, hide/show, drop of the whole renderer on
       a live window) and the colour/crop tests. No leak-detector run (no ASAN/GPU memory
-      sampler on this machine) — RSS and GPU memory remain **NOT MEASURED**.
+      sampler on this machine) — GPU memory remains **NOT MEASURED**; process RSS and CPU are
+      measured in W1-T7.
+      Added 2026-12-13: the viewer decode thread survives device loss — it rebuilds device,
+      decoder and swap chain at most twice per session, resumes only at the host's next IDR
+      (decoder reset on that keyframe), clears the error after a successful rebuild and
+      reports the last failure after the budget; a stream-size mismatch is never retried.
+      The UI re-reports the native-plane rectangle when `devicePixelRatio` changes.
 - [x] W1-T6 **P6 — Real Windows Host→Viewer session** (≥5 min, 1080p30): pairing, capture,
       NVENC, H.264 negotiation, MF decode, D3D11 present, input control, reconnect, shutdown.
       **VERIFIED ON REAL WINDOWS** (300 s, release, `out/w1/h264-release/`): pairing accepted,
@@ -681,15 +697,27 @@
       Input control is unchanged code verified in M4 (no synthetic click was injected into this
       run to avoid disturbing the user's desktop); `control_active` was observed true in earlier
       runs of this session.
-- [ ] W1-T7 **P7 — Performance and copy accounting** (fps per stage, p50/p95/p99 latency,
+- [x] W1-T7 **P7 — Performance and copy accounting** (fps per stage, p50/p95/p99 latency,
       CPU/GPU, RSS, GPU↔GPU/GPU↔CPU bytes, bitrate, backends) + Z-level classification
       per stage from measured counters only.
-      **PARTIALLY VERIFIED**: measured — capture/encode/present numbers (encode p50 2.77 ms
-      p95 3.03 ms; decode 1.35 ms; present 0.115 ms; capture→presented p50 12.1 / p95 14.6 /
-      p99 14.6 ms; 1647 host frames; 5.0 presented fps on a static desktop; c2g 4.92 GB;
-      g2g 6.56 GB; g2c 0; cpu copy 0; wire 0.15–2.6 Mbit/s; backends from the status file).
-      **Missing**: CPU utilisation %, GPU utilisation %, GPU memory, process RSS. Left
-      unchecked until a sampler exists.
+      **VERIFIED ON REAL WINDOWS (2026-12-13, release, `out/w1/w1-t7/` + `out/w1/w1-t7b/`)**:
+      300 s run — host 3598 frames / 20.9 fps, NVENC, stage Z0, all four counters 0;
+      viewer 3608 received / 3585 decoded / 0 reconnects, `1090x240+88+511` plane,
+      software MF MFT + D3D11 VideoProcessor, presented 21.8 fps, e2e p50 5.0 / p95 6.6 /
+      p99 6.7 ms, decode 1.246 ms, present 0.225 ms, dropped 126; c2g 10,838,568,960 B,
+      g2g 14,458,066,560 B, g2c 0, cpu copy 0. Exact per-frame math: NV12 upload
+      **3,133,440 B** (1920×1088 padded ×1.5, not 1920×1080) × 3459 presents; g2g
+      **4,179,840 B** (NV12 read + 1090×240×4 BGRA write) × 3459. CPU (process sampler
+      every 2 s): host 25.1 % of one core, WS avg 116 MB / max 125 MB; viewer 13.7 %,
+      WS avg 157 MB / max 161 MB. GPU per process (PDH `GPU Engine` /
+      `GPU Process Memory`, 94 s confirmation run `w1-t7b`): host 12.4 % avg / 23.2 % max,
+      14 MB dedicated; viewer 1.6 % avg / 3.4 % max, 88 MB dedicated (software decode, so
+      its GPU work is only the VideoProcessor blit). Machine-wide nvidia-smi in the long
+      run: 17.6 % avg / 87 % max, 779 MB avg / 811 MB max. Wire rate 0.15–2.6 Mbit/s.
+      Limits kept honest: desktop was near-static (20.9 fps, not 30); GPU memory above is
+      per-process dedicated usage, not a total VRAM claim; the `w1-t7b` counters also
+      confirmed the upload counter now sums every decoded picture (4,816,097,280 B =
+      3,133,440 × 1537 decoded, not × 1482 presented).
 - [x] W1-T8 **Fallback matrix** — JPEG, forced no-HW encode, forced no-decode, renderer
       demotion. OpenH264 on Windows needs a dependency decision (ADR-010) — record as
       BLOCKED unless an ADR is accepted.
@@ -708,6 +736,74 @@
       HARDWARE_ACCELERATION_REPORT §9, ZERO_COPY_VALIDATION_REPORT §9, PROGRESS snapshot
       2026-12-12 (Phase W1). ADR-031 remains the Linux GTK/GL presenter decision and is not
       changed: Windows uses ADR-026's D3D11 renderer, already Accepted.
+      **2026-12-13 addendum**: HARDWARE_ACCELERATION_REPORT §9.6 row + §9.8,
+      ZERO_COPY_VALIDATION_REPORT §9.4, ARCHITECTURE §13.4 as-built colour note,
+      TESTING §9.4a row, TASKS W1-T7, PROGRESS snapshot 2026-12-13.
+- [x] W1-T10 **P8 — Windows D3D11VA (NVDEC) hardware decode** (ADR-032). Own SPS/PPS/slice
+      parser, DXVA three-buffer submission, MB-aligned NV12 texture array + SPS crop,
+      bounded `E_PENDING` retry, `SSC_FORCE_NO_HW_DECODE` / `SSC_FORCE_NO_D3D11VA`, decode
+      thread rebuilds ≤2 then JPEG demotion, first-error-wins reporting.
+      **VERIFIED ON REAL WINDOWS 2026-12-13**: `d3d11va_decodes_into_a_gpu_texture` passes;
+      sessions decode through `decoder_backend="D3D11VA hardware H.264 (DXVA VLD, NV12,
+      NVDEC engine)"` with viewer `stage_z=Z1 (GPU→GPU only)`, `gpu_to_cpu_bytes=0`,
+      decode p50 0.14–0.22 ms. Parser bugs found by the mission fixed with regression tests
+      (`a_p_slice_reference_count_override_parses`, `first_failure_survives_a_later_submit_failure`).
+- [x] W1-T11 **P9 — 120 FPS mission: sustained-presentation evidence.**
+      **VERIFIED ON REAL WINDOWS 2026-12-13** (loopback, release, RTX 3050):
+      150 s `nv120-f` (116.0–116.5 fps), 5 min `nv120-b2` (134/134 samples
+      ≥110 fps, mean 116.1, 115.0–117.1) and 10 min `nv120-c3` (268/268 ≥110,
+      mean 116.0, 114.8–117.3; arrivals 70,436, `queue_drops=0`, encode p50
+      2.34 ms, decode 0.148 ms, present 0.129 ms, e2e p50 2.8 ms,
+      `dropped_frames=6`, Z0→Z1, PCIe copies 0, reconnects 0). The 116-vs-120
+      gap is the ≈117 fps DWM composition cadence, not the pipeline. Bench
+      pitfalls fixed on the way: occluded animation window (P6, topmost),
+      MediaCaps-vs-auth race pinning JPEG (P7, cached probe + 2 s host window).
+      Scenario drills run 2026-12-13: **E** `nv120-e2` — resolution change
+      demoted the live session to JPEG (viewer switch accepted, ≈90–98 fps at
+      1600×900, no crash/reconnect); **F** `nv120-f2` — real TDR
+      (`tools/tdr-hog`, `0x887A0006`, `nvlddmkm` Event 153) was isolated to the
+      offending process and the session survived a ≈3 s freeze at 116 fps with
+      `reconnects=0`. Full-adapter removal and the viewer rebuild-on-device-loss
+      path remain untested (unsafe / not reached); see
+      HARDWARE_ACCELERATION_REPORT §9.6/§9.11 and PERFORMANCE_OPTIMIZATION_LOG
+      P8/P9.
+- [x] W1-T12 **P10 — Docs for the D3D11VA + 120 fps work.** ADR-032; ARCHITECTURE §13.1
+      Windows viewer paragraph; TESTING §9.4a rows + session-state measurement rule;
+      HARDWARE_ACCELERATION_REPORT §9.1/§9.6/§9.9; ZERO_COPY_VALIDATION_REPORT §9.5;
+      `PERFORMANCE_OPTIMIZATION_LOG.md` P1–P4; PROGRESS 2026-12-13 snapshot. No commits made
+      (mission constraint).
+- [x] W1-T13 **P10 — Latency-first metrics + controlled decoder rebuild + D/G/H drills.**
+      Added `queue_ms_p50/p95` (frame age at decode-thread dequeue) end to end and the
+      test-only `SSC_INJECT_DECODE_FAIL_AT/EVERY` hook with unit test. **VERIFIED ON REAL
+      WINDOWS 2026-12-13**: `nv120-f1` one-shot injection → rebuild #1, same session at
+      116.1 fps (e2e p50 2.7, queue p50 2.3 ms); `nv120-f2` recurring injection → rebuilds
+      #1/#2 → exhaustion → attempt ends `retrying on JPEG` with `fallback_reason` (rejoin
+      blocked by rotated pairing code in the harness — by design). High-motion `nv120-g`:
+      115.6 fps, e2e p50 3.5 / p95 4.2 / p99 4.9 ms, queue p50 3.2 ms, `queue_drops=0`.
+      High-detail `nv120-h`: 114.8 fps, e2e p50 3.1 / p95 4.2 / p99 5.7 ms (one 32.7 window),
+      encode p50 2.4 ms. Injection is **not** device-loss evidence (§9.12). Scenario D
+      `nv120-d` (8 cycles): 0 leftovers, all ports freed, flat WS/handles — **but** H.264
+      negotiated in only 2/8 short cycles and the other cycles ran JPEG at 16–69 fps, so
+      the "final ≥110 fps" row stayed open. Docs: TESTING §9.4a, HARDWARE §9.6/§9.12,
+      PERFORMANCE_OPTIMIZATION_LOG P10.
+- [x] W1-T14 **Start/stop fallback root cause + acceptance in the failure regime.** The
+      D-cycle JPEG outcome was a host-side `AcquireNextFrame 0x887A0001` being treated as
+      fatal; now mapped to recoverable `DeviceLost` → bounded duplication re-create (≤3)
+      with a live size-change guard. **VERIFIED ON REAL WINDOWS 2026-12-14**: `nv120-d`
+      30/30 cycles H.264 HW→HW at `stream_fps=30` **and** 30/30 at 120 fps (115.0–117.0
+      presented, e2e p50 2.5–2.7 ms), 0 JPEG switches, 0 leftovers, all ports freed
+      (§9.13/§9.14). 10-minute reruns: High Detail `nv120-g10` p50 114.7 fps, 259/267
+      windows ≥110 (all dips OS-side delivery, `queue_drops=0`), e2e p50 2.7/p99 3.7 ms;
+      High Motion `nv120-h10` 270/270 ≥110, p50 115.9, e2e p50 3.0/p99 3.7 ms — the 32.7 ms
+      outlier did not repeat (§9.14, P11).
+- [x] W1-T15 **8-scenario device-rebuild matrix + real NSIS install test (2026-12-14).**
+      `SSC_INJECT_FAIL=decode|setup|rebuild|present` + comma-list `AT`; `nv120-rebuild.sh`
+      → 21/21 assertions PASS (setup/rebuild/present/decode fail, rebuild #1/#2, exhaustion,
+      JPEG demotion, cleanup) — software injection only, never device-loss evidence (§9.15).
+      Real NSIS 1.0.2 silent install (currentUser): two installed instances, H.264 session
+      (e2e p50 3.2 ms), input moved the host cursor with `control_active=true`, host
+      disconnect, graceful close, silent uninstall, 0 leftovers; user config kept by design.
+      Installer is **unsigned**; MSI install needs UAC → documented for the human, not run.
 
 ## Post-M9 backlog (do not start without a milestone + ADR)
 

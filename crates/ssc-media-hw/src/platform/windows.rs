@@ -23,8 +23,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
 /// DXVA2 "H.264 VLD, no FGT" profile GUID (documented, stable).
@@ -56,6 +56,7 @@ mod sys {
             height: u32,
             fps: u32,
             bitrate_kbps: u32,
+            rgb_input: u32,
             out: *mut *mut SscNvencEncoder,
             err: *mut c_char,
             err_cap: u32,
@@ -260,23 +261,41 @@ pub struct NvencEncoder {
     width: u32,
     height: u32,
     last_texture_input: bool,
+    /// True when the stream signals BT.601 because NVENC converts BGRA
+    /// surfaces itself; false when the caller supplies BT.709 NV12.
+    /// Signalled in the SPS VUI so the viewer converts with the same matrix.
+    rgb_input: bool,
 }
 
 impl NvencEncoder {
+    /// A session fed CPU-converted NV12 (`nv12::bgra_to_nv12`, BT.709).
     pub fn new(width: u32, height: u32, fps: u32, bitrate_kbps: u32) -> Result<Self, MediaError> {
         let device = create_d3d11_device()?;
-        Self::with_device(&device, width, height, fps, bitrate_kbps)
+        Self::open(&device, width, height, fps, bitrate_kbps, false)
     }
 
     /// Open the session on an existing D3D11 device. Texture inputs must come
     /// from the same device (e.g. the capture adapter), so callers that own
     /// the capture surface use this instead of [`NvencEncoder::new`].
+    /// Such a session encodes BGRA textures; the stream signals the BT.601
+    /// matrix NVENC applies to them (measured, `mf_decode.rs`).
     pub fn with_device(
         device: &ID3D11Device,
         width: u32,
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+    ) -> Result<Self, MediaError> {
+        Self::open(device, width, height, fps, bitrate_kbps, true)
+    }
+
+    fn open(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        rgb_input: bool,
     ) -> Result<Self, MediaError> {
         if forced_off("SSC_FORCE_NO_HW") || forced_off("SSC_FORCE_NO_NVENC") {
             return Err(MediaError::Unavailable(
@@ -303,6 +322,7 @@ impl NvencEncoder {
                 height,
                 fps,
                 bitrate_kbps,
+                u32::from(rgb_input),
                 &mut handle,
                 err.as_mut_ptr(),
                 ERR_CAP as u32,
@@ -328,6 +348,7 @@ impl NvencEncoder {
             width,
             height,
             last_texture_input: false,
+            rgb_input,
         })
     }
 
@@ -364,11 +385,18 @@ impl NvencEncoder {
     }
 
     /// Encode one NV12 frame into `out`; returns the packet metadata.
+    /// Only for sessions opened with [`NvencEncoder::new`]: the stream
+    /// signals BT.709, which is what `nv12::bgra_to_nv12` produces.
     pub fn encode_nv12(
         &mut self,
         nv12: &[u8],
         out: &mut [u8],
     ) -> Result<EncodedPacket, MediaError> {
+        if self.rgb_input {
+            return Err(MediaError::InvalidInput(
+                "session was opened for BGRA texture input (signals BT.601)".into(),
+            ));
+        }
         if nv12.len() < self.nv12_len() {
             return Err(MediaError::InvalidInput(format!(
                 "NV12 buffer {} bytes, need {}",
@@ -428,11 +456,18 @@ impl NvencEncoder {
     /// the resource on the GPU. The texture must be exactly the session size;
     /// a different size means the desktop changed mode, and the caller must
     /// re-create the session rather than encode a cropped frame silently.
+    /// Only for sessions opened with [`NvencEncoder::with_device`]: NVENC
+    /// converts the surface with BT.601, which the stream signals.
     pub fn encode_texture(
         &mut self,
         texture: &ID3D11Texture2D,
         out: &mut [u8],
     ) -> Result<EncodedPacket, MediaError> {
+        if !self.rgb_input {
+            return Err(MediaError::InvalidInput(
+                "session was opened for NV12 input (signals BT.709)".into(),
+            ));
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: writes into a live stack struct of the declared type.
         #[allow(unsafe_code)]
@@ -606,6 +641,15 @@ impl DesktopDuplicator {
         match result {
             Ok(()) => {}
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            // INVALID_CALL is how a duplication reports that its own state
+            // went bad (mode change, compositor churn, a stale interface).
+            // The interface is dead either way, so hand it to the caller as
+            // recoverable: recreate() builds a fresh one at the current mode.
+            Err(e) if e.code() == DXGI_ERROR_INVALID_CALL => {
+                return Err(MediaError::DeviceLost(format!(
+                    "desktop duplication state invalid ({e}); call recreate()"
+                )))
+            }
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                 return Err(MediaError::DeviceLost(format!(
                     "desktop duplication access lost ({e}); call recreate()"

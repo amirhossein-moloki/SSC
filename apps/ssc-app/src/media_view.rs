@@ -58,20 +58,31 @@ fn hardware_decode_available() -> bool {
 }
 
 /// True only when an H.264 receive leg exists on this machine, plus whether
-/// that leg is hardware-backed. Windows needs an activatable decoder MFT plus
-/// a D3D11 renderer (the MFT may be a software transform, which is reported as
-/// such); Linux needs either NVDEC or the OpenH264 software decoder to decode
-/// the probe stream. Swap-chain creation is still verified per session (a
-/// failure there demotes to JPEG via reconnect).
+/// that leg is hardware-backed. Windows needs an activatable decoder (NVDEC
+/// via CUDA↔D3D11 interop, or a Media Foundation transform) plus a D3D11
+/// renderer; Linux needs either NVDEC or the OpenH264 software decoder to
+/// decode the probe stream. Swap-chain creation is still verified per session
+/// (a failure there demotes to JPEG via reconnect).
 fn native_decode() -> Option<bool> {
+    // The probe creates a GPU device and a decoder; under load that takes long
+    // enough to miss the host's MediaCaps read window if run per caps build.
+    static PROBE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *PROBE.get_or_init(probe_native_decode)
+}
+
+fn probe_native_decode() -> Option<bool> {
     if crate::media_host::force_no_hw() {
         return None;
     }
     #[cfg(windows)]
     {
-        let decoder = ssc_media_hw::probe_h264_decoder_mft().ok()?;
+        let d3d11va = ssc_media_hw::probe_h264_d3d11va().is_ok();
+        let mft = ssc_media_hw::probe_h264_decoder_mft().ok();
+        if !d3d11va && mft.is_none() {
+            return None;
+        }
         ssc_render::probe().ok()?;
-        Some(decoder.hardware)
+        Some(d3d11va || mft.is_some_and(|decoder| decoder.hardware))
     }
     #[cfg(target_os = "linux")]
     {
@@ -117,7 +128,7 @@ fn caps_for_h264(h264: bool, hw: bool) -> MediaCaps {
         hw_decode: h264 && hw,
         max_width: 3840,
         max_height: 2160,
-        max_fps: 60,
+        max_fps: ssc_core::settings::MAX_STREAM_FPS,
         audio: AudioCaps {
             opus_48k_stereo: true,
         },

@@ -366,9 +366,38 @@ the plane rectangle covers the video **frame** container (the canvas is hidden o
 and is reported on every status tick, not through `requestAnimationFrame`. The status file now
 carries `video_rect`, `fallback_reason` and `e2e_ms_p50/p95/p99`. Measured on real Windows:
 host `Z0` with zero transfer bytes, viewer `Z2` (one NV12 upload + one GPU blit per frame),
-capture→presented p50 12.1 ms. The viewer is limited to the software MFT because driver 610.88
-registers no hardware H.264 decoder MFT; a D3D11VA implementation would need its own slice
-parser and is not built.
+capture→presented p50 12.1 ms with the software MFT.
+
+**Windows viewer hardware decode, D3D11VA (2026-12-13, ADR-032):** driver 610.88 registers no
+hardware H.264 decoder MFT, but it does expose D3D11VA H.264 (DXVA VLD, NV12) on the NVDEC
+engine, and the viewer now decodes there. `ssc-media-hw::platform::d3d11va` parses SPS/PPS and
+the slice header itself (`h264.rs`, frame pictures, I/P slices; B, fields, reference-list
+modification and adaptive marking are rejected up front) and submits every picture as the
+mandatory three-buffer set — `DXVA_PicParams_H264`, padded Annex-B with short-format
+`DXVA_Slice_H264_Short` entries for `ConfigBitstreamRaw=2`, then decodes into a macroblock
+aligned NV12 texture array and crops with the SPS rectangle (1088 coded lines for 1080p).
+`E_PENDING` is retried with a bounded backoff, `SSC_FORCE_NO_HW_DECODE=1` /
+`SSC_FORCE_NO_D3D11VA=1` force the MFT path, and an init or decode failure rebuilds the
+device/decoder/swap chain at most twice per session before the attempt ends in the JPEG
+demotion. The decoder reports hardware with zero upload copies, so the viewer grades `Z1
+(GPU→GPU only)`; measured 2026-12-13 (release, loopback, this machine): 116.0–116.5 fps
+presented for 150 s, decode p50 0.14–0.22 ms, present p50 0.12–0.14 ms, capture→presented p50
+2.6–2.9 ms, zero queue drops, zero GPU↔CPU bytes (run `out/w1/nv120-f`); sustained 116 fps
+over 5 minutes (`nv120-b2`: 134/134 samples ≥110 fps) and 10 minutes (`nv120-c3`: 268/268
+samples ≥110 fps, arrivals ≈118/s, `dropped_frames` 6, Z0→Z1, zero PCIe copies; the
+116-vs-120 gap is the ≈117 fps desktop composition cadence). Degradation drills
+(2026-12-13): a mid-session display-mode change invalidates duplication
+(`AcquireNextFrame` `0x887A0001`) and the host demotes the **live** session to
+JPEG at the new size with a `MediaSwitch` (run `nv120-e2`); since 2026-12-14
+the same `0x887A0001` without a size change is treated as a **recoverable**
+duplication failure — the host re-creates the duplication interface (bounded at
+3 per session) and continues H.264, and only a post-recovery size change
+demotes (fix for the start/stop JPEG fallbacks, see HARDWARE_ACCELERATION_REPORT
+§9.13; acceptance 30/30 cycles at 120 fps, §9.14). A real TDR is
+isolated by the OS to the offending process on Windows 11, and the session
+survives a ≈3 s freeze without reconnect or codec change (run `nv120-f2`).
+The software MFT is still the automatic fallback when the probe or the decode
+says no.
 
 ### 13.2 Capture adapters (host)
 
@@ -409,6 +438,10 @@ trait VideoEncoder {
   - Linux: VA surface → DMA-BUF export → Vulkan external memory (Wayland); X11 path uploads
     decoded RGBA (one copy).
 - YUV→RGB, range and BT.709 correction happen in the fragment shader (GPU), not on CPU.
+  As built on Windows (2026-12-13): the D3D11 VideoProcessor is configured from the matrix and
+  range the stream signals in the SPS VUI — the NVENC texture path really converts with
+  BT.601 limited (measured: pure red → YUV 81/90/240), the CPU NV12 path with BT.709 limited —
+  so the renderer never assumes a fixed matrix.
 - Present on arrival (JPEG) or on the presentation clock (ADR-023).
 
 ### 13.5 Transport (protocol v2)

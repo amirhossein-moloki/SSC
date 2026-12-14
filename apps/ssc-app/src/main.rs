@@ -562,8 +562,8 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
         let body = format!(
             "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
              viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n\
-             host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n\
-             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
+             host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={} arrival_fps={:.1} arrivals={} held={} queue_drops={} sent={} queue_depth_max={} encode_ms_p50={:.3} encode_ms_p95={:.3} encode_ms_p99={:.3}\n\
+             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} queue_ms_p50={:.1} queue_ms_p95={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
             host.running,
             host.state,
             host.port,
@@ -602,6 +602,15 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             host.cpu_to_gpu_bytes,
             host.gpu_to_gpu_bytes,
             host.cpu_copy_bytes,
+            host.arrival_fps,
+            host.arrivals,
+            host.held,
+            host.queue_drops,
+            host.sent,
+            host.queue_depth_max,
+            host.encode_ms_p50,
+            host.encode_ms_p95,
+            host.encode_ms_p99,
             viewer.video_codec,
             viewer.stage_z,
             viewer.native_video,
@@ -614,6 +623,8 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.e2e_ms_p50,
             viewer.e2e_ms_p95,
             viewer.e2e_ms_p99,
+            viewer.queue_ms_p50,
+            viewer.queue_ms_p95,
             viewer.dropped_frames,
             viewer.decode_ms,
             viewer.present_ms,
@@ -697,6 +708,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // Headless hooks for smoke tests: start a host (env-provided port/code)
             // and/or connect as a viewer ("addr|code").
+            // Warm the receive-leg probe so the viewer's MediaCaps is built
+            // instantly at connect time (the host reads it within 2 s of auth).
+            std::thread::spawn(|| {
+                let _ = crate::media_view::viewer_caps_with(false, false);
+            });
             if std::env::var("SSC_AUTOSTART_HOST").as_deref() == Ok("1") {
                 let port = std::env::var("SSC_HOST_PORT")
                     .ok()

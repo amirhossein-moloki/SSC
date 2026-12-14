@@ -120,7 +120,9 @@ impl Default for NetworkSettings {
 }
 
 pub const MIN_STREAM_FPS: u16 = 15;
-pub const MAX_STREAM_FPS: u16 = 60;
+/// Upper bound for the negotiated stream rate. 120 (not 60): the NVIDIA
+/// 120 FPS mission measures real 1080p120 host→viewer throughput.
+pub const MAX_STREAM_FPS: u16 = 120;
 pub const MIN_QUALITY: u8 = 50;
 pub const MAX_QUALITY: u8 = 85;
 pub const MIN_PREVIEW_FPS: u8 = 1;

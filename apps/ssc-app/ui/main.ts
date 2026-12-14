@@ -1028,6 +1028,21 @@ window.addEventListener("resize", scheduleVideoRect);
 document.addEventListener("fullscreenchange", scheduleVideoRect);
 new ResizeObserver(scheduleVideoRect).observe(remoteCanvas);
 
+// The native plane's rect is in physical pixels; moving the window to a
+// display with another scale factor changes devicePixelRatio without a resize.
+function watchDevicePixelRatio(): void {
+  const query = matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+  query.addEventListener(
+    "change",
+    () => {
+      scheduleVideoRect();
+      watchDevicePixelRatio();
+    },
+    { once: true },
+  );
+}
+watchDevicePixelRatio();
+
 function renderViewer(snapshot: ViewerSnapshot): void {
   lastViewer = snapshot;
   if (snapshot.running) {
@@ -1260,7 +1275,7 @@ const SETTING_DEFS: SettingDef[] = [
   { key: "network.viewer_bind", category: "network", label: "Viewer local interface", kind: "interface", help: "Auto lets the OS choose the source address. A specific address pins the outgoing socket." },
   { key: "network.host_port", category: "network", label: "Default host port", kind: "number", min: 1, max: 65535, help: "Used by the Host panel and the tray start action." },
 
-  { key: "performance.stream_fps", category: "performance", label: "Stream frame rate", kind: "number", min: 15, max: 60, help: "Capture/encode target for new sessions. The adaptive floor stays at 15 fps." },
+  { key: "performance.stream_fps", category: "performance", label: "Stream frame rate", kind: "number", min: 15, max: 120, help: "Capture/encode target for new sessions. The adaptive floor stays at 15 fps." },
   { key: "performance.jpeg_quality", category: "performance", label: "JPEG quality", kind: "number", min: 50, max: 85, help: "Starting quality for new sessions (ADR-004 range 50–85)." },
   { key: "performance.adaptive", category: "performance", label: "Adaptive quality/fps", kind: "bool", help: "On: the host lowers quality then fps under load. Off: quality and fps stay fixed." },
   { key: "performance.preview_fps", category: "performance", label: "Preview frame rate", kind: "number", min: 1, max: 60, help: "Local diagnostics preview capture rate." },

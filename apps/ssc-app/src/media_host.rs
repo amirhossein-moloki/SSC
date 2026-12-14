@@ -37,6 +37,10 @@ pub fn force_no_zc() -> bool {
 
 /// H.264 target bitrate: SPEC §12.4 (4–10 Mbps at 1080p30), scaled by pixel
 /// count so higher resolutions stay inside the tested envelope.
+/// Encoder→network queue capacity. The sender drops the newest unit when it
+/// is full, so this depth is also the backpressure bound the status reports.
+const ENCODER_QUEUE: u8 = 4;
+
 fn bitrate_kbps(width: u32, height: u32) -> u32 {
     const BASE: f64 = 6000.0;
     let scale = (f64::from(width) * f64::from(height)) / (1920.0 * 1080.0);
@@ -95,6 +99,9 @@ pub struct H264Packet {
     /// payload, so only the host encoder thread reads this (drop recovery).
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub keyframe: bool,
+    /// Wall time of the encode call that produced this unit (microseconds).
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub encode_us: u32,
 }
 
 /// A capture source plus the frame that was in flight (Linux demotion handoff).
@@ -107,7 +114,10 @@ type ParkedCapture = (
 #[cfg(target_os = "linux")]
 type CapturePair = (Box<dyn ssc_capture::CaptureSource>, ssc_capture::Frame);
 
-/// Per-frame copy counters for the accelerated capture→encode stage (ADR-027).
+/// Per-frame copy counters for the accelerated capture→encode stage (ADR-027)
+/// and the stage counters of the NVIDIA 120 FPS measurement: duplication
+/// arrivals, frames discarded before encode, encoded units, queue depth and
+/// network sends.
 #[derive(Default, Debug)]
 pub struct StageCounters {
     pub frames: AtomicU64,
@@ -116,6 +126,13 @@ pub struct StageCounters {
     pub cpu_to_gpu_bytes: AtomicU64,
     pub gpu_to_gpu_bytes: AtomicU64,
     pub cpu_copy_bytes: AtomicU64,
+    pub arrivals: AtomicU64,
+    pub held: AtomicU64,
+    pub sent: AtomicU64,
+    /// Queue depth samples (units waiting between encoder and network).
+    pub queue_depth_sum: AtomicU64,
+    pub queue_depth_max: AtomicU64,
+    pub queue_samples: AtomicU64,
 }
 
 impl StageCounters {
@@ -186,7 +203,7 @@ pub fn spawn_encoder_with_capture(
 ) -> Result<MediaRx, (String, Option<CapturePair>)> {
     let width = first.width & !1;
     let height = first.height & !1;
-    let (tx, rx) = tokio::sync::mpsc::channel::<H264Packet>(4);
+    let (tx, rx) = tokio::sync::mpsc::channel::<H264Packet>(usize::from(ENCODER_QUEUE));
     let counters = Arc::new(StageCounters::default());
     let dead = Arc::new(AtomicBool::new(false));
     let death_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -276,6 +293,8 @@ pub fn spawn_encoder_with_capture(
                     .cpu_copy_bytes
                     .fetch_add(nv12.len() as u64, Ordering::Relaxed);
                 let ts_us = current.captured_at_us;
+                counter_clone.arrivals.fetch_add(1, Ordering::Relaxed);
+                let encode_started = Instant::now();
                 match encoder.encode_nv12(&nv12, &mut out) {
                     Ok(packet) => {
                         counter_clone
@@ -286,6 +305,7 @@ pub fn spawn_encoder_with_capture(
                             ts_us,
                             data: out[..packet.size].to_vec(),
                             keyframe: packet.is_keyframe_hint,
+                            encode_us: encode_started.elapsed().as_micros() as u32,
                         };
                         match tx.try_send(pkt) {
                             Ok(()) => {}
@@ -358,9 +378,23 @@ pub fn spawn_encoder(fps: u32) -> Result<MediaRx, String> {
 #[cfg(windows)]
 const MAX_DUPLICATION_RECREATIONS: u32 = 3;
 
+/// The grid deadline to encode against this iteration. A slot overdue by at
+/// most two intervals is kept — the next composed frame fills it late — so
+/// the beat between the compositor and the grid cannot silently drop slots.
+/// Past that the slots are genuinely gone and the grid re-anchors instead of
+/// bursting a backlog.
+#[cfg(windows)]
+fn slot_deadline(now: Instant, deadline: Instant, interval: Duration) -> Instant {
+    if now.duration_since(deadline) > interval * 2 {
+        now
+    } else {
+        deadline
+    }
+}
+
 #[cfg(windows)]
 fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<H264Packet>(4);
+    let (tx, rx) = tokio::sync::mpsc::channel::<H264Packet>(usize::from(ENCODER_QUEUE));
     let counters = Arc::new(StageCounters::default());
     let dead = Arc::new(AtomicBool::new(false));
     let death_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -413,10 +447,12 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
 
             let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
             // `AcquireNextFrame` returns as soon as the desktop changes, which on
-            // a 144 Hz monitor is far above the negotiated rate. Encoding every
+            // a 164 Hz monitor is far above the negotiated rate. Encoding every
             // arrival would send the negotiated bitrate many times over, so the
-            // loop keeps its own grid and drops arrivals that land early.
-            let _ = &frame_interval;
+            // loop keeps its own grid: an early arrival is held until the next
+            // grid slot (at most one refresh of staleness) instead of being
+            // discarded, which would beat arrivals against the grid and starve
+            // the encoder far below the negotiated rate.
             let mut out = vec![0u8; width as usize * height as usize];
             let mut next_deadline = Instant::now();
             let mut luid_reported = false;
@@ -424,18 +460,21 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
             let mut since_keyframe = 0u32;
             loop {
                 let now = Instant::now();
-                let mut timeout_ms = next_deadline
-                    .saturating_duration_since(now)
+                next_deadline = slot_deadline(now, next_deadline, frame_interval);
+                // A slot that is overdue by less than that is kept: the next
+                // arrival is encoded late for it, so the 120 Hz cadence loses
+                // no frames to the beat between the grid and the compositor.
+                let remaining = next_deadline.saturating_duration_since(Instant::now());
+                // A composed frame can land just after the slot; wait one
+                // interval more and take it late rather than losing the slot.
+                let timeout_ms = (remaining + frame_interval)
                     .as_millis()
                     .min(u128::from(u32::MAX)) as u32;
-                if now >= next_deadline {
-                    // Behind schedule: resynchronize instead of bursting the
-                    // frames that piled up while the encoder was busy.
-                    next_deadline = now + frame_interval;
-                    timeout_ms = 0;
-                }
                 let frame = match duplicator.acquire(timeout_ms) {
-                    Ok(Some(frame)) => frame,
+                    Ok(Some(frame)) => {
+                        counter_clone.arrivals.fetch_add(1, Ordering::Relaxed);
+                        frame
+                    }
                     Ok(None) => continue,
                     Err(ssc_media_hw::MediaError::DeviceLost(reason)) => {
                         pending_recreations += 1;
@@ -454,6 +493,24 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                                     reason = %reason,
                                     "desktop duplication re-created after a device loss"
                                 );
+                                // A mode change also surfaces as an invalid
+                                // duplication. The encoder is bound to the
+                                // negotiated size, so a changed desktop size
+                                // cannot continue here — demote with the real
+                                // reason instead of encoding mismatched frames.
+                                let (new_w, new_h) = duplicator.dimensions();
+                                if (new_w, new_h) != (width, height) {
+                                    fail(
+                                        &dead_clone,
+                                        &reason_clone,
+                                        format!(
+                                            "desktop size changed to {new_w}x{new_h} after \
+                                             duplication re-creation; the accelerated path \
+                                             cannot follow a live mode change"
+                                        ),
+                                    );
+                                    break;
+                                }
                                 continue;
                             }
                             Err(e) => {
@@ -468,11 +525,14 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                     }
                 };
                 pending_recreations = 0;
-                if Instant::now() < next_deadline {
-                    // Early arrival: release it and wait for the next grid slot.
-                    // The duplication always holds the newest desktop image, so
-                    // nothing is lost except a redundant encode.
-                    continue;
+                let early = next_deadline.saturating_duration_since(Instant::now());
+                if !early.is_zero() {
+                    // Early arrival: hold it to the grid slot (at most one
+                    // refresh stale) instead of discarding it, so a capture
+                    // rate above the negotiated rate cannot beat against the
+                    // grid and starve the encoder.
+                    counter_clone.held.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(early);
                 }
                 if !luid_reported {
                     luid_reported = true;
@@ -495,9 +555,15 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                     );
                     break;
                 }
-                next_deadline = Instant::now() + frame_interval;
                 let capture_ts_us = ssc_capture::now_us();
-                match encoder.encode_surface(&frame, &mut out) {
+                let encode_started = Instant::now();
+                let outcome = encoder.encode_surface(&frame, &mut out);
+                // The next slot is one interval after this encode started:
+                // re-basing on the clock after the encode would add the encode
+                // time to every period, and a fixed `+=` grid lets lateness
+                // pile up into skipped slots.
+                next_deadline = encode_started + frame_interval;
+                match outcome {
                     Ok(packet) => {
                         // Copy accounting comes from the encoder's own record
                         // of the path it just used (ADR-027), never from an
@@ -519,7 +585,18 @@ fn run_spawn_encoder(fps: u32) -> Result<MediaRx, String> {
                             ts_us: capture_ts_us,
                             data: out[..packet.size].to_vec(),
                             keyframe: packet.is_keyframe_hint,
+                            encode_us: encode_started.elapsed().as_micros() as u32,
                         };
+                        // Units queued behind the network sender (capacity 4).
+                        counter_clone.queue_depth_sum.fetch_add(
+                            u64::from(ENCODER_QUEUE.saturating_sub(tx.capacity() as u8)),
+                            Ordering::Relaxed,
+                        );
+                        counter_clone.queue_samples.fetch_add(1, Ordering::Relaxed);
+                        let queued = u64::from(ENCODER_QUEUE.saturating_sub(tx.capacity() as u8));
+                        counter_clone
+                            .queue_depth_max
+                            .fetch_max(queued, Ordering::Relaxed);
                         let is_keyframe = pkt.keyframe;
                         match tx.try_send(pkt) {
                             Ok(()) => {
@@ -603,5 +680,17 @@ mod tests {
         assert_eq!(counters.z_grade(), "Z1");
         counters.cpu_to_gpu_bytes.store(1024, Ordering::Relaxed);
         assert_eq!(counters.z_grade(), "Z2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_is_kept_until_it_is_two_intervals_late() {
+        let interval = Duration::from_millis(8);
+        let deadline = Instant::now();
+        assert_eq!(slot_deadline(deadline, deadline, interval), deadline);
+        let slightly_late = deadline + Duration::from_millis(9);
+        assert_eq!(slot_deadline(slightly_late, deadline, interval), deadline);
+        let stalled = deadline + Duration::from_millis(17);
+        assert_eq!(slot_deadline(stalled, deadline, interval), stalled);
     }
 }
