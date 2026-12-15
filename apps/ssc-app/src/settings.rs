@@ -373,6 +373,27 @@ mod tests {
     }
 
     #[test]
+    fn v1_config_file_keeps_its_theme_and_migrates_to_current_schema() {
+        let dir = temp_dir("v1-migrate");
+        std::fs::write(
+            dir.join(SETTINGS_FILE),
+            r#"{"version":1,"general":{"theme":"light","remember_last_role":false,"minimize_to_tray":true},"performance":{"stream_fps":45}}"#,
+        )
+        .expect("v1 write");
+        let (loaded, warnings) = load(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.general.theme, ssc_core::settings::Theme::Light);
+        assert!(!loaded.general.remember_last_role);
+        assert_eq!(loaded.performance.stream_fps, 45);
+        assert_eq!(loaded.version, SETTINGS_VERSION);
+        save(&dir, &loaded).expect("save migrated");
+        let text = std::fs::read_to_string(settings_path(&dir)).expect("read migrated");
+        assert!(text.contains("\"version\": 2"), "{text}");
+        assert!(text.contains("\"theme\": \"light\""), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn corrupt_json_falls_back_to_defaults() {
         let dir = temp_dir("corrupt");
         std::fs::write(dir.join(SETTINGS_FILE), "{not json").expect("write");

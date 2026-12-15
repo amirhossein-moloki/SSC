@@ -3734,7 +3734,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-app"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "gtk",
  "if-addrs",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-audio"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "audiopus",
  "cpal",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-capture"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "dbus",
  "jpeg-encoder",
@@ -3780,7 +3780,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-cli"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "clap",
  "png",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "bincode",
  "serde",
@@ -3807,7 +3807,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-input"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "enigo",
  "ssc-core",
@@ -3815,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-media-hw"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "cc",
  "openh264",
@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-net"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "getrandom 0.3.4",
  "rcgen",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "ssc-render"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "ssc-media-hw",
  "thiserror 2.0.21",

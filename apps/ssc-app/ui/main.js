@@ -4,7 +4,8 @@ if (!tauri) {
     throw new Error("Tauri runtime is not available (run inside the SSC app)");
 }
 const invoke = tauri.core.invoke;
-const toastEl = document.querySelector("#toast");
+const $ = (selector) => document.querySelector(selector);
+const toastEl = $("#toast");
 let toastTimer;
 function toast(message, tone = "info") {
     toastEl.textContent = message;
@@ -19,17 +20,58 @@ function toast(message, tone = "info") {
 }
 function setBusy(button, busy, label) {
     if (!button.dataset.idleLabel) {
-        button.dataset.idleLabel = button.textContent ?? "";
+        button.dataset.idleLabel = button.textContent?.trim() ?? "";
     }
     button.disabled = busy;
     button.setAttribute("aria-busy", String(busy));
     button.textContent = busy ? label : button.dataset.idleLabel;
 }
-const confirmDialog = document.querySelector("#confirm");
-const confirmTitle = document.querySelector("#confirm-title");
-const confirmMessage = document.querySelector("#confirm-message");
-const confirmOk = document.querySelector("#confirm-ok");
-const confirmCancel = document.querySelector("#confirm-cancel");
+function copyText(value, what) {
+    const text = value.trim();
+    if (text.length === 0 || text === "–") {
+        return;
+    }
+    const fallback = () => {
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.append(area);
+        area.select();
+        let ok = false;
+        try {
+            ok = document.execCommand("copy");
+        }
+        catch {
+            ok = false;
+        }
+        area.remove();
+        return ok;
+    };
+    const done = () => toast(`${what} copied`);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        void navigator.clipboard.writeText(text).then(done, () => {
+            if (fallback()) {
+                done();
+            }
+            else {
+                toast(`Could not copy ${what.toLowerCase()}`, "error");
+            }
+        });
+    }
+    else if (fallback()) {
+        done();
+    }
+    else {
+        toast(`Could not copy ${what.toLowerCase()}`, "error");
+    }
+}
+const confirmDialog = $("#confirm");
+const confirmTitle = $("#confirm-title");
+const confirmMessage = $("#confirm-message");
+const confirmOk = $("#confirm-ok");
+const confirmCancel = $("#confirm-cancel");
 function confirmAction(options) {
     confirmTitle.textContent = options.title;
     confirmMessage.textContent = options.message;
@@ -62,17 +104,148 @@ function confirmAction(options) {
         confirmCancel.focus();
     });
 }
-const startBtn = document.querySelector("#start");
-const stopBtn = document.querySelector("#stop");
-const canvas = document.querySelector("#preview");
+const VIEW_META = {
+    home: { title: "Home", sub: "Choose how this device takes part in a session" },
+    host: { title: "Host", sub: "Share this screen with a viewer on your network" },
+    viewer: { title: "Viewer", sub: "Connect to a host screen and control it" },
+    diagnostics: { title: "Diagnostics", sub: "Local preview and live session counters" },
+};
+let currentView = "home";
+function setView(view, focus = false) {
+    currentView = view;
+    for (const name of Object.keys(VIEW_META)) {
+        $(`#view-${name}`).classList.toggle("active", name === view);
+    }
+    for (const button of Array.from(document.querySelectorAll(".nav .nav-item"))) {
+        if (button.dataset.view === view) {
+            button.setAttribute("aria-current", "page");
+        }
+        else {
+            button.removeAttribute("aria-current");
+        }
+    }
+    $("#page-title").textContent = VIEW_META[view].title;
+    $("#page-sub").textContent = VIEW_META[view].sub;
+    if (focus) {
+        $("#main").focus({ preventScroll: true });
+    }
+}
+for (const button of Array.from(document.querySelectorAll(".nav .nav-item"))) {
+    button.addEventListener("click", () => setView(button.dataset.view));
+}
+const HOST_STATS = [
+    { key: "h.frames", label: "frames", id: "host-frames" },
+    { key: "h.fps", label: "fps", id: "host-fps" },
+    { key: "h.quality", label: "quality", id: "host-quality" },
+    { key: "h.target_fps", label: "target fps", id: "host-target" },
+    { key: "h.control", label: "control", id: "host-control" },
+    { key: "h.audio_frames", label: "audio frames", id: "host-audio-frames" },
+    { key: "h.audio", label: "audio", id: "host-audio" },
+    { key: "h.codec", label: "codec", id: "host-codec" },
+    { key: "h.encoder", label: "encoder", id: "host-encoder" },
+    { key: "h.g2c", label: "gpu→cpu", id: "host-g2c" },
+    { key: "h.c2g", label: "cpu→gpu", id: "host-c2g" },
+    { key: "h.g2g", label: "gpu→gpu", id: "host-g2g" },
+    { key: "h.cpu_copy", label: "cpu copy", id: "host-cpu-copy" },
+    { key: "h.stage_z", label: "copy tier", id: "host-stage-z" },
+];
+const HOST_SUMMARY = ["h.frames", "h.fps", "h.quality", "h.target_fps", "h.control"];
+const VIEWER_STATS = [
+    { key: "v.size", label: "size", id: "viewer-size" },
+    { key: "v.frames", label: "frames", id: "viewer-frames" },
+    { key: "v.fps", label: "fps", id: "viewer-fps" },
+    { key: "v.render", label: "render", id: "viewer-render" },
+    { key: "v.rtt", label: "rtt", id: "viewer-rtt" },
+    { key: "v.reconnects", label: "reconnects", id: "viewer-reconnects" },
+    { key: "v.quality", label: "quality", id: "viewer-quality" },
+    { key: "v.target_fps", label: "target fps", id: "viewer-target" },
+    { key: "v.audio_frames", label: "audio frames", id: "viewer-audio-frames" },
+    { key: "v.audio_buf", label: "audio buffer", id: "viewer-audio-buf" },
+    { key: "v.codec", label: "codec", id: "viewer-codec" },
+    { key: "v.decoder", label: "decoder", id: "viewer-decoder" },
+    { key: "v.renderer", label: "renderer", id: "viewer-renderer-backend" },
+    { key: "v.decoded", label: "decoded", id: "viewer-decoded" },
+    { key: "v.presented_fps", label: "presented fps", id: "viewer-presented-fps" },
+    { key: "v.dropped", label: "dropped", id: "viewer-dropped" },
+    { key: "v.decode_ms", label: "decode", id: "viewer-decode-ms" },
+    { key: "v.present_ms", label: "present", id: "viewer-present-ms" },
+    { key: "v.g2c", label: "gpu→cpu", id: "viewer-g2c" },
+    { key: "v.c2g", label: "cpu→gpu", id: "viewer-c2g" },
+    { key: "v.g2g", label: "gpu→gpu", id: "viewer-g2g" },
+    { key: "v.cpu_copy", label: "cpu copy", id: "viewer-cpu-copy" },
+    { key: "v.stage_z", label: "copy tier", id: "viewer-stage-z" },
+    { key: "v.fallback", label: "fallback", id: "viewer-fallback" },
+];
+const VIEWER_SUMMARY = ["v.fps", "v.rtt", "v.quality", "v.size"];
+const PREVIEW_STATS = [
+    { key: "p.display_fps", label: "display", id: "display-fps" },
+    { key: "p.source_fps", label: "source", id: "source-fps" },
+    { key: "p.size", label: "size", id: "size" },
+    { key: "p.frames", label: "frames encoded", id: "frames" },
+    { key: "p.encode_ms", label: "last encode", id: "encode-ms" },
+];
+function renderStats(container, defs) {
+    const html = defs
+        .map((def) => {
+        const key = def.key.includes(".") ? def.key : `x.${def.key}`;
+        return `<div class="stat"><dt>${def.label}</dt><dd id="${def.id}" data-stat="${key}">–</dd></div>`;
+    })
+        .join("");
+    container.innerHTML = html;
+}
+function statDefsFor(keys, source) {
+    return keys
+        .map((key) => source.find((def) => def.key === key))
+        .filter((def) => def !== undefined);
+}
+function renderStatGroups() {
+    renderStats($("#host-summary"), statDefsFor(HOST_SUMMARY, HOST_STATS));
+    renderStats($("#host-details"), HOST_STATS);
+    renderStats($("#viewer-summary"), statDefsFor(VIEWER_SUMMARY, VIEWER_STATS));
+    renderStats($("#viewer-details"), VIEWER_STATS);
+    renderStats($("#preview-stats"), PREVIEW_STATS);
+    const diagHost = statDefsFor(["h.state", "h.peer", "h.addr", "h.fp"], [
+        { key: "h.state", label: "status", id: "" },
+        { key: "h.peer", label: "peer", id: "" },
+        { key: "h.addr", label: "address", id: "" },
+        { key: "h.fp", label: "fingerprint", id: "" },
+    ]);
+    renderStats($("#diag-host-identity"), diagHost);
+    renderStats($("#diag-host-stats"), HOST_STATS);
+    const diagViewer = statDefsFor(["v.state", "v.addr", "v.fp"], [
+        { key: "v.state", label: "status", id: "" },
+        { key: "v.addr", label: "host address", id: "" },
+        { key: "v.fp", label: "host fingerprint", id: "" },
+    ]);
+    renderStats($("#diag-viewer-identity"), diagViewer);
+    renderStats($("#diag-viewer-stats"), VIEWER_STATS);
+    renderStats($("#diag-preview-stats"), PREVIEW_STATS);
+}
+function setStat(key, value) {
+    for (const el of Array.from(document.querySelectorAll(`[data-stat="${key}"]`))) {
+        if (el.textContent !== value) {
+            el.textContent = value;
+        }
+    }
+}
+renderStatGroups();
+/* ------------------------------------------------------ preview (diagnostics) */
+const startBtn = $("#start");
+const stopBtn = $("#stop");
+const canvas = $("#preview");
 const context = canvas.getContext("2d");
-const placeholder = document.querySelector("#placeholder");
-const errorBox = document.querySelector("#error");
-const displayFpsEl = document.querySelector("#display-fps");
-const sourceFpsEl = document.querySelector("#source-fps");
-const sizeEl = document.querySelector("#size");
-const framesEl = document.querySelector("#frames");
-const encodeEl = document.querySelector("#encode-ms");
+const placeholder = $("#placeholder");
+const errorBox = $("#error");
+function showError(message) {
+    errorBox.textContent = message ?? "";
+}
+function setPlaceholder(text) {
+    const label = placeholder.querySelector("span");
+    if (label) {
+        label.textContent = text ?? "";
+    }
+    placeholder.style.display = text ? "" : "none";
+}
 const originBase = navigator.userAgent.includes("Windows")
     ? "http://ssc.localhost"
     : "ssc://localhost";
@@ -84,16 +257,6 @@ let lastSeq = 0;
 let displayed = 0;
 let windowStart = performance.now();
 let statsTimer;
-function showError(message) {
-    if (message) {
-        errorBox.textContent = message;
-        errorBox.style.display = "block";
-    }
-    else {
-        errorBox.textContent = "";
-        errorBox.style.display = "none";
-    }
-}
 function updateDisplayFps() {
     const now = performance.now();
     const elapsed = now - windowStart;
@@ -102,7 +265,7 @@ function updateDisplayFps() {
     }
     // Counts unique frames drawn (X-Frame-Seq changed), not fetch attempts.
     const fps = (displayed * 1000) / elapsed;
-    displayFpsEl.textContent = `${fps.toFixed(1)} fps`;
+    setStat("p.display_fps", `${fps.toFixed(1)} fps`);
     displayed = 0;
     windowStart = now;
 }
@@ -145,18 +308,17 @@ async function pollStats() {
         if (!running) {
             return;
         }
-        sizeEl.textContent = stats.width > 0 ? `${stats.width}×${stats.height}` : "–";
-        framesEl.textContent = String(stats.encoded_frames);
-        encodeEl.textContent = `${stats.last_encode_ms} ms`;
+        setStat("p.size", stats.width > 0 ? `${stats.width}×${stats.height}` : "–");
+        setStat("p.frames", String(stats.encoded_frames));
+        setStat("p.encode_ms", `${stats.last_encode_ms} ms`);
         showError(stats.last_error);
         if (!stats.running && running) {
             running = false;
             stopBtn.disabled = true;
             startBtn.disabled = false;
-            placeholder.style.display = "inline";
-            placeholder.textContent = "Capture stopped";
+            setPlaceholder("Capture stopped");
             canvas.style.display = "none";
-            sourceFpsEl.textContent = "–";
+            setStat("p.source_fps", "–");
         }
     }
     catch (e) {
@@ -166,6 +328,7 @@ async function pollStats() {
 startBtn.addEventListener("click", async () => {
     showError(null);
     startBtn.disabled = true;
+    startBtn.setAttribute("aria-busy", "true");
     const previewFps = currentSettings?.performance.preview_fps ?? 30;
     try {
         await invoke("start_preview", { fps: previewFps });
@@ -173,17 +336,19 @@ startBtn.addEventListener("click", async () => {
     catch (e) {
         showError(String(e));
         startBtn.disabled = false;
+        startBtn.removeAttribute("aria-busy");
         return;
     }
+    startBtn.removeAttribute("aria-busy");
     running = true;
     generation += 1;
     lastSeq = 0;
     displayed = 0;
     windowStart = performance.now();
     canvas.style.display = "block";
-    placeholder.style.display = "none";
+    setPlaceholder(null);
     stopBtn.disabled = false;
-    sourceFpsEl.textContent = `${previewFps} fps target`;
+    setStat("p.source_fps", `${previewFps} fps target`);
     void pullFrame(generation);
     statsTimer = window.setInterval(pollStats, 1000);
 });
@@ -199,10 +364,10 @@ async function attachIfRunning() {
         displayed = 0;
         windowStart = performance.now();
         canvas.style.display = "block";
-        placeholder.style.display = "none";
+        setPlaceholder(null);
         startBtn.disabled = true;
         stopBtn.disabled = false;
-        sourceFpsEl.textContent = "attached";
+        setStat("p.source_fps", "attached");
         void pullFrame(generation);
         statsTimer = window.setInterval(pollStats, 1000);
     }
@@ -211,92 +376,35 @@ async function attachIfRunning() {
     }
 }
 void attachIfRunning();
-const tabHost = document.querySelector("#tab-host");
-const tabViewer = document.querySelector("#tab-viewer");
-const panelHost = document.querySelector("#panel-host");
-const panelViewer = document.querySelector("#panel-viewer");
-function selectRole(role) {
-    const tabs = [tabHost, tabViewer];
-    for (const tab of tabs) {
-        const selected = tab === (role === "host" ? tabHost : tabViewer);
-        tab.setAttribute("aria-selected", String(selected));
-        tab.tabIndex = selected ? 0 : -1;
+stopBtn.addEventListener("click", async () => {
+    running = false;
+    generation += 1;
+    if (statsTimer !== undefined) {
+        window.clearInterval(statsTimer);
+        statsTimer = undefined;
     }
-    panelHost.classList.toggle("active", role === "host");
-    panelViewer.classList.toggle("active", role === "viewer");
-}
-tabHost.addEventListener("click", () => {
-    selectRole("host");
-    saveSettings("host");
+    try {
+        await invoke("stop_preview");
+    }
+    catch (e) {
+        showError(String(e));
+    }
+    canvas.style.display = "none";
+    setPlaceholder("Preview stopped — start it to check capture and encoding.");
+    setStat("p.display_fps", "–");
+    setStat("p.source_fps", "–");
+    setStat("p.size", "–");
+    setStat("p.frames", "–");
+    setStat("p.encode_ms", "–");
+    stopBtn.disabled = true;
+    startBtn.disabled = false;
 });
-tabViewer.addEventListener("click", () => {
-    selectRole("viewer");
-    saveSettings("viewer");
-});
-for (const tab of [tabHost, tabViewer]) {
-    tab.addEventListener("keydown", (event) => {
-        if (event.key === "ArrowRight" || event.key === "ArrowDown") {
-            event.preventDefault();
-            selectRole("viewer");
-            saveSettings("viewer");
-            tabViewer.focus();
-        }
-        else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
-            event.preventDefault();
-            selectRole("host");
-            saveSettings("host");
-            tabHost.focus();
-        }
-        else if (event.key === "Home") {
-            event.preventDefault();
-            selectRole("host");
-            tabHost.focus();
-        }
-        else if (event.key === "End") {
-            event.preventDefault();
-            selectRole("viewer");
-            tabViewer.focus();
-        }
-    });
-}
-function clone(value) {
-    return JSON.parse(JSON.stringify(value));
-}
-function getPath(obj, path) {
-    return path.split(".").reduce((acc, key) => {
-        if (acc && typeof acc === "object") {
-            return acc[key];
-        }
-        return undefined;
-    }, obj);
-}
-function setPath(obj, path, value) {
-    const keys = path.split(".");
-    let target = obj;
-    for (const key of keys.slice(0, -1)) {
-        target = target[key];
-    }
-    target[keys[keys.length - 1]] = value;
-}
-const startScreen = document.querySelector("#start-screen");
-const startHostBtn = document.querySelector("#start-host");
-const startViewerBtn = document.querySelector("#start-viewer");
-const startLastEl = document.querySelector("#start-last");
-const startSettingsBtn = document.querySelector("#start-settings");
-const startInertTargets = [
-    document.querySelector(".skip-link"),
-    document.querySelector("header"),
-    ...Array.from(document.querySelectorAll("#main > :not(#start-screen)")),
-];
-function setStartScreenVisible(visible) {
-    startScreen.classList.toggle("hidden", !visible);
-    for (const el of startInertTargets) {
-        el.inert = visible;
-    }
-    if (visible) {
-        startHostBtn.focus();
-    }
-}
+/* -------------------------------------------------------------- home */
+const startHostBtn = $("#start-host");
+const startViewerBtn = $("#start-viewer");
+const startLastEl = $("#start-last");
+const startSettingsBtn = $("#start-settings");
+let lastKnownRole = null;
 function saveSettings(role) {
     const addr = viewerAddr.value.trim();
     void invoke("settings_save", {
@@ -305,18 +413,22 @@ function saveSettings(role) {
     }).catch(() => undefined);
 }
 function enterRole(role) {
-    setStartScreenVisible(false);
-    selectRole(role);
+    setView(role);
     saveSettings(role);
     if (role === "viewer") {
         viewerAddr.focus();
     }
     else {
-        tabHost.focus();
+        hostStartBtn.focus();
     }
 }
 startHostBtn.addEventListener("click", () => enterRole("host"));
 startViewerBtn.addEventListener("click", () => enterRole("viewer"));
+startLastEl.addEventListener("click", () => {
+    if (lastKnownRole) {
+        enterRole(lastKnownRole);
+    }
+});
 // Automation hook (`SSC_AUTOTAB` in main.rs): enter a role without a click so
 // scripted smoke tests observe the same panel a user would. It never bypasses
 // pairing, permissions or the input gate.
@@ -328,10 +440,8 @@ function setState(el, state) {
     el.textContent = state;
     el.dataset.state = state;
 }
-function setText(el, text) {
-    if (el) {
-        el.textContent = text;
-    }
+function setNotice(el, text) {
+    el.textContent = text ?? "";
 }
 function codecLabel(codec) {
     if (codec === "h264") {
@@ -355,74 +465,104 @@ function formatBytes(bytes) {
     }
     return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
-function setNotice(el, text) {
-    el.textContent = text ?? "";
-    el.dataset.visible = text ? "true" : "false";
+const globalStatusEl = $("#global-status");
+function updateGlobalStatus(hostStarting) {
+    let state = "idle";
+    let label = "Idle";
+    if (lastViewer?.running) {
+        state = lastViewer.state;
+        label = `Viewer · ${lastViewer.state}`;
+    }
+    else if (lastHost?.running) {
+        state = lastHost.state;
+        label = `Host · ${lastHost.state}`;
+    }
+    else if (hostStarting) {
+        state = "starting";
+        label = "Host · starting";
+    }
+    if (globalStatusEl.dataset.state !== state) {
+        globalStatusEl.dataset.state = state;
+    }
+    if (globalStatusEl.textContent !== label) {
+        globalStatusEl.textContent = label;
+    }
 }
-// --- Host
-const hostPort = document.querySelector("#host-port");
-const hostStartBtn = document.querySelector("#host-start");
-const hostStopBtn = document.querySelector("#host-stop");
-const hostDisconnectBtn = document.querySelector("#host-disconnect");
-const hostBlockBtn = document.querySelector("#host-block");
-const hostStateEl = document.querySelector("#host-state");
-const hostPeerEl = document.querySelector("#host-peer");
-const hostCodeEl = document.querySelector("#host-code");
-const hostAddrEl = document.querySelector("#host-addr");
-const hostFpEl = document.querySelector("#host-fp");
-const hostFramesEl = document.querySelector("#host-frames");
-const hostFpsEl = document.querySelector("#host-fps");
-const hostQualityEl = document.querySelector("#host-quality");
-const hostTargetEl = document.querySelector("#host-target");
-const hostControlEl = document.querySelector("#host-control");
-const hostAudioFramesEl = document.querySelector("#host-audio-frames");
-const hostAudioEl = document.querySelector("#host-audio");
-const hostCodecEl = document.querySelector("#host-codec");
-const hostEncoderEl = document.querySelector("#host-encoder");
-const hostG2cEl = document.querySelector("#host-g2c");
-const hostC2gEl = document.querySelector("#host-c2g");
-const hostG2gEl = document.querySelector("#host-g2g");
-const hostCpuCopyEl = document.querySelector("#host-cpu-copy");
-const hostStageZEl = document.querySelector("#host-stage-z");
-const hostNoticeEl = document.querySelector("#host-notice");
-const hostErrorEl = document.querySelector("#host-error");
+/* -------------------------------------------------------------- host */
+const hostPort = $("#host-port");
+const hostStartBtn = $("#host-start");
+const hostStopBtn = $("#host-stop");
+const hostDisconnectBtn = $("#host-disconnect");
+const hostBlockBtn = $("#host-block");
+const hostCopyCodeBtn = $("#host-copy-code");
+const hostCopyAddrBtn = $("#host-copy-addr");
+const hostCopyFpBtn = $("#host-copy-fp");
+const hostStateEl = $("#host-state");
+const hostPeerEl = $("#host-peer");
+const hostCodeEl = $("#host-code");
+const hostAddrEl = $("#host-addr");
+const hostFpEl = $("#host-fp");
+const hostNoticeEl = $("#host-notice");
+const hostErrorEl = $("#host-error");
+const diagHostStateEl = $("#diag-host-state");
 let hostTimer;
 let lastHost = null;
 let hostStarting = false;
+let hostCopiedAddr = "";
+let hostCopiedFp = "";
+let hostCopiedCode = "";
 function renderHost(snapshot) {
     lastHost = snapshot;
-    if (snapshot.running) {
-        setStartScreenVisible(false);
-    }
-    setState(hostStateEl, snapshot.running ? snapshot.state : hostStarting ? "starting" : "idle");
-    setText(hostPeerEl, snapshot.peer ? `peer ${snapshot.peer}` : "");
-    setText(hostCodeEl, snapshot.running ? snapshot.code : "–");
-    const addresses = snapshot.running
+    const state = snapshot.running ? snapshot.state : hostStarting ? "starting" : "idle";
+    setState(hostStateEl, state);
+    setState(diagHostStateEl, state);
+    setStat("h.state", state);
+    setStat("h.peer", snapshot.peer ?? "–");
+    hostPeerEl.textContent = snapshot.peer ? `Connected viewer: ${snapshot.peer}` : "";
+    setStat("h.addr", snapshot.running ? snapshot.local_ips.join(", ") || `port ${snapshot.port}` : "–");
+    setStat("h.fp", snapshot.running ? snapshot.fingerprint : "–");
+    hostCopiedCode = snapshot.running ? snapshot.code : "";
+    hostCopiedAddr = snapshot.running
         ? snapshot.local_ips.length > 0
-            ? snapshot.local_ips.map((ip) => `${ip}:${snapshot.port}`).join("  ·  ")
+            ? snapshot.local_ips.map((ip) => `${ip}:${snapshot.port}`).join("\n")
+            : `port ${snapshot.port}`
+        : "";
+    const addressLines = snapshot.running
+        ? snapshot.local_ips.length > 0
+            ? snapshot.local_ips.map((ip) => `${ip}:${snapshot.port}`).join("\n")
             : `port ${snapshot.port}`
         : "–";
-    setText(hostAddrEl, addresses);
-    setText(hostFpEl, snapshot.running ? snapshot.fingerprint_short : "–");
+    hostCopiedFp = snapshot.running ? snapshot.fingerprint : "";
+    if (snapshot.running && snapshot.code) {
+        hostCodeEl.textContent = snapshot.code;
+        hostCodeEl.classList.remove("empty");
+    }
+    else {
+        hostCodeEl.textContent = hostStarting ? "Starting…" : "Not hosting";
+        hostCodeEl.classList.add("empty");
+    }
+    hostAddrEl.textContent = addressLines;
+    hostAddrEl.title = addressLines;
+    hostFpEl.textContent = snapshot.running ? snapshot.fingerprint_short : "–";
     hostFpEl.title = snapshot.running ? snapshot.fingerprint : "";
-    setText(hostFramesEl, String(snapshot.frames));
-    setText(hostFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
-    setText(hostQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
-    setText(hostTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
-    setText(hostControlEl, snapshot.running ? (snapshot.control_active ? "REMOTE CONTROL ACTIVE" : "idle") : "–");
-    setText(hostAudioFramesEl, String(snapshot.audio_frames));
-    setText(hostAudioEl, snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
-    setText(hostCodecEl, snapshot.running ? codecLabel(snapshot.video_codec) : "–");
-    setText(hostEncoderEl, snapshot.running
+    setStat("h.frames", String(snapshot.frames));
+    setStat("h.fps", snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
+    setStat("h.quality", snapshot.quality !== null ? String(snapshot.quality) : "–");
+    setStat("h.target_fps", snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setStat("h.control", snapshot.running ? (snapshot.control_active ? "active" : "idle") : "–");
+    setStat("h.audio_frames", String(snapshot.audio_frames));
+    setStat("h.audio", snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "–");
+    setStat("h.codec", snapshot.running ? codecLabel(snapshot.video_codec) : "–");
+    setStat("h.encoder", snapshot.running
         ? snapshot.video_codec === "h264"
             ? snapshot.encoder_backend || (snapshot.hw_encode ? "NVENC (HW)" : "H.264 (SW)")
             : "JPEG (CPU)"
         : "–");
-    setText(hostG2cEl, formatBytes(snapshot.gpu_to_cpu_bytes));
-    setText(hostC2gEl, formatBytes(snapshot.cpu_to_gpu_bytes));
-    setText(hostG2gEl, formatBytes(snapshot.gpu_to_gpu_bytes));
-    setText(hostCpuCopyEl, formatBytes(snapshot.cpu_copy_bytes));
-    setText(hostStageZEl, snapshot.running ? snapshot.stage_z : "–");
+    setStat("h.g2c", formatBytes(snapshot.gpu_to_cpu_bytes));
+    setStat("h.c2g", formatBytes(snapshot.cpu_to_gpu_bytes));
+    setStat("h.g2g", formatBytes(snapshot.gpu_to_gpu_bytes));
+    setStat("h.cpu_copy", formatBytes(snapshot.cpu_copy_bytes));
+    setStat("h.stage_z", snapshot.running ? snapshot.stage_z : "–");
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
     hostStartBtn.disabled = snapshot.running || hostStarting;
@@ -430,6 +570,10 @@ function renderHost(snapshot) {
     hostDisconnectBtn.disabled = snapshot.peer === null;
     hostBlockBtn.disabled = snapshot.peer === null;
     hostPort.disabled = snapshot.running;
+    hostCopyCodeBtn.disabled = !snapshot.running || snapshot.code.length === 0;
+    hostCopyAddrBtn.disabled = !snapshot.running;
+    hostCopyFpBtn.disabled = !snapshot.running;
+    updateGlobalStatus(hostStarting);
     if (snapshot.running && hostTimer === undefined) {
         hostTimer = window.setInterval(() => void pollHost(), 500);
     }
@@ -438,9 +582,15 @@ function renderHost(snapshot) {
         hostTimer = undefined;
     }
 }
+let bootRouted = false;
 async function pollHost() {
     try {
-        renderHost(await invoke("host_status"));
+        const snapshot = await invoke("host_status");
+        renderHost(snapshot);
+        if (snapshot.running && !bootRouted && currentView === "home") {
+            bootRouted = true;
+            setView("host");
+        }
     }
     catch {
         // The runtime may be restarting; the next tick retries.
@@ -457,9 +607,11 @@ hostStartBtn.addEventListener("click", async () => {
         hostPort.setAttribute("aria-invalid", "true");
         hostStarting = false;
         setBusy(hostStartBtn, false, "");
+        hostStartBtn.disabled = false;
         return;
     }
     hostPort.removeAttribute("aria-invalid");
+    updateGlobalStatus(true);
     try {
         renderHost(await invoke("host_start", { port }));
     }
@@ -515,9 +667,10 @@ hostDisconnectBtn.addEventListener("click", async () => {
     }
 });
 hostBlockBtn.addEventListener("click", async () => {
+    const peer = lastHost?.peer ?? "the connected viewer";
     const ok = await confirmAction({
         title: "Block this peer?",
-        message: "The peer is disconnected and refused for the rest of this hosting session.",
+        message: `${peer} is disconnected and refused for the rest of this hosting session.`,
         confirmLabel: "Block peer",
         danger: true,
     });
@@ -531,51 +684,32 @@ hostBlockBtn.addEventListener("click", async () => {
         }
         else {
             toast(`Blocked ${blocked}`);
+            await pollHost();
         }
     }
     catch (e) {
         setNotice(hostErrorEl, String(e));
     }
 });
-// --- Viewer
-const viewerAddr = document.querySelector("#viewer-addr");
-const viewerCode = document.querySelector("#viewer-code");
-const viewerPin = document.querySelector("#viewer-pin");
-const viewerConnectBtn = document.querySelector("#viewer-connect");
-const viewerDisconnectBtn = document.querySelector("#viewer-disconnect");
-const viewerStateEl = document.querySelector("#viewer-state");
-const viewerPeerEl = document.querySelector("#viewer-peer");
-const remoteCanvas = document.querySelector("#remote");
+hostCopyCodeBtn.addEventListener("click", () => copyText(hostCopiedCode, "Pairing code"));
+hostCopyAddrBtn.addEventListener("click", () => copyText(hostCopiedAddr, "Host address"));
+hostCopyFpBtn.addEventListener("click", () => copyText(hostCopiedFp, "Fingerprint"));
+/* ------------------------------------------------------------ viewer */
+const viewerAddr = $("#viewer-addr");
+const viewerCode = $("#viewer-code");
+const viewerPin = $("#viewer-pin");
+const viewerConnectBtn = $("#viewer-connect");
+const viewerDisconnectBtn = $("#viewer-disconnect");
+const viewerStateEl = $("#viewer-state");
+const viewerPeerEl = $("#viewer-peer");
+const remoteCanvas = $("#remote");
 const remoteContext = remoteCanvas.getContext("2d");
-const remotePlaceholder = document.querySelector("#remote-placeholder");
-const viewerSizeEl = document.querySelector("#viewer-size");
-const viewerFramesEl = document.querySelector("#viewer-frames");
-const viewerFpsEl = document.querySelector("#viewer-fps");
-const viewerRenderEl = document.querySelector("#viewer-render");
-const viewerRttEl = document.querySelector("#viewer-rtt");
-const viewerReconnectsEl = document.querySelector("#viewer-reconnects");
-const viewerQualityEl = document.querySelector("#viewer-quality");
-const viewerTargetEl = document.querySelector("#viewer-target");
-const viewerAudioFramesEl = document.querySelector("#viewer-audio-frames");
-const viewerAudioBufEl = document.querySelector("#viewer-audio-buf");
-const viewerCodecEl = document.querySelector("#viewer-codec");
-const viewerDecoderEl = document.querySelector("#viewer-decoder");
-const viewerRendererBackendEl = document.querySelector("#viewer-renderer-backend");
-const viewerDecodedEl = document.querySelector("#viewer-decoded");
-const viewerPresentedFpsEl = document.querySelector("#viewer-presented-fps");
-const viewerDroppedEl = document.querySelector("#viewer-dropped");
-const viewerDecodeMsEl = document.querySelector("#viewer-decode-ms");
-const viewerPresentMsEl = document.querySelector("#viewer-present-ms");
-const viewerG2cEl = document.querySelector("#viewer-g2c");
-const viewerC2gEl = document.querySelector("#viewer-c2g");
-const viewerG2gEl = document.querySelector("#viewer-g2g");
-const viewerCpuCopyEl = document.querySelector("#viewer-cpu-copy");
-const viewerStageZEl = document.querySelector("#viewer-stage-z");
-const viewerFallbackEl = document.querySelector("#viewer-fallback");
-const viewerFullscreenBtn = document.querySelector("#viewer-fullscreen");
-const viewerBadgeEl = document.querySelector("#viewer-badge");
-const viewerNoticeEl = document.querySelector("#viewer-notice");
-const viewerErrorEl = document.querySelector("#viewer-error");
+const remotePlaceholder = $("#remote-placeholder");
+const viewerFullscreenBtn = $("#viewer-fullscreen");
+const viewerBadgeEl = $("#viewer-badge");
+const viewerNoticeEl = $("#viewer-notice");
+const viewerErrorEl = $("#viewer-error");
+const diagViewerStateEl = $("#diag-viewer-state");
 let viewerTimer;
 let remoteRunning = false;
 let remoteGeneration = 0;
@@ -583,6 +717,13 @@ let remoteLastSeq = 0;
 /// Wire format of the live remote stream: "jpeg" bytes or "rgba" pixels from
 /// the in-app software H.264 decoder (Linux, ADR-029).
 let remoteFormat = "jpeg";
+function setRemotePlaceholder(text) {
+    const label = remotePlaceholder.querySelector("span");
+    if (label) {
+        label.textContent = text ?? "";
+    }
+    remotePlaceholder.style.display = text ? "" : "none";
+}
 let pendingMove = null;
 let pendingInput = [];
 function normalizedPoint(event) {
@@ -665,9 +806,8 @@ function stopRemotePump() {
     remoteRunning = false;
     remoteGeneration += 1;
     remoteCanvas.style.display = "none";
-    remotePlaceholder.style.display = "inline";
-    remotePlaceholder.textContent = "Not connected";
-    viewerRenderEl.textContent = "–";
+    setRemotePlaceholder("Not connected");
+    setStat("v.render", "–");
 }
 let remoteDrawn = 0;
 let remoteDrawStart = performance.now();
@@ -719,13 +859,13 @@ async function pullRemote(gen) {
                     remoteContext.putImageData(image, 0, 0);
                     remoteLastSeq = seq;
                     remoteCanvas.style.display = "block";
-                    remotePlaceholder.style.display = "none";
+                    setRemotePlaceholder(null);
                     remoteDrawn += 1;
                     const drawNow = performance.now();
                     const drawElapsed = drawNow - remoteDrawStart;
                     if (drawElapsed >= 1000) {
                         const drawFps = (remoteDrawn * 1000) / drawElapsed;
-                        viewerRenderEl.textContent = `${drawFps.toFixed(1)} fps`;
+                        setStat("v.render", `${drawFps.toFixed(1)} fps`);
                         void invoke("viewer_ui_report", { drawFps, rafHz: uiRafHz });
                         remoteDrawn = 0;
                         remoteDrawStart = drawNow;
@@ -745,12 +885,12 @@ async function pullRemote(gen) {
                 remoteContext.drawImage(bitmap, 0, 0);
                 remoteLastSeq = seq;
                 remoteCanvas.style.display = "block";
-                remotePlaceholder.style.display = "none";
+                setRemotePlaceholder(null);
                 remoteDrawn += 1;
                 const drawNow = performance.now();
                 const drawElapsed = drawNow - remoteDrawStart;
                 if (drawElapsed >= 1000) {
-                    viewerRenderEl.textContent = `${((remoteDrawn * 1000) / drawElapsed).toFixed(1)} fps`;
+                    setStat("v.render", `${((remoteDrawn * 1000) / drawElapsed).toFixed(1)} fps`);
                     remoteDrawn = 0;
                     remoteDrawStart = drawNow;
                 }
@@ -775,9 +915,8 @@ function startRemotePump() {
     remoteFormat = "jpeg";
     remoteDrawn = 0;
     remoteDrawStart = performance.now();
-    viewerRenderEl.textContent = "–";
-    remotePlaceholder.style.display = "inline";
-    remotePlaceholder.textContent = "Waiting for frames…";
+    setStat("v.render", "–");
+    setRemotePlaceholder("Waiting for frames…");
     void pullRemote(remoteGeneration);
 }
 let lastViewerState = "";
@@ -850,45 +989,47 @@ function watchDevicePixelRatio() {
 watchDevicePixelRatio();
 function renderViewer(snapshot) {
     lastViewer = snapshot;
-    if (snapshot.running) {
-        setStartScreenVisible(false);
-    }
     const becameConnected = snapshot.state === "connected" && lastViewerState !== "connected";
     lastViewerState = snapshot.running ? snapshot.state : "";
     if (becameConnected && currentSettings?.display.fullscreen_on_connect) {
         void remoteCanvas.requestFullscreen().catch(() => undefined);
     }
-    setState(viewerStateEl, snapshot.running ? snapshot.state : viewerConnecting ? "connecting" : "idle");
+    const state = snapshot.running ? snapshot.state : viewerConnecting ? "connecting" : "idle";
+    setState(viewerStateEl, state);
+    setState(diagViewerStateEl, state);
+    setStat("v.state", state);
     const hostPin = snapshot.host_fingerprint
         ? `${snapshot.host_fingerprint.slice(0, 4)} ${snapshot.host_fingerprint.slice(4, 8)}`
         : null;
-    setText(viewerPeerEl, hostPin ? `host pin ${hostPin}` : snapshot.addr);
+    setStat("v.addr", snapshot.addr || "–");
+    setStat("v.fp", snapshot.host_fingerprint ?? "–");
+    viewerPeerEl.textContent = hostPin ? `host pin ${hostPin}` : snapshot.addr;
     viewerPeerEl.title = snapshot.host_fingerprint ?? "";
-    setText(viewerSizeEl, snapshot.width > 0 ? `${snapshot.width}×${snapshot.height}` : "–");
-    setText(viewerFramesEl, String(snapshot.frames));
-    setText(viewerFpsEl, snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
-    setText(viewerRttEl, snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–");
-    setText(viewerReconnectsEl, String(snapshot.reconnects));
-    setText(viewerQualityEl, snapshot.quality !== null ? String(snapshot.quality) : "–");
-    setText(viewerTargetEl, snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
-    setText(viewerAudioFramesEl, String(snapshot.audio_frames));
-    setText(viewerAudioBufEl, snapshot.audio_active ? `${snapshot.audio_buf_ms.toFixed(0)} ms` : "off");
+    setStat("v.size", snapshot.width > 0 ? `${snapshot.width}×${snapshot.height}` : "–");
+    setStat("v.frames", String(snapshot.frames));
+    setStat("v.fps", snapshot.fps > 0 ? `${snapshot.fps.toFixed(1)} fps` : "–");
+    setStat("v.rtt", snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–");
+    setStat("v.reconnects", String(snapshot.reconnects));
+    setStat("v.quality", snapshot.quality !== null ? String(snapshot.quality) : "–");
+    setStat("v.target_fps", snapshot.target_fps !== null ? String(snapshot.target_fps) : "–");
+    setStat("v.audio_frames", String(snapshot.audio_frames));
+    setStat("v.audio_buf", snapshot.audio_active ? `${snapshot.audio_buf_ms.toFixed(0)} ms` : "off");
     const nativePlane = snapshot.running && snapshot.native_video;
     const externalPlane = usesExternalPlane(snapshot);
-    setText(viewerCodecEl, snapshot.running ? codecLabel(snapshot.video_codec) : "–");
-    setText(viewerDecoderEl, nativePlane ? snapshot.decoder_backend : snapshot.running ? "canvas (JPEG)" : "–");
-    setText(viewerRendererBackendEl, nativePlane ? snapshot.renderer_backend : snapshot.running ? "2D canvas" : "–");
-    setText(viewerDecodedEl, nativePlane ? String(snapshot.decoded_frames) : "–");
-    setText(viewerPresentedFpsEl, nativePlane && snapshot.presented_fps > 0 ? `${snapshot.presented_fps.toFixed(1)} fps` : "–");
-    setText(viewerDroppedEl, nativePlane ? String(snapshot.dropped_frames) : "–");
-    setText(viewerDecodeMsEl, nativePlane && snapshot.decode_ms > 0 ? `${snapshot.decode_ms.toFixed(2)} ms` : "–");
-    setText(viewerPresentMsEl, nativePlane && snapshot.present_ms > 0 ? `${snapshot.present_ms.toFixed(2)} ms` : "–");
-    setText(viewerG2cEl, nativePlane ? formatBytes(snapshot.gpu_to_cpu_bytes) : "–");
-    setText(viewerC2gEl, nativePlane ? formatBytes(snapshot.cpu_to_gpu_bytes) : "–");
-    setText(viewerG2gEl, nativePlane ? formatBytes(snapshot.gpu_to_gpu_bytes) : "–");
-    setText(viewerCpuCopyEl, nativePlane ? formatBytes(snapshot.cpu_copy_bytes) : "–");
-    setText(viewerStageZEl, snapshot.running ? snapshot.stage_z : "–");
-    setText(viewerFallbackEl, snapshot.running ? (snapshot.fallback_reason ?? "none") : "–");
+    setStat("v.codec", snapshot.running ? codecLabel(snapshot.video_codec) : "–");
+    setStat("v.decoder", nativePlane ? snapshot.decoder_backend : snapshot.running ? "canvas (JPEG)" : "–");
+    setStat("v.renderer", nativePlane ? snapshot.renderer_backend : snapshot.running ? "2D canvas" : "–");
+    setStat("v.decoded", nativePlane ? String(snapshot.decoded_frames) : "–");
+    setStat("v.presented_fps", nativePlane && snapshot.presented_fps > 0 ? `${snapshot.presented_fps.toFixed(1)} fps` : "–");
+    setStat("v.dropped", nativePlane ? String(snapshot.dropped_frames) : "–");
+    setStat("v.decode_ms", nativePlane && snapshot.decode_ms > 0 ? `${snapshot.decode_ms.toFixed(2)} ms` : "–");
+    setStat("v.present_ms", nativePlane && snapshot.present_ms > 0 ? `${snapshot.present_ms.toFixed(2)} ms` : "–");
+    setStat("v.g2c", nativePlane ? formatBytes(snapshot.gpu_to_cpu_bytes) : "–");
+    setStat("v.c2g", nativePlane ? formatBytes(snapshot.cpu_to_gpu_bytes) : "–");
+    setStat("v.g2g", nativePlane ? formatBytes(snapshot.gpu_to_gpu_bytes) : "–");
+    setStat("v.cpu_copy", nativePlane ? formatBytes(snapshot.cpu_copy_bytes) : "–");
+    setStat("v.stage_z", snapshot.running ? snapshot.stage_z : "–");
+    setStat("v.fallback", snapshot.running ? (snapshot.fallback_reason ?? "none") : "–");
     remoteCanvas.style.opacity = externalPlane ? "0" : "";
     // Directly, not via requestAnimationFrame: a background or occluded window
     // has its rAF paused, and the native surface would then never learn its
@@ -916,32 +1057,32 @@ function renderViewer(snapshot) {
         }
         stopRemotePump();
         viewerCode.value = "";
-        if (!remoteRunning) {
-            remotePlaceholder.style.display = "inline";
-            remotePlaceholder.textContent = "Not connected";
-        }
+        setRemotePlaceholder("Not connected");
     }
     else {
         if (viewerTimer === undefined) {
             viewerTimer = window.setInterval(() => void pollViewer(), 500);
         }
         if (snapshot.state === "connected" && !remoteRunning) {
-            remotePlaceholder.style.display = "inline";
-            remotePlaceholder.textContent = "Waiting for frames…";
+            setRemotePlaceholder("Waiting for frames…");
             startRemotePump();
         }
         else if (snapshot.state !== "connected" && !remoteRunning) {
-            remotePlaceholder.style.display = "inline";
-            remotePlaceholder.textContent =
-                snapshot.state === "connecting"
-                    ? "Connecting — verifying TLS and pairing code…"
-                    : "Waiting for the host to accept the session…";
+            setRemotePlaceholder(snapshot.state === "connecting"
+                ? "Connecting — verifying TLS and pairing code…"
+                : "Waiting for the host to accept the session…");
         }
     }
+    updateGlobalStatus(hostStarting);
 }
 async function pollViewer() {
     try {
-        renderViewer(await invoke("viewer_status"));
+        const snapshot = await invoke("viewer_status");
+        renderViewer(snapshot);
+        if (snapshot.running && !bootRouted && currentView === "home") {
+            bootRouted = true;
+            setView("viewer");
+        }
     }
     catch {
         // Retried on the next tick.
@@ -985,6 +1126,9 @@ viewerConnectBtn.addEventListener("click", async () => {
         setBusy(viewerConnectBtn, false, "");
         if (lastViewer) {
             renderViewer(lastViewer);
+        }
+        else {
+            viewerConnectBtn.disabled = false;
         }
     }
 });
@@ -1033,75 +1177,213 @@ viewerFullscreenBtn.addEventListener("click", async () => {
         setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
     }
 });
+/* -------------------------------------------------- diagnostics copy */
+function diagnosticsText(snapshot, role) {
+    const lines = [`SSC ${role} diagnostics`];
+    if (role === "host" && "code" in snapshot) {
+        lines.push(`state=${snapshot.running ? snapshot.state : "idle"}`);
+        lines.push(`running=${snapshot.running}`);
+        lines.push(`peer=${snapshot.peer ?? "-"}`);
+        lines.push(`local_ips=${snapshot.local_ips.join(",") || "-"}`);
+        lines.push(`port=${snapshot.port}`);
+        lines.push(`fingerprint=${snapshot.running ? snapshot.fingerprint : "-"}`);
+        lines.push(`frames=${snapshot.frames}`);
+        lines.push(`fps=${snapshot.fps.toFixed(1)}`);
+        lines.push(`quality=${snapshot.quality ?? "-"}`);
+        lines.push(`target_fps=${snapshot.target_fps ?? "-"}`);
+        lines.push(`control=${snapshot.running ? (snapshot.control_active ? "active" : "idle") : "-"}`);
+        lines.push(`audio_frames=${snapshot.audio_frames}`);
+        lines.push(`audio=${snapshot.running ? (snapshot.audio_active ? "streaming" : "off") : "-"}`);
+        lines.push(`video_codec=${snapshot.video_codec || "-"}`);
+        lines.push(`encoder=${snapshot.running ? snapshot.encoder_backend || (snapshot.video_codec === "h264" ? (snapshot.hw_encode ? "NVENC (HW)" : "H.264 (SW)") : "JPEG (CPU)") : "-"}`);
+        lines.push(`gpu_to_cpu_bytes=${snapshot.gpu_to_cpu_bytes}`);
+        lines.push(`cpu_to_gpu_bytes=${snapshot.cpu_to_gpu_bytes}`);
+        lines.push(`gpu_to_gpu_bytes=${snapshot.gpu_to_gpu_bytes}`);
+        lines.push(`cpu_copy_bytes=${snapshot.cpu_copy_bytes}`);
+        lines.push(`stage_z=${snapshot.running ? snapshot.stage_z : "-"}`);
+        lines.push(`notice=${snapshot.notice ?? "-"}`);
+        lines.push(`last_error=${snapshot.last_error ?? "-"}`);
+    }
+    else if ("addr" in snapshot) {
+        const nativePlane = snapshot.running && snapshot.native_video;
+        lines.push(`state=${snapshot.running ? snapshot.state : "idle"}`);
+        lines.push(`running=${snapshot.running}`);
+        lines.push(`addr=${snapshot.addr || "-"}`);
+        lines.push(`host_fingerprint=${snapshot.host_fingerprint ?? "-"}`);
+        lines.push(`size=${snapshot.width > 0 ? `${snapshot.width}x${snapshot.height}` : "-"}`);
+        lines.push(`frames=${snapshot.frames}`);
+        lines.push(`fps=${snapshot.fps.toFixed(1)}`);
+        lines.push(`rtt_ms=${snapshot.rtt_ms.toFixed(0)}`);
+        lines.push(`reconnects=${snapshot.reconnects}`);
+        lines.push(`quality=${snapshot.quality ?? "-"}`);
+        lines.push(`target_fps=${snapshot.target_fps ?? "-"}`);
+        lines.push(`audio_frames=${snapshot.audio_frames}`);
+        lines.push(`audio_buffer_ms=${snapshot.audio_active ? snapshot.audio_buf_ms.toFixed(0) : "off"}`);
+        lines.push(`video_codec=${snapshot.running ? snapshot.video_codec || "-" : "-"}`);
+        lines.push(`native_video=${snapshot.native_video}`);
+        lines.push(`decoder=${nativePlane ? snapshot.decoder_backend : snapshot.running ? "canvas (JPEG)" : "-"}`);
+        lines.push(`renderer=${nativePlane ? snapshot.renderer_backend : snapshot.running ? "2D canvas" : "-"}`);
+        lines.push(`decoded_frames=${nativePlane ? snapshot.decoded_frames : "-"}`);
+        lines.push(`presented_fps=${nativePlane ? snapshot.presented_fps.toFixed(1) : "-"}`);
+        lines.push(`dropped_frames=${nativePlane ? snapshot.dropped_frames : "-"}`);
+        lines.push(`decode_ms=${nativePlane ? snapshot.decode_ms.toFixed(2) : "-"}`);
+        lines.push(`present_ms=${nativePlane ? snapshot.present_ms.toFixed(2) : "-"}`);
+        lines.push(`gpu_to_cpu_bytes=${nativePlane ? snapshot.gpu_to_cpu_bytes : "-"}`);
+        lines.push(`cpu_to_gpu_bytes=${nativePlane ? snapshot.cpu_to_gpu_bytes : "-"}`);
+        lines.push(`gpu_to_gpu_bytes=${nativePlane ? snapshot.gpu_to_gpu_bytes : "-"}`);
+        lines.push(`cpu_copy_bytes=${nativePlane ? snapshot.cpu_copy_bytes : "-"}`);
+        lines.push(`stage_z=${snapshot.running ? snapshot.stage_z : "-"}`);
+        lines.push(`fallback_reason=${snapshot.running ? (snapshot.fallback_reason ?? "none") : "-"}`);
+        lines.push(`notice=${snapshot.notice ?? "-"}`);
+        lines.push(`last_error=${snapshot.last_error ?? "-"}`);
+    }
+    return lines.join("\n");
+}
+$("#copy-host-diag").addEventListener("click", () => {
+    if (lastHost) {
+        copyText(diagnosticsText(lastHost, "host"), "Host diagnostics");
+    }
+    else {
+        toast("Host status is not loaded yet", "error");
+    }
+});
+$("#copy-viewer-diag").addEventListener("click", () => {
+    if (lastViewer) {
+        copyText(diagnosticsText(lastViewer, "viewer"), "Viewer diagnostics");
+    }
+    else {
+        toast("Viewer status is not loaded yet", "error");
+    }
+});
 const SETTING_DEFS = [
-    { key: "general.theme", category: "general", label: "Theme", kind: "enum", help: "Applies to this window immediately.", options: [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }] },
-    { key: "general.remember_last_role", category: "general", label: "Remember last role", kind: "bool", help: "Pre-selects Host or Viewer next launch and stores it in config.json." },
+    { key: "general.theme", category: "general", label: "Theme", kind: "enum", help: "Follow Windows uses the system light or dark mode and switches with it. Changes show immediately.", options: [{ value: "system", label: "Follow Windows" }, { value: "dark", label: "Dark" }, { value: "light", label: "Light" }] },
+    { key: "general.remember_last_role", category: "general", label: "Remember last role", kind: "bool", help: "Offers the last used role on the Home screen and stores it in config.json." },
     { key: "general.minimize_to_tray", category: "general", label: "Minimize to tray on close", kind: "bool", help: "Closing the window keeps sharing running in the tray. Quit from the tray menu to exit." },
     { key: "display.scaling", category: "display", label: "Remote image scaling", kind: "enum", help: "Fit scales the remote screen to the window; Actual shows native pixels with scrollbars.", options: [{ value: "fit", label: "Fit to window" }, { value: "actual", label: "Actual size (scroll)" }] },
     { key: "display.smoothing", category: "display", label: "Smooth image scaling", kind: "bool", help: "Canvas interpolation for scaled remote frames. Turn off for pixel-exact text." },
     { key: "display.fullscreen_on_connect", category: "display", label: "Fullscreen on connect", kind: "bool", help: "Requests fullscreen for the remote view once the session is authenticated." },
-    { key: "display.show_stats", category: "display", label: "Show statistics", kind: "bool", help: "Shows frame/fps/quality/audio counters in the panels." },
+    { key: "display.show_stats", category: "display", label: "Show statistics", kind: "bool", help: "Shows frame, fps, quality and audio counters in the session and diagnostics pages." },
+    { key: "performance.stream_fps", category: "display", label: "Stream frame rate", kind: "number", min: 15, max: 120, help: "Capture and encode target for new sessions. The adaptive floor stays at 15 fps." },
+    { key: "performance.jpeg_quality", category: "display", label: "JPEG quality", kind: "number", min: 50, max: 85, help: "Starting quality for new sessions (range 50–85)." },
+    { key: "performance.adaptive", category: "display", label: "Adaptive quality and fps", kind: "bool", help: "On: the host lowers quality, then fps, under load. Off: quality and fps stay fixed." },
+    { key: "performance.preview_fps", category: "display", label: "Preview frame rate", kind: "number", min: 1, max: 60, help: "Local diagnostics preview capture rate." },
     { key: "network.host_bind", category: "network", label: "Host listen interface", kind: "interface", help: "Auto listens on all IPv4 interfaces. A specific address limits the listener to that adapter." },
     { key: "network.viewer_bind", category: "network", label: "Viewer local interface", kind: "interface", help: "Auto lets the OS choose the source address. A specific address pins the outgoing socket." },
-    { key: "network.host_port", category: "network", label: "Default host port", kind: "number", min: 1, max: 65535, help: "Used by the Host panel and the tray start action." },
-    { key: "performance.stream_fps", category: "performance", label: "Stream frame rate", kind: "number", min: 15, max: 120, help: "Capture/encode target for new sessions. The adaptive floor stays at 15 fps." },
-    { key: "performance.jpeg_quality", category: "performance", label: "JPEG quality", kind: "number", min: 50, max: 85, help: "Starting quality for new sessions (ADR-004 range 50–85)." },
-    { key: "performance.adaptive", category: "performance", label: "Adaptive quality/fps", kind: "bool", help: "On: the host lowers quality then fps under load. Off: quality and fps stay fixed." },
-    { key: "performance.preview_fps", category: "performance", label: "Preview frame rate", kind: "number", min: 1, max: 60, help: "Local diagnostics preview capture rate." },
-    { key: "audio.host_capture", category: "audio", label: "Share system audio (host)", kind: "bool", help: "When off, viewers get a clear 'disabled by host' notice instead of silent audio." },
-    { key: "audio.viewer_playback", category: "audio", label: "Play remote audio (viewer)", kind: "bool", help: "Requests audio from the host and plays it locally." },
-    { key: "audio.output_device", category: "audio", label: "Output device", kind: "audio", help: "The viewer plays decoded audio on this device. A missing device shows an error instead of falling back silently." },
-    { key: "audio.volume", category: "audio", label: "Volume", kind: "number", min: 0, max: 100, help: "Linear gain applied to decoded audio in the playback callback." },
-    { key: "audio.buffer_ms", category: "audio", label: "Audio buffer", kind: "number", min: 250, max: 1000, help: "Maximum queued audio. Older frames are dropped beyond this to cap latency." },
-    { key: "connection.auto_reconnect", category: "connection", label: "Automatic reconnect", kind: "bool", help: "Retries dropped sessions with 0.5/1/2/5 s backoff inside the reconnect window." },
-    { key: "connection.reconnect_window_s", category: "connection", label: "Reconnect window (s)", kind: "number", min: 10, max: 300, help: "How long retries continue before the viewer gives up." },
-    { key: "connection.connect_timeout_s", category: "connection", label: "Connect timeout (s)", kind: "number", min: 3, max: 60, help: "TLS connect deadline per attempt." },
-    { key: "control.host_allow_input", category: "control", label: "Allow remote control (host)", kind: "bool", help: "Off: no injector is created; the session is video-only." },
-    { key: "control.host_allow_mouse", category: "control", label: "Allow mouse", kind: "bool", help: "Drops pointer/button/wheel events while keeping keyboard events." },
-    { key: "control.host_allow_keyboard", category: "control", label: "Allow keyboard", kind: "bool", help: "Drops key/text events while keeping mouse events." },
+    { key: "network.host_port", category: "network", label: "Default host port", kind: "number", min: 1, max: 65535, help: "Used by the Host page and the tray start action." },
+    { key: "connection.auto_reconnect", category: "network", label: "Automatic reconnect", kind: "bool", help: "Retries dropped sessions with 0.5, 1, 2 and 5 s backoff inside the reconnect window." },
+    { key: "connection.reconnect_window_s", category: "network", label: "Reconnect window (s)", kind: "number", min: 10, max: 300, help: "How long retries continue before the viewer gives up." },
+    { key: "connection.connect_timeout_s", category: "network", label: "Connect timeout (s)", kind: "number", min: 3, max: 60, help: "TLS connect deadline per attempt." },
+    { key: "control.host_allow_input", category: "control", label: "Allow remote control (host)", kind: "bool", help: "Off: no injector is created and the session is video only." },
+    { key: "control.host_allow_mouse", category: "control", label: "Allow mouse", kind: "bool", help: "Drops pointer, button and wheel events while keeping keyboard events." },
+    { key: "control.host_allow_keyboard", category: "control", label: "Allow keyboard", kind: "bool", help: "Drops key and text events while keeping mouse events." },
     { key: "control.viewer_send_input", category: "control", label: "Send input (viewer)", kind: "bool", help: "Off: the viewer stops submitting events (enforced in the backend too)." },
-    { key: "control.session_limit_min", category: "control", label: "Session time limit (min)", kind: "number", min: 0, max: 1440, help: "0 = unlimited. Otherwise the host ends the session with a visible reason." },
-    { key: "diagnostics.log_level", category: "diagnostics", label: "Log level", kind: "enum", help: "Filter for app logs. Takes effect after restart.", options: [{ value: "off", label: "Off" }, { value: "error", label: "Error" }, { value: "warn", label: "Warn" }, { value: "info", label: "Info" }, { value: "debug", label: "Debug" }] },
-    { key: "diagnostics.status_writer", category: "diagnostics", label: "Write status.txt", kind: "bool", help: "Mirrors host/viewer snapshots (never the pairing code) to status.txt in the config folder every 500 ms." },
-    { key: "advanced.worker_threads", category: "advanced", label: "Worker threads", kind: "number", min: 1, max: 8, help: "Tokio worker threads for the host/viewer runtime of the next session." },
+    { key: "control.session_limit_min", category: "control", label: "Session time limit (min)", kind: "number", min: 0, max: 1440, help: "0 means unlimited. Otherwise the host ends the session with a visible reason." },
+    { key: "diagnostics.log_level", category: "advanced", label: "Log level", kind: "enum", help: "Filter for app logs. Takes effect after restart.", options: [{ value: "off", label: "Off" }, { value: "error", label: "Error" }, { value: "warn", label: "Warn" }, { value: "info", label: "Info" }, { value: "debug", label: "Debug" }] },
+    { key: "diagnostics.status_writer", category: "advanced", label: "Write status file", kind: "bool", help: "Mirrors host and viewer snapshots (never the pairing code) to status.txt in the config folder every 500 ms." },
+    { key: "audio.host_capture", category: "advanced", label: "Share system audio (host)", kind: "bool", help: "When off, viewers get a clear 'disabled by host' notice instead of silent audio." },
+    { key: "audio.viewer_playback", category: "advanced", label: "Play remote audio (viewer)", kind: "bool", help: "Requests audio from the host and plays it locally." },
+    { key: "audio.output_device", category: "advanced", label: "Output device", kind: "audio", help: "The viewer plays decoded audio on this device. A missing device shows an error instead of falling back silently." },
+    { key: "audio.volume", category: "advanced", label: "Volume", kind: "number", min: 0, max: 100, help: "Linear gain applied to decoded audio in the playback callback." },
+    { key: "audio.buffer_ms", category: "advanced", label: "Audio buffer", kind: "number", min: 250, max: 1000, help: "Maximum queued audio. Older frames are dropped beyond this to cap latency." },
+    { key: "advanced.worker_threads", category: "advanced", label: "Worker threads", kind: "number", min: 1, max: 8, help: "Tokio worker threads for the host and viewer runtime of the next session." },
 ];
 const SETTINGS_CATEGORIES = [
     { id: "general", label: "General" },
-    { id: "display", label: "Display & graphics" },
-    { id: "network", label: "Network interfaces" },
-    { id: "performance", label: "Performance" },
-    { id: "audio", label: "Audio" },
-    { id: "connection", label: "Connection" },
+    { id: "display", label: "Display & quality" },
+    { id: "network", label: "Network & connection" },
     { id: "control", label: "Remote control" },
-    { id: "security", label: "Security & capabilities" },
-    { id: "diagnostics", label: "Diagnostics" },
+    { id: "security", label: "Security" },
     { id: "advanced", label: "Advanced" },
 ];
-const openSettingsBtn = document.querySelector("#open-settings");
-const settingsOverlay = document.querySelector("#settings");
-const settingsNav = document.querySelector("#settings-nav");
-const settingsBody = document.querySelector("#settings-body");
-const settingsStatus = document.querySelector("#settings-status");
-const settingsApplyBtn = document.querySelector("#settings-apply");
-const settingsCancelBtn = document.querySelector("#settings-cancel");
-const settingsResetBtn = document.querySelector("#settings-reset");
-const settingsCloseBtn = document.querySelector("#settings-close");
-const remoteFrame = document.querySelector("#remote-frame");
+const CATEGORY_GROUPS = {
+    general: [{ title: "Appearance and behaviour", prefixes: ["general."] }],
+    display: [
+        { title: "Image and display", prefixes: ["display."] },
+        { title: "Streaming", prefixes: ["performance."] },
+    ],
+    network: [
+        { title: "Interfaces", prefixes: ["network."] },
+        { title: "Connection", prefixes: ["connection."] },
+    ],
+    control: [{ title: "Permissions", prefixes: ["control."] }],
+    advanced: [
+        { title: "Diagnostics", prefixes: ["diagnostics."] },
+        { title: "Audio", prefixes: ["audio."] },
+        { title: "System", prefixes: ["advanced."] },
+    ],
+};
+const openSettingsBtn = $("#open-settings");
+const settingsOverlay = $("#settings");
+const settingsNav = $("#settings-nav");
+const settingsBody = $("#settings-body");
+const settingsStatus = $("#settings-status");
+const settingsApplyBtn = $("#settings-apply");
+const settingsCancelBtn = $("#settings-cancel");
+const settingsResetBtn = $("#settings-reset");
+const settingsCloseBtn = $("#settings-close");
+const remoteFrame = $("#remote-frame");
 // The native video plane covers the whole video frame, not just the canvas.
 const remoteStage = remoteFrame;
 let currentSettings = null;
 let settingsPayload = null;
 let settingsDraft = null;
 let activeCategory = "general";
+function clone(value) {
+    return JSON.parse(JSON.stringify(value));
+}
+function getPath(obj, path) {
+    return path.split(".").reduce((acc, key) => {
+        if (acc && typeof acc === "object") {
+            return acc[key];
+        }
+        return undefined;
+    }, obj);
+}
+function setPath(obj, path, value) {
+    const keys = path.split(".");
+    let target = obj;
+    for (const key of keys.slice(0, -1)) {
+        target = target[key];
+    }
+    target[keys[keys.length - 1]] = value;
+}
+/* ------------------------------------------------------- theme apply */
+const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+function resolveTheme(preference) {
+    if (preference === "system") {
+        return darkQuery.matches ? "dark" : "light";
+    }
+    return preference;
+}
+function applyTheme(preference) {
+    document.documentElement.dataset.theme = resolveTheme(preference);
+}
+darkQuery.addEventListener("change", () => {
+    if (currentSettings?.general.theme === "system") {
+        applyTheme("system");
+    }
+});
+// Some WebView2 builds do not emit the media-query change event on an OS
+// theme switch; this low-cost check keeps "Follow Windows" live regardless.
+window.setInterval(() => {
+    if (currentSettings?.general.theme === "system") {
+        const resolved = darkQuery.matches ? "dark" : "light";
+        if (document.documentElement.dataset.theme !== resolved) {
+            applyTheme("system");
+        }
+    }
+}, 1000);
+applyTheme("system");
+/* ------------------------------------------------------ settings UI */
 function timingLabel(field) {
     const timing = settingsPayload?.apply.find((row) => row.field === field)?.timing;
     if (timing === "next_session") {
-        return "next session";
+        return "Applies to next session";
     }
     if (timing === "restart") {
-        return "after restart";
+        return "Applies after restart";
     }
-    return "immediate";
+    return "Applies now";
 }
 function interfaceOptions() {
     const auto = { value: "auto", label: "Auto (all interfaces)" };
@@ -1137,6 +1419,7 @@ function renderSetting(def) {
     const wrap = document.createElement("div");
     wrap.className = "setting";
     wrap.dataset.field = def.key;
+    wrap.dataset.toggle = String(def.kind === "bool");
     const top = document.createElement("div");
     top.className = "top";
     const label = document.createElement("label");
@@ -1149,12 +1432,16 @@ function renderSetting(def) {
     timing.className = "timing";
     timing.textContent = timingLabel(def.key);
     top.append(label, id, timing);
+    const controlRow = document.createElement("div");
+    controlRow.className = "control-row";
     const value = getPath(settingsDraft, def.key);
     let input;
     if (def.kind === "bool") {
         const checkbox = document.createElement("input");
         checkbox.type = "checkbox";
+        checkbox.className = "switch";
         checkbox.checked = value === true;
+        checkbox.setAttribute("role", "switch");
         checkbox.addEventListener("change", () => setPath(settingsDraft, def.key, checkbox.checked));
         input = checkbox;
     }
@@ -1184,6 +1471,9 @@ function renderSetting(def) {
     }
     input.id = `setting-${def.key}`;
     input.setAttribute("aria-describedby", `help-${def.key}`);
+    if (def.kind !== "bool") {
+        input.title = def.key;
+    }
     const help = document.createElement("span");
     help.className = "help";
     help.id = `help-${def.key}`;
@@ -1200,7 +1490,14 @@ function renderSetting(def) {
     input.addEventListener("input", clearInvalid);
     input.addEventListener("change", clearInvalid);
     label.htmlFor = input.id;
-    wrap.append(top, input, help, fieldError);
+    if (def.kind === "bool") {
+        wrap.append(top, controlRow, help, fieldError);
+        controlRow.append(input);
+    }
+    else {
+        wrap.append(top, controlRow, help, fieldError);
+        controlRow.append(input);
+    }
     return wrap;
 }
 function renderSecurity() {
@@ -1233,7 +1530,6 @@ function renderSecurity() {
     wrap.append(intro, table);
     const capTitle = document.createElement("h3");
     capTitle.textContent = "Detected capabilities";
-    capTitle.style.marginTop = "18px";
     const caps = document.createElement("table");
     const capsCaption = caps.createCaption();
     capsCaption.className = "sr-only";
@@ -1266,7 +1562,7 @@ function renderSecurity() {
         const status = document.createElement("span");
         status.className = cap.available ? "badge badge-ok" : "badge badge-no";
         status.textContent = cap.available ? "available" : "unavailable";
-        b.append(status, document.createTextNode(` — ${cap.value}. ${cap.note}`));
+        b.append(status, document.createTextNode(`${cap.value}. ${cap.note}`));
         tr.append(a, b);
         body.append(tr);
     }
@@ -1285,10 +1581,51 @@ function renderSettingsBody() {
     heading.textContent = SETTINGS_CATEGORIES.find((c) => c.id === activeCategory)?.label ?? activeCategory;
     const hint = document.createElement("p");
     hint.className = "hint";
-    hint.textContent = "Changes apply according to the badge: immediate, when the next session starts, or after restart.";
+    hint.textContent = "Each setting says when it takes effect. Every change is validated before it is saved.";
     settingsBody.append(heading, hint);
-    for (const def of SETTING_DEFS.filter((d) => d.category === activeCategory)) {
-        settingsBody.append(renderSetting(def));
+    const groups = CATEGORY_GROUPS[activeCategory] ?? [];
+    for (const group of groups) {
+        const groupTitle = document.createElement("div");
+        groupTitle.className = "settings-group-title";
+        groupTitle.textContent = group.title;
+        settingsBody.append(groupTitle);
+        for (const def of SETTING_DEFS.filter((d) => d.category === activeCategory && group.prefixes.some((p) => d.key.startsWith(p)))) {
+            settingsBody.append(renderSetting(def));
+        }
+    }
+}
+function updateNavDirty() {
+    for (const button of Array.from(settingsNav.querySelectorAll('[role="tab"]'))) {
+        const id = button.dataset.category;
+        if (id === undefined) {
+            continue;
+        }
+        let changed = false;
+        if (id === "security") {
+            changed = false;
+        }
+        else if (settingsDraft && currentSettings) {
+            const groups = CATEGORY_GROUPS[id] ?? [];
+            for (const def of SETTING_DEFS) {
+                if (!groups.some((g) => g.prefixes.some((p) => def.key.startsWith(p)))) {
+                    continue;
+                }
+                if (JSON.stringify(getPath(settingsDraft, def.key)) !== JSON.stringify(getPath(currentSettings, def.key))) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        const existing = button.querySelector(".dirty-dot");
+        if (changed && !existing) {
+            const dot = document.createElement("span");
+            dot.className = "dirty-dot";
+            dot.setAttribute("aria-label", "Changed");
+            button.append(dot);
+        }
+        else if (!changed && existing) {
+            existing.remove();
+        }
     }
 }
 function renderSettingsNav() {
@@ -1298,6 +1635,7 @@ function renderSettingsNav() {
         button.id = `settings-tab-${category.id}`;
         button.textContent = category.label;
         button.type = "button";
+        button.dataset.category = category.id;
         button.setAttribute("role", "tab");
         button.setAttribute("aria-controls", "settings-body");
         button.setAttribute("aria-selected", String(category.id === activeCategory));
@@ -1334,9 +1672,10 @@ function renderSettingsNav() {
         });
         settingsNav.append(button);
     }
+    updateNavDirty();
 }
 function applyLiveSettings(settings) {
-    document.documentElement.dataset.theme = settings.general.theme;
+    applyTheme(settings.general.theme);
     document.body.classList.toggle("hide-stats", !settings.display.show_stats);
     remoteFrame.classList.toggle("actual", settings.display.scaling === "actual");
     if (!hostPort.disabled || document.activeElement !== hostPort) {
@@ -1349,13 +1688,17 @@ function setSettingsStatus(message, tone = "info") {
     settingsStatus.dataset.tone = tone;
 }
 function markSettingsDirty() {
+    updateNavDirty();
     if (settingsOverlay.open && settingsDirty()) {
-        setSettingsStatus("Unsaved changes", "info");
+        setSettingsStatus("Unsaved changes");
+    }
+    else if (settingsOverlay.open) {
+        setSettingsStatus("");
     }
 }
 settingsBody.addEventListener("input", markSettingsDirty);
 settingsBody.addEventListener("change", markSettingsDirty);
-const settingsNarrow = window.matchMedia("(max-width: 860px)");
+const settingsNarrow = window.matchMedia("(max-width: 719px)");
 function syncSettingsOrientation() {
     settingsNav.setAttribute("aria-orientation", settingsNarrow.matches ? "horizontal" : "vertical");
 }
@@ -1406,6 +1749,7 @@ function openSettings() {
     setSettingsStatus(settingsPayload?.warnings.join(" · ") ?? "");
     settingsDraft = currentSettings ? clone(currentSettings) : null;
     activeCategory = "general";
+    syncSettingsOrientation();
     renderSettingsNav();
     renderSettingsBody();
     settingsOverlay.showModal();
@@ -1494,6 +1838,7 @@ settingsResetBtn.addEventListener("click", () => {
         settingsDraft = clone(settingsPayload.defaults);
         clearFieldErrors();
         renderSettingsBody();
+        updateNavDirty();
         setSettingsStatus("defaults loaded — Apply to save them");
     })();
 });
@@ -1513,6 +1858,7 @@ settingsApplyBtn.addEventListener("click", () => {
             applyLiveSettings(payload.settings);
             clearFieldErrors();
             renderSettingsBody();
+            updateNavDirty();
             setSettingsStatus("saved", "ok");
             toast("Settings saved");
         }
@@ -1534,6 +1880,11 @@ document.addEventListener("keydown", (event) => {
         event.preventDefault();
         void openSettingsFromButton();
     }
+    if (event.key === "Escape" && !settingsOverlay.open && !confirmDialog.open) {
+        if (currentView !== "home") {
+            setView("home", true);
+        }
+    }
 });
 void (async () => {
     try {
@@ -1542,38 +1893,16 @@ void (async () => {
             viewerAddr.value = payload.settings.recent_viewer;
         }
         if (payload.settings.last_role) {
-            const role = payload.settings.last_role === "host" ? "Host" : "Viewer";
-            startLastEl.textContent = `Last time: ${role}`;
+            const role = payload.settings.last_role === "host" ? "host" : "viewer";
+            lastKnownRole = role;
+            startLastEl.hidden = false;
+            startLastEl.textContent = `Continue as ${role === "host" ? "Host" : "Viewer"}`;
         }
     }
     catch {
         // First launch: defaults are fine.
     }
 })();
+setView("home");
 void pollHost();
 void pollViewer();
-stopBtn.addEventListener("click", async () => {
-    running = false;
-    generation += 1;
-    if (statsTimer !== undefined) {
-        window.clearInterval(statsTimer);
-        statsTimer = undefined;
-    }
-    try {
-        await invoke("stop_preview");
-    }
-    catch (e) {
-        showError(String(e));
-    }
-    canvas.style.display = "none";
-    placeholder.style.display = "inline";
-    placeholder.textContent = "Preview stopped — start it to verify capture and encoding.";
-    displayFpsEl.textContent = "–";
-    sourceFpsEl.textContent = "–";
-    sizeEl.textContent = "–";
-    framesEl.textContent = "–";
-    encodeEl.textContent = "–";
-    stopBtn.disabled = true;
-    startBtn.disabled = false;
-});
-setStartScreenVisible(true);

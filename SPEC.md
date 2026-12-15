@@ -354,7 +354,7 @@ start or viewer connect, not the currently running session.
 
 | ID | Field (config.json) | Default | Validation | Apply | Runtime effect |
 |---|---|---|---|---|---|
-| GEN-01 | `general.theme` | dark | `dark` \| `light` | immediate | document theme attribute |
+| GEN-01 | `general.theme` | system | `system` \| `dark` \| `light` | immediate | document theme attribute; `system` follows the OS light/dark preference live |
 | GEN-02 | `general.remember_last_role` | true | bool | immediate | role persisted/cleared on role selection |
 | GEN-03 | `general.minimize_to_tray` | true | bool | immediate | window close hides to tray instead of exiting |
 | DISP-01 | `display.scaling` | fit | `fit` \| `actual` | immediate | remote canvas CSS mode (fit vs native+scroll) |
@@ -387,9 +387,10 @@ start or viewer connect, not the currently running session.
 
 ### 13.2 Behavior requirements
 
-- **Persistence:** `config.json` in the app config dir, schema `version: 1`, atomic write
-  (temp + rename). A legacy `settings.txt` is migrated once and removed. Invalid JSON falls
-  back to defaults with a warning; out-of-range persisted values are clamped on load.
+- **Persistence:** `config.json` in the app config dir, schema `version: 2` (v1 files load
+  with their explicit theme kept and the version advanced; new installs default to `system`),
+  atomic write (temp + rename). A legacy `settings.txt` is migrated once and removed. Invalid
+  JSON falls back to defaults with a warning; out-of-range persisted values are clamped on load.
 - **Apply/Cancel:** the dialog edits a draft. Apply validates every field, rejects the whole
   draft on any error (field-keyed message), then persists and updates the runtime snapshot.
   Cancel discards the draft. Apply timing is shown per field.
@@ -422,7 +423,8 @@ normative for every UI change; acceptance is measured by the checks in TESTING �
 ### 14.1 Visual system
 
 - UX-1: One token-based design system (color, type, spacing, radii, shadows) drives every
-  screen; both dark (default) and light themes are complete and switchable in Settings.
+  screen (documented in `DESIGN_SYSTEM.md`); dark and light themes are complete and switchable
+  in Settings, with `system` (follow Windows) as the default.
 - UX-2: Text meets WCAG 2.2 AA contrast (≥4.5:1 for normal text) in both themes; focus rings,
   state badges, and disabled states remain distinguishable without color alone where practical.
 - UX-3: Consistent iconography (single stroke style, inline SVG) and consistent control sizes;
@@ -432,17 +434,21 @@ normative for every UI change; acceptance is measured by the checks in TESTING �
 
 ### 14.2 Flows
 
-- UX-5: Launch presents a role choice (Host / Viewer) with a one-line explanation of each and
-  access to Settings before a session starts. Choosing a role moves focus into that role.
+- UX-5: Launch opens the Home view with an equal-weight role choice (Host / Viewer), a
+  one-line explanation of each, and access to Settings. A sidebar (top strip on narrow windows)
+  navigates Home / Host / Viewer / Diagnostics / Settings. Choosing a role opens that view and
+  moves focus into it.
 - UX-6: Host flow: port → Start hosting (busy) → visible pairing code/address/fingerprint →
   running stats → Stop/Disconnect/Block with confirmations naming the peer.
 - UX-7: Viewer flow: address + 6-digit code (+ optional pin) → inline validation → connecting
   state → live remote canvas with quality/fps/latency badge → Disconnect confirmation.
-- UX-8: Diagnostics preview starts/stops with clear empty state and live stats; it is marked as
-  local-only.
-- UX-9: Settings is reachable from the header, the start screen, and Ctrl+,; it opens a modal
-  with 10 categories, dirty tracking, Apply/Cancel/Reset, per-field validation errors, and an
-  unsaved-changes prompt on close/Escape.
+- UX-8: Diagnostics is its own view: the local capture preview (start/stop, empty state, 5
+  stats, marked local-only) plus separate Host and Viewer cards carrying all live session
+  identity and technical counters and a copy-diagnostics action (never the pairing code).
+- UX-9: Settings is reachable from the sidebar, Home, and Ctrl+,; it opens a modal with 6
+  categories (General, Display & quality, Network & connection, Remote control, Security,
+  Advanced) covering all 30 fields — audio fields live under Advanced — plus dirty markers,
+  Apply/Cancel/Reset, per-field validation errors, and an unsaved-changes prompt on close/Escape.
 
 ### 14.3 States and feedback
 

@@ -36,7 +36,7 @@
 
   const defaults = {
     version: 1,
-    general: { theme: "dark", remember_last_role: true, minimize_to_tray: true },
+    general: { theme: "system", remember_last_role: true, minimize_to_tray: true },
     display: { scaling: "fit", smoothing: true, fullscreen_on_connect: false, show_stats: true },
     network: { host_bind: "auto", viewer_bind: "auto", host_port: 47600 },
     performance: { stream_fps: 30, jpeg_quality: 70, adaptive: true, preview_fps: 30 },
@@ -80,6 +80,7 @@
 
   function validate(doc) {
     const errors = [];
+    if (!["system", "dark", "light"].includes(doc.general.theme)) errors.push("general.theme: must be system, dark or light");
     const port = doc.network.host_port;
     if (!(port >= 1 && port <= 65535)) errors.push("network.host_port: must be 1-65535");
     if (!(doc.performance.stream_fps >= 15 && doc.performance.stream_fps <= 60)) errors.push("performance.stream_fps: must be 15-60 fps");

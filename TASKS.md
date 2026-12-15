@@ -509,6 +509,10 @@
   viewer/preview/settings dark+light captured at 780/506 px; settings matrix at 1280/900/700/600
   (dark), Performance validation error, and light theme captured via `sizes.html` iframes
   (`out/m11/sizes-settings.png`, `out/m11/sizes-states.png`); native Tauri click-through not run.
+  **2026-12-15 redesign pass:** new screenshots in `out/ui-redesign/` (home/host/viewer/
+  diagnostics/settings/confirm, dark+light, 1280 and 600 px) plus a real debug-build window
+  capture (`23-real-app-home.png`). Remaining: full 900/720 matrix, light host/viewer at 600,
+  native click-through of every screen.
 - [ ] M11-T9 Cross-platform UI: Windows DPI scaling, macOS/Linux WebView behavior, forced-colors
   and screen-reader (NVDA/VoiceOver/Orca) passes. **Unverified** (environment).
 

@@ -473,26 +473,33 @@ Rows not run stay **U** here and in PROGRESS — never copied forward as passing
 
 ### 12.2 Required interaction checks (harness)
 
-1. Start screen: only its controls are tabbable (skip link/header/main inert); focus starts on
-   "Share this screen"; Settings link opens the dialog; choosing a role unhides the app.
-2. Role tabs: ArrowLeft/Right/Up/Down/Home/End move selection, roving tabindex, panel switches,
-   `last_role` persisted.
+1. Home/view navigation: Home shows equal-weight Host/Viewer cards, a "Continue as …" shortcut
+   when `last_role` exists, and Settings; sidebar switches Home/Host/Viewer/Diagnostics (top
+   strip below 720 px; full layout at 720 px and above); choosing a role opens its view, focuses the first control and persists
+   `last_role`; Escape returns Home from another view.
+2. Host/viewer/Diagnostics structure: Host and Viewer each show summary stats plus a
+   "Technical details" disclosure with all 14/24 counters; Diagnostics mirrors them with
+   separate Host/Viewer state chips plus the local preview and copy-diagnostics actions.
 3. Host: Start busy → running snapshot (code, ips, stats); Stop/Disconnect/Block prompt and
    cancel/confirm paths; controls disable correctly when idle/listening.
 4. Viewer: empty/invalid input shows inline `role=alert` and `aria-invalid`, cleared on edit;
    connect shows busy → connected; remote canvas/badge/stats; disconnect prompt and cleanup
    (canvas hidden, code cleared).
 5. Preview: start/stop, empty state text, stats roll when running.
-6. Settings: open via header/start/Ctrl+,, Close/Cancel/Escape; dirty status; discard prompt;
-   Reset prompt; Apply busy/success; backend failure keeps dialog with error; invalid value maps
-   to the field row; all 10 categories render (30 rows + read-only capabilities).
+6. Settings: open via sidebar/Home/Ctrl+,, Close/Cancel/Escape; dirty status and per-category
+   dots; discard prompt; Reset prompt; Apply busy/success; backend failure keeps dialog with
+   error; invalid value maps to the field row; all 6 categories render (30 rows + read-only
+   capabilities); `System` theme follows `prefers-color-scheme` and switches live.
 7. Confirm dialog: Escape/cancel resolves false and leaves the underlying dialog state intact.
 8. Console: no uncaught errors; network: no failed `/frame` or `/remote` fetches.
 
 ### 12.3 Accessibility checks
 
-- Contrast (dark): text/bg 15.7, muted/surface 6.8, accent-text 8.3, danger/soft 5.5, ok/soft
-  7.5, warn/soft 7.7, focus 8.3. (light): 14.6, 5.9, 5.7, 5.8, 4.7, 5.2, 5.7. All ≥4.5.
+- Contrast (2026-12-15 redesign, computed): dark text/bg 16.09, text/surface 14.89,
+  muted/surface 6.11, accent-text/surface 9.22, on-accent/accent 5.33, ok/surface 8.52,
+  warn/surface 9.42, danger/surface 6.21, focus/surface 10.86. Light text/surface 16.45,
+  muted/surface 5.69, accent-text/surface 6.50, on-accent/accent 6.50, ok/surface 5.79,
+  warn/surface 5.93, danger/surface 6.54, focus/surface 6.50. All ≥4.5.
 - Focus visible on every control; dialog traps focus; Escape restore path recorded.
 - Tablists expose `aria-selected`, `aria-controls`, orientation; start screen is `inert` while
   modal; errors `role=alert`; pairing code `aria-live=polite`; icon-only Settings has a name.

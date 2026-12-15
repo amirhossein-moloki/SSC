@@ -7,8 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Bumped when a persisted field changes shape. v0 = legacy `settings.txt`.
-pub const SETTINGS_VERSION: u32 = 1;
+/// Bumped when a persisted field changes shape. v0 = legacy `settings.txt`;
+/// v1 = dark/light themes; v2 = adds `general.theme = "system"`.
+pub const SETTINGS_VERSION: u32 = 2;
 
 /// When a change takes effect after Apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +26,9 @@ pub enum ApplyTiming {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
+    /// Follow the operating system light/dark preference (default since v2).
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -69,7 +72,7 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            theme: Theme::Dark,
+            theme: Theme::System,
             remember_last_role: true,
             minimize_to_tray: true,
         }
@@ -445,7 +448,7 @@ impl AppSettings {
         }
     }
 
-    /// Parses the pre-settings `settings.txt` format (M6) into v1 defaults.
+    /// Parses the pre-settings `settings.txt` format (M6) into current defaults.
     #[must_use]
     pub fn from_legacy_text(text: &str) -> Self {
         let mut settings = Self::default();
@@ -547,7 +550,7 @@ mod tests {
     fn defaults_are_the_documented_values() {
         let s = AppSettings::default();
         assert_eq!(s.version, SETTINGS_VERSION);
-        assert_eq!(s.general.theme, Theme::Dark);
+        assert_eq!(s.general.theme, Theme::System);
         assert!(s.general.remember_last_role);
         assert!(s.general.minimize_to_tray);
         assert_eq!(s.display.scaling, Scaling::Fit);
@@ -687,6 +690,38 @@ mod tests {
         let junk = AppSettings::from_legacy_text("last_role=admin\nrecent_viewer=\n");
         assert_eq!(junk.last_role, None);
         assert_eq!(junk.recent_viewer, None);
+    }
+
+    #[test]
+    fn v1_config_with_explicit_theme_migrates_without_changing_it() {
+        // v1 files always carry an explicit dark/light value; they must stay as
+        // written while the schema version advances to 2 and gains `system`.
+        for (stored, expected) in [("dark", Theme::Dark), ("light", Theme::Light)] {
+            let mut s: AppSettings = serde_json::from_str(&format!(
+                r#"{{"version":1,"general":{{"theme":"{stored}","remember_last_role":false}}}}"#
+            ))
+            .expect("v1 json");
+            s.sanitize();
+            assert_eq!(s.version, SETTINGS_VERSION);
+            assert_eq!(s.general.theme, expected);
+            assert!(!s.general.remember_last_role);
+            assert!(s.validate().is_empty(), "{:?}", s.validate());
+        }
+        let mut fresh: AppSettings = serde_json::from_str(r#"{"version":1}"#).expect("v1 minimal");
+        fresh.sanitize();
+        assert_eq!(fresh.general.theme, Theme::System);
+        assert_eq!(fresh.version, SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn system_theme_roundtrips_through_json() {
+        let s = AppSettings::default();
+        assert_eq!(s.general.theme, Theme::System);
+        let text = serde_json::to_string(&s).expect("serialize");
+        assert!(text.contains("\"theme\":\"system\""), "{text}");
+        let back: AppSettings = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back.general.theme, Theme::System);
+        assert_eq!(back, s);
     }
 
     #[test]

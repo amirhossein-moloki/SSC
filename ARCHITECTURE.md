@@ -630,16 +630,17 @@ ADR-001 intact and keeps the bundle inspectable.
 
 | Layer | Where | Rule |
 |---|---|---|
-| Design tokens | `:root` / `[data-theme="light"]` in `index.html` | Single source for color, spacing, radii, type, shadows, motion. Components consume vars only. |
-| Primitives | `.card`, `.field`, `.row`, `.stats`, `.state`, `.choice`, `.tab`, `.badge`, `.notice`, `.error` | Reusable structural classes; new screens compose these before adding CSS. |
-| Surfaces | `header`, start screen, role tabs/panels, preview card, `<dialog id="settings">`, `<dialog id="confirm">`, `#toast` | Native `<dialog>` + `showModal()` for modal focus containment; no custom modal implementations. |
-| Behavior | `main.ts` | One module; command invocations unchanged (`settings_get`, `host_start`, …). UI never decides security policy. |
+| Design tokens | `:root` / `[data-theme="light"]` in `index.html` | Single source for color, spacing, radii, type, shadows, motion; documented in `DESIGN_SYSTEM.md`. Components consume vars only. |
+| Primitives | `.app` shell (`.sidebar` + `.workspace`), `.card`, `.field`, `.stats`, `.state`, `.banner`, `.role-card`, `details.details`, `.badge`, `.switch` | Reusable structural classes; new screens compose these before adding CSS. |
+| Surfaces | sidebar nav (Home / Host / Viewer / Diagnostics / Settings), top bar, views `#view-home|host|viewer|diagnostics`, `<dialog id="settings">`, `<dialog id="confirm">`, `#toast` | Native `<dialog>` + `showModal()` for modal focus containment; no custom modal implementations. |
+| Behavior | `main.ts` | One module; command invocations unchanged (`settings_get`, `host_start`, …). UI never decides security policy. Diagnostics mirrors every snapshot counter through `[data-stat]` nodes. |
 
 ### 16.2 Theme and typography
 
-- `data-theme` on `<html>` is the only theme switch; `applyLiveSettings()` sets it from
-  `general.theme`. Light overrides remap tokens (`--accent-text`, `--ok`, `--warn`, `--danger`)
-  so contrast holds in both modes.
+- `data-theme` on `<html>` is the only theme switch; `applyLiveSettings()` resolves
+  `general.theme` (`system` follows `prefers-color-scheme` live, `dark`/`light` pin it). Light
+  overrides remap tokens so contrast holds in both modes. Accent is emerald; status `ok` is a
+  separate teal so brand and success never share a hue.
 - Type scale: hero (start screen), lg/md/sm/xs plus a system UI stack and a mono stack for
   fingerprints, addresses, and field keys. FPS/size values use tabular numbers.
 - All measured text pairs pass 4.5:1 in both themes (dark text/bg 15.7:1, muted/surface 6.8:1,
@@ -647,14 +648,19 @@ ADR-001 intact and keeps the bundle inspectable.
 
 ### 16.3 Interaction architecture
 
-- **Start screen:** first-run role chooser rendered above the app; everything else (skip link,
-  header, role/preview content) is made `inert` until a role is chosen, focus lands on
-  "Share this screen". A Settings entry inside the screen opens the same dialog (Ctrl+, works
-  globally).
-- **Role tabs:** WAI-ARIA tablist with roving tabindex; Arrow/Home/End switch Host/Viewer and
-  persist `last_role` through `settings_save`. Panels are real `role=tabpanel` sections.
-- **Dialogs:** Settings is 82 vh tall (max 860 px), nav + scrollable body + fixed footer; below
-  860 px the nav becomes a horizontal strip and `aria-orientation` follows the layout. Confirm
+- **Navigation:** Home view carries the equal-weight role choice ("Share this screen" /
+  "Connect to a screen") plus a "Continue as …" shortcut from `last_role`; choosing a role
+  opens its view and persists `last_role` through `settings_save`. The sidebar switches views;
+  below 720 px it becomes a horizontal top strip. Escape from a non-Home view returns Home.
+- **Views:** Host shows Session controls and a Connection details card (code, address lines,
+  fingerprint, copy actions), summary stats, and a "Technical details" disclosure with all 14
+  counters. Viewer shows the connection form (fingerprint pin behind "Advanced"), the remote
+  stage with quality/fps/latency badge, summary stats, and all 24 counters behind
+  "Technical details". Diagnostics holds the local preview and separate Host/Viewer cards with
+  identity rows, all counters, and copy-diagnostics text (never the pairing code).
+- **Dialogs:** Settings is 82 vh tall (max 840 px), nav + scrollable body + fixed footer, 6
+  categories covering all 30 fields; below 720 px the nav becomes a horizontal strip and
+  `aria-orientation` follows the layout. Confirm
   dialog is a single-purpose component (`confirmAction()`) returning a Promise; Escape resolves
   false. Because Chromium fires a non-cancelable `cancel` on `<dialog>` for Escape, the Settings
   dialog intercepts `keydown` and runs its own close path; this is required for the
