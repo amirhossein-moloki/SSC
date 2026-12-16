@@ -104,7 +104,13 @@ pub fn probe() -> Result<RendererInfo, RenderError> {
 mod windows;
 
 #[cfg(windows)]
-pub use windows::D3d11Renderer;
+pub use windows::{cursor_position, pump_thread_messages, D3d11Renderer};
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    None
+}
 
 #[cfg(test)]
 mod tests {

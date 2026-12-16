@@ -352,6 +352,8 @@ impl NativePipeline {
 
     pub fn set_rect(&self, _rect: ssc_render::Rect) {}
 
+    pub fn set_overlay_rect(&self, _rect: ssc_render::Rect) {}
+
     pub fn failure(&self) -> Option<String> {
         Some("native H.264 decode is unavailable on this platform".into())
     }
@@ -533,6 +535,8 @@ mod linux_impl {
         /// no rect is needed and the published-frame flow above stays simple.
         #[allow(dead_code)]
         pub fn set_rect(&self, _rect: ssc_render::Rect) {}
+
+        pub fn set_overlay_rect(&self, _rect: ssc_render::Rect) {}
 
         pub fn failure(&self) -> Option<String> {
             self.stats.snapshot().error
@@ -774,6 +778,9 @@ mod windows_impl {
 
     struct Shared {
         rect: Mutex<ssc_render::Rect>,
+        /// Fullscreen overlay rectangle cut out of the render surface; empty
+        /// keeps the surface rectangular.
+        overlay: Mutex<ssc_render::Rect>,
         needs_keyframe: AtomicBool,
         stop: AtomicBool,
     }
@@ -796,6 +803,7 @@ mod windows_impl {
             let (tx, rx) = sync_channel::<EncodedAccessUnit>(QUEUE_DEPTH);
             let shared = Arc::new(Shared {
                 rect: Mutex::new(ssc_render::Rect::new(0, 0, 0, 0)),
+                overlay: Mutex::new(ssc_render::Rect::new(0, 0, 0, 0)),
                 needs_keyframe: AtomicBool::new(false),
                 stop: AtomicBool::new(false),
             });
@@ -860,6 +868,14 @@ mod windows_impl {
             *self
                 .shared
                 .rect
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = rect;
+        }
+
+        pub fn set_overlay_rect(&self, rect: ssc_render::Rect) {
+            *self
+                .shared
+                .overlay
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = rect;
         }
@@ -974,6 +990,7 @@ mod windows_impl {
         width: u32,
         height: u32,
         rect: ssc_render::Rect,
+        overlay: ssc_render::Rect,
     ) -> Result<Pipeline, String> {
         let device = ssc_media_hw::SharedDevice::new().map_err(|e| format!("D3D11 device: {e}"))?;
         let decoder = Decoder::open(&device, width, height)?;
@@ -982,6 +999,7 @@ mod windows_impl {
         renderer
             .set_rect(rect)
             .map_err(|e| format!("render surface: {e}"))?;
+        renderer.set_overlay_rect(overlay);
         Ok((device, decoder, renderer))
     }
 
@@ -1019,6 +1037,10 @@ mod windows_impl {
         stats: Arc<NativeVideoStats>,
     ) {
         let initial_rect = *shared.rect.lock().unwrap_or_else(PoisonError::into_inner);
+        let initial_overlay = *shared
+            .overlay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let inject = super::InjectFail::from_env();
         if inject.stage() == super::InjectStage::Setup {
             let message = "injected setup failure (test hook)";
@@ -1027,7 +1049,7 @@ mod windows_impl {
             return;
         }
         let (mut device, mut decoder, mut renderer) =
-            match setup(parent, width, height, initial_rect) {
+            match setup(parent, width, height, initial_rect, initial_overlay) {
                 Ok(pipeline) => pipeline,
                 Err(e) => {
                     stats.fail(e);
@@ -1041,6 +1063,7 @@ mod windows_impl {
         // decoder only at an IDR, and reset its reference state there.
         let mut continuity_lost = false;
         let mut last_rect = initial_rect;
+        let mut last_overlay = initial_overlay;
         let mut decoded = Vec::new();
         let mut presented_window = 0u64;
         let mut window_started = Instant::now();
@@ -1052,13 +1075,16 @@ mod windows_impl {
 
         'run: loop {
             let failure = 'decode: loop {
+                ssc_render::pump_thread_messages();
                 if shared.stop.load(Ordering::Relaxed) {
                     break 'decode None;
                 }
                 let unit = match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(unit) => unit,
                     Err(RecvTimeoutError::Timeout) => {
-                        if let Err(e) = apply_rect(&mut renderer, &shared, &mut last_rect) {
+                        if let Err(e) =
+                            apply_rect(&mut renderer, &shared, &mut last_rect, &mut last_overlay)
+                        {
                             break 'decode Some(e);
                         }
                         continue;
@@ -1144,7 +1170,9 @@ mod windows_impl {
                 let Some(frame) = decoded.pop() else {
                     continue;
                 };
-                if let Err(e) = apply_rect(&mut renderer, &shared, &mut last_rect) {
+                if let Err(e) =
+                    apply_rect(&mut renderer, &shared, &mut last_rect, &mut last_overlay)
+                {
                     break 'decode Some(e);
                 }
                 let present_started = Instant::now();
@@ -1216,7 +1244,7 @@ mod windows_impl {
                 tracing::warn!(rebuilds, "injected rebuild failure (test hook)");
                 Err("injected rebuild failure (test hook)".to_string())
             } else {
-                setup(parent, width, height, last_rect)
+                setup(parent, width, height, last_rect, last_overlay)
             };
             match setup_result {
                 Ok((fresh_device, fresh_decoder, fresh_renderer)) => {
@@ -1242,15 +1270,23 @@ mod windows_impl {
         renderer: &mut ssc_render::D3d11Renderer,
         shared: &Shared,
         last_rect: &mut ssc_render::Rect,
+        last_overlay: &mut ssc_render::Rect,
     ) -> Result<(), String> {
         let rect = *shared.rect.lock().unwrap_or_else(PoisonError::into_inner);
-        if rect == *last_rect {
-            return Ok(());
+        if rect != *last_rect {
+            renderer
+                .set_rect(rect)
+                .map_err(|e| format!("render surface: {e}"))?;
+            *last_rect = rect;
         }
-        renderer
-            .set_rect(rect)
-            .map_err(|e| format!("render surface: {e}"))?;
-        *last_rect = rect;
+        let overlay = *shared
+            .overlay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if overlay != *last_overlay {
+            renderer.set_overlay_rect(overlay);
+            *last_overlay = overlay;
+        }
         Ok(())
     }
 

@@ -4,6 +4,10 @@
 //! (frames flow capture → JPEG encode → custom `ssc://` protocol → `<img>`).
 //! M3: real host/viewer sessions (TLS + pairing + video) driven from the UI.
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    all(not(debug_assertions), target_os = "windows"),
+    windows_subsystem = "windows"
+)]
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -403,6 +407,64 @@ fn viewer_video_rect(
     state.set_video_rect(rect);
 }
 
+/// Physical-pixel rect cut out of the native video surface for fullscreen
+/// overlay controls (sent only in fullscreen with the overlay visible).
+#[tauri::command]
+fn viewer_overlay_rect(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    let rect = if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
+        ssc_render::Rect::new(0, 0, 0, 0)
+    } else {
+        ssc_render::Rect::new(
+            x.clamp(0.0, 32768.0) as i32,
+            y.clamp(0.0, 32768.0) as i32,
+            width.min(16384.0) as u32,
+            height.min(16384.0) as u32,
+        )
+    };
+    {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(i32, i32, u32, u32)>> = Mutex::new(None);
+        let key = (rect.x, rect.y, rect.width, rect.height);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != Some(key) {
+            *last = Some(key);
+            tracing::info!(
+                width = rect.width,
+                height = rect.height,
+                x = rect.x,
+                y = rect.y,
+                "viewer overlay rect reported"
+            );
+        }
+    }
+    state.set_overlay_rect(rect);
+}
+
+/// Enter or leave real Windows fullscreen for the Viewer window. The window
+/// backend saves and restores the previous placement (size, position, state).
+#[tauri::command]
+fn viewer_set_fullscreen(
+    window: tauri::WebviewWindow,
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    if enabled {
+        // Keep the visibility flag in sync with the HWND before the backend
+        // rewrites window styles; a desynced flag would strip WS_VISIBLE.
+        let _ = window.show();
+    }
+    window.set_fullscreen(enabled).map_err(|e| e.to_string())?;
+    state.set_fullscreen_flag(enabled);
+    tracing::info!(fullscreen = enabled, "viewer fullscreen changed");
+    Ok(enabled)
+}
+
 #[tauri::command]
 fn viewer_disconnect(state: tauri::State<'_, Arc<viewing::ViewerShared>>) {
     state.stop.store(true, Ordering::SeqCst);
@@ -419,11 +481,14 @@ fn viewer_input(
 
 #[tauri::command]
 fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing::ViewerSnapshot {
-    state
+    let mut snapshot = state
         .status
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+        .clone();
+    snapshot.fullscreen = state.is_fullscreen();
+    snapshot.cursor_seq = state.observe_cursor();
+    snapshot
 }
 
 /// Records the canvas draw rate and rAF cadence the UI actually observes, so
@@ -531,7 +596,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
     let handle = app.clone();
     let env_path = std::env::var("SSC_STATUS_FILE").ok();
     let host = Arc::clone(app.state::<Arc<hosting::HostShared>>().inner());
-    let viewer = app.state::<Arc<viewing::ViewerShared>>().inner().clone();
+    let viewer_shared = app.state::<Arc<viewing::ViewerShared>>().inner().clone();
     thread::spawn(move || loop {
         let Some(settings_state) = handle.try_state::<SettingsState>() else {
             thread::sleep(std::time::Duration::from_millis(500));
@@ -554,16 +619,20 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let viewer = viewer
+        let viewer = viewer_shared
             .status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let viewer = viewing::ViewerSnapshot {
+            fullscreen: viewer_shared.is_fullscreen(),
+            ..viewer
+        };
         let body = format!(
             "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
-             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?}\n\
+             viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?} fullscreen={}\n\
              host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={} arrival_fps={:.1} arrivals={} held={} queue_drops={} sent={} queue_depth_max={} encode_ms_p50={:.3} encode_ms_p95={:.3} encode_ms_p99={:.3}\n\
-             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} queue_ms_p50={:.1} queue_ms_p95={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
+             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} overlay_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} queue_ms_p50={:.1} queue_ms_p95={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
             host.running,
             host.state,
             host.port,
@@ -594,6 +663,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.audio_active,
             viewer.notice,
             viewer.last_error,
+            viewer.fullscreen,
             host.video_codec,
             host.hw_encode,
             host.encoder_backend,
@@ -615,6 +685,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.stage_z,
             viewer.native_video,
             viewer.video_rect,
+            viewer.overlay_rect,
             viewer.decoder_backend,
             viewer.renderer_backend,
             viewer.fallback_reason,
@@ -854,6 +925,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app = window.app_handle();
+                // Closing or hiding the Viewer must never leave the window
+                // (or the next Show) stuck in borderless fullscreen.
+                if let Some(viewer) = app.try_state::<Arc<viewing::ViewerShared>>() {
+                    if viewer.is_fullscreen() {
+                        tracing::info!("viewer fullscreen cleared on close/hide");
+                    }
+                    viewer.set_fullscreen_flag(false);
+                }
+                let _ = window.set_fullscreen(false);
                 let hide = app
                     .try_state::<SettingsState>()
                     .is_some_and(|state| state.current().general.minimize_to_tray);
@@ -882,6 +962,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             viewer_disconnect,
             viewer_input,
             viewer_video_rect,
+            viewer_overlay_rect,
+            viewer_set_fullscreen,
             viewer_ui_report,
             viewer_status
         ])

@@ -8,12 +8,12 @@
 use ssc_media_hw::h264::{YuvColor, YuvMatrix};
 use ssc_media_hw::{DecodedFrame, SharedDevice};
 use windows::core::{w, Interface};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -27,15 +27,33 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, PeekMessageW, SetWindowPos,
+    ShowWindow, TranslateMessage, HWND_TOP, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
     WS_EX_TRANSPARENT,
 };
 
 use crate::{fit_contain, Rect, RenderError, RendererInfo};
 
 const BACKEND: &str = "D3D11 VideoProcessor (flip-model swap chain)";
+
+/// Current cursor position in physical screen pixels. The native video child
+/// lives on the decode thread, so WebView mouse events never fire while it
+/// covers the window; the viewer polls this to wake its fullscreen overlay.
+#[must_use]
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos writes one POINT value on this stack frame.
+    #[allow(unsafe_code)]
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+    }
+    Some((point.x, point.y))
+}
 
 const NOMINAL_RATE: DXGI_RATIONAL = DXGI_RATIONAL {
     Numerator: 60,
@@ -76,16 +94,40 @@ pub(crate) fn probe() -> Result<RendererInfo, RenderError> {
     })
 }
 
+/// Drains the Win32 message queue of the calling thread.
+///
+/// The render surface is a child of the application window but is created and
+/// owned by the decode thread. Win32 delivers cross-thread window messages
+/// (hiding/minimizing or restyling the parent) synchronously, so a thread that
+/// owns a child window must pump; without it the application's UI thread
+/// blocks forever in `ShowWindow`/`SetWindowPos` while streaming.
+pub fn pump_thread_messages() {
+    // SAFETY: `msg` is a plain output struct; `PeekMessageW` fills it and
+    // `TranslateMessage`/`DispatchMessageW` operate on the live value. The
+    // filter (None, 0..=0) only removes queued messages for this thread.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// A render surface bound to a child window of the application window.
 /// Create, use and drop on one thread (the viewer's decode/render thread).
 pub struct D3d11Renderer {
     hwnd: HWND,
     swap: Option<IDXGISwapChain1>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
     output_view: Option<ID3D11VideoProcessorOutputView>,
+    output_rtv: Option<ID3D11RenderTargetView>,
     input_view: Option<ID3D11VideoProcessorInputView>,
     input_key: Option<(*mut core::ffi::c_void, u32)>,
     width: u32,
@@ -96,6 +138,9 @@ pub struct D3d11Renderer {
     /// stream's SPS can change it mid-session.
     applied_color: Option<YuvColor>,
     visible: bool,
+    /// Physical-pixel rectangle cut out of this child window so the WebView
+    /// below can draw fullscreen overlay controls over the video.
+    overlay: Rect,
 }
 
 impl D3d11Renderer {
@@ -152,11 +197,14 @@ impl D3d11Renderer {
         let mut renderer = Self {
             hwnd,
             swap: Some(swap),
+            device: d3d_device.clone(),
+            context,
             video_device,
             video_context,
             enumerator,
             processor,
             output_view: None,
+            output_rtv: None,
             input_view: None,
             input_key: None,
             width,
@@ -165,6 +213,7 @@ impl D3d11Renderer {
             frame_height: height,
             applied_color: None,
             visible: false,
+            overlay: Rect::new(0, 0, 0, 0),
         };
         renderer.attach_output()?;
         Ok(renderer)
@@ -216,6 +265,9 @@ impl D3d11Renderer {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
         self.visible = true;
+        if !self.overlay.is_empty() {
+            self.apply_overlay_region();
+        }
         Ok(())
     }
 
@@ -227,6 +279,63 @@ impl D3d11Renderer {
         }
         self.visible = false;
         Ok(())
+    }
+
+    /// Carve `rect` (physical pixels, child-window coordinates) out of the
+    /// render window so the WebView sibling below shows the fullscreen overlay
+    /// controls there. An empty rect restores the full presentation surface.
+    pub fn set_overlay_rect(&mut self, rect: Rect) {
+        let rect = if rect.is_empty() {
+            Rect::new(0, 0, 0, 0)
+        } else {
+            rect
+        };
+        if rect == self.overlay {
+            return;
+        }
+        self.overlay = rect;
+        self.apply_overlay_region();
+    }
+
+    fn apply_overlay_region(&mut self) {
+        if self.overlay.is_empty() {
+            // SAFETY: hwnd is a live child window owned by this renderer;
+            // None restores the default rectangular window region.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = SetWindowRgn(self.hwnd, None, true);
+            }
+            return;
+        }
+        let hole = self.overlay;
+        let left = hole.x.clamp(0, self.width as i32);
+        let top = hole.y.clamp(0, self.height as i32);
+        let right = (hole.x.saturating_add(hole.width as i32)).clamp(left, self.width as i32);
+        let bottom = (hole.y.saturating_add(hole.height as i32)).clamp(top, self.height as i32);
+        // Region failure only costs the overlay visibility, never the video.
+        // SAFETY: plain integer rectangle creation, combine, and ownership
+        // transfer to SetWindowRgn (which owns the region on success).
+        #[allow(unsafe_code)]
+        unsafe {
+            let full = CreateRectRgn(0, 0, self.width as i32, self.height as i32);
+            if full.is_invalid() {
+                return;
+            }
+            let cut = CreateRectRgn(left, top, right, bottom);
+            if cut.is_invalid() {
+                let _ = DeleteObject(full.into());
+                return;
+            }
+            let combined = CombineRgn(Some(full), Some(full), Some(cut), RGN_DIFF);
+            let _ = DeleteObject(cut.into());
+            if combined.0 == 0 {
+                let _ = DeleteObject(full.into());
+                return;
+            }
+            if SetWindowRgn(self.hwnd, Some(full), true) == 0 {
+                let _ = DeleteObject(full.into());
+            }
+        }
     }
 
     /// Present one decoded NV12 frame. Returns the GPU→GPU bytes moved by the
@@ -242,6 +351,16 @@ impl D3d11Renderer {
             self.reconfigure(frame.width, frame.height)?;
         }
         self.ensure_input_view(frame)?;
+        // Clear first so the letterbox bars are black instead of whatever the
+        // discarded flip-model buffer happened to hold.
+        if let Some(target) = self.output_rtv.as_ref() {
+            // SAFETY: target is the render-target view of the live back buffer.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.context
+                    .ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
         let output = self
             .output_view
             .as_ref()
@@ -411,6 +530,7 @@ impl D3d11Renderer {
             return Ok(());
         }
         self.output_view = None;
+        self.output_rtv = None;
         // SAFETY: resize on a live flip-model swap chain with no output views
         // bound (released above); format and buffer count unchanged.
         #[allow(unsafe_code)]
@@ -462,7 +582,17 @@ impl D3d11Renderer {
                 .map_err(|e| RenderError::Failed(format!("CreateVideoProcessorOutputView: {e}")))?;
             view.ok_or_else(|| RenderError::Failed("no video processor output view".into()))?
         };
+        // SAFETY: back buffer is a live render-target-capable texture.
+        #[allow(unsafe_code)]
+        let rtv = unsafe {
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            self.device
+                .CreateRenderTargetView(&backbuffer, None, Some(&mut rtv))
+                .map_err(|e| RenderError::Failed(format!("CreateRenderTargetView: {e}")))?;
+            rtv.ok_or_else(|| RenderError::Failed("no render target view".into()))?
+        };
         self.output_view = Some(view);
+        self.output_rtv = Some(rtv);
         Ok(())
     }
 }
@@ -470,6 +600,7 @@ impl D3d11Renderer {
 impl Drop for D3d11Renderer {
     fn drop(&mut self) {
         self.output_view = None;
+        self.output_rtv = None;
         self.input_view = None;
         self.processor = None;
         self.enumerator = None;
@@ -716,6 +847,9 @@ mod tests {
         D3d11Renderer {
             hwnd: HWND::default(),
             swap: None,
+            device: device.device().clone(),
+            context,
+            output_rtv: None,
             video_device,
             video_context,
             enumerator: Some(enumerator),
@@ -728,6 +862,7 @@ mod tests {
             frame_width: SIZE,
             frame_height: SIZE,
             applied_color: None,
+            overlay: Rect::new(0, 0, 0, 0),
             visible: true,
         }
     }

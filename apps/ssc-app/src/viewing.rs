@@ -91,6 +91,15 @@ pub struct ViewerSnapshot {
     /// Rectangle the native video surface is told to cover (`WxH+X+Y`, empty
     /// while hidden). Diagnostics only: it explains a zero presented rate.
     pub video_rect: String,
+    /// Rectangle cut out of the native surface for fullscreen overlay controls.
+    pub overlay_rect: String,
+    /// Current application-window fullscreen state (Viewer window), filled by
+    /// the `viewer_status` command from the window owner.
+    pub fullscreen: bool,
+    /// Monotonic cursor-movement counter while the viewer is active; the
+    /// native video child blocks WebView pointer events, so the fullscreen
+    /// overlay wakes from this signal.
+    pub cursor_seq: u64,
     /// Host system-audio frames rendered this session (M5).
     pub audio_frames: u64,
     pub audio_buf_ms: u32,
@@ -121,6 +130,13 @@ pub struct ViewerShared {
     pub parent_hwnd: AtomicIsize,
     /// Latest physical-pixel rect of the video element (0-size hides it).
     pub native_rect: Mutex<ssc_render::Rect>,
+    /// Physical-pixel rect cut out of the native surface for overlay controls.
+    pub overlay_rect: Mutex<ssc_render::Rect>,
+    /// Whether the application window is currently in native fullscreen.
+    pub fullscreen: AtomicBool,
+    /// Last cursor position seen by `viewer_status` and its movement counter.
+    cursor_last: Mutex<(i32, i32)>,
+    cursor_seq: AtomicU64,
     pub native_stats: Arc<NativeVideoStats>,
     /// Latest RGBA picture decoded by the Linux software path, and the wire
     /// sequence that produced it (served via `ssc://remote` as `rgba`).
@@ -147,6 +163,10 @@ impl ViewerShared {
             #[cfg(windows)]
             parent_hwnd: AtomicIsize::new(0),
             native_rect: Mutex::new(ssc_render::Rect::new(0, 0, 0, 0)),
+            overlay_rect: Mutex::new(ssc_render::Rect::new(0, 0, 0, 0)),
+            fullscreen: AtomicBool::new(false),
+            cursor_last: Mutex::new((i32::MIN, i32::MIN)),
+            cursor_seq: AtomicU64::new(0),
             native_stats: Arc::new(NativeVideoStats::default()),
             raw_seq: AtomicU64::new(0),
             raw_frame: Mutex::new(None),
@@ -180,12 +200,60 @@ impl ViewerShared {
         crate::gpu_present::set_rect(rect);
     }
 
+    /// Physical-pixel rect (child-window coordinates) to cut out of the
+    /// native video surface while fullscreen overlay controls are visible.
+    pub fn set_overlay_rect(&self, rect: ssc_render::Rect) {
+        *self
+            .overlay_rect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = rect;
+        #[cfg(windows)]
+        if let Some(pipeline) = self
+            .native
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            pipeline.set_overlay_rect(rect);
+        }
+    }
+
+    /// Records the application window's fullscreen state for the status
+    /// snapshot and status-file evidence.
+    pub fn set_fullscreen_flag(&self, fullscreen: bool) {
+        self.fullscreen.store(fullscreen, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.load(Ordering::SeqCst)
+    }
+
+    /// Samples the cursor position and bumps a counter whenever it moved.
+    /// Returns the current counter for the status snapshot.
+    pub fn observe_cursor(&self) -> u64 {
+        if let Some(position) = ssc_render::cursor_position() {
+            let mut last = self
+                .cursor_last
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *last != position {
+                *last = position;
+                self.cursor_seq.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.cursor_seq.load(Ordering::SeqCst)
+    }
+
     fn stop_native(&self) {
-        let _ = self
+        let pipeline = self
             .native
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        // Join the decode thread outside the lock: main-thread commands
+        // (`viewer_video_rect`) and the session loop also take `native`.
+        drop(pipeline);
         *self
             .raw_frame
             .lock()
@@ -303,6 +371,12 @@ fn start_native(shared: &Arc<ViewerShared>, select: &MediaSelect) -> Result<(), 
             .lock()
             .unwrap_or_else(PoisonError::into_inner),
     );
+    pipeline.set_overlay_rect(
+        *shared
+            .overlay_rect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
     *shared.native.lock().unwrap_or_else(PoisonError::into_inner) = Some(pipeline);
     update(shared, |s| {
         s.native_video = true;
@@ -390,6 +464,7 @@ pub fn start(
     shared.native_stats.reset();
     shared.raw_seq.store(0, Ordering::SeqCst);
     shared.set_video_rect(ssc_render::Rect::new(0, 0, 0, 0));
+    shared.set_overlay_rect(ssc_render::Rect::new(0, 0, 0, 0));
     *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *shared
         .coalescer
@@ -1008,6 +1083,14 @@ async fn attempt(
                             s.video_rect = format!(
                                 "{}x{}+{}+{}",
                                 rect.width, rect.height, rect.x, rect.y
+                            );
+                            let overlay = *shared
+                                .overlay_rect
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            s.overlay_rect = format!(
+                                "{}x{}+{}+{}",
+                                overlay.width, overlay.height, overlay.x, overlay.y
                             );
                         }
                         s.gpu_to_cpu_bytes = native.gpu_to_cpu_bytes;

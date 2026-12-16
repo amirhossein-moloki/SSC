@@ -450,7 +450,6 @@
       #remote { max-width: 100%; max-height: 100%; display: none; background: #000; }
       .preview-frame.actual #remote { max-width: none; max-height: none; }
       #preview { max-width: 100%; max-height: 100%; display: none; }
-      #remote:fullscreen { width: 100vw; height: 100vh; max-width: none; max-height: none; object-fit: contain; }
       #viewer-badge {
         position: absolute; top: var(--space-2); left: var(--space-2); display: none;
         background: color-mix(in srgb, var(--surface-sunken) 84%, transparent);
@@ -460,6 +459,43 @@
       }
       .preview-frame-surface { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
       .preview-frame.actual .preview-frame-surface { position: static; align-items: flex-start; justify-content: flex-start; min-width: min-content; min-height: min-content; overflow: visible; }
+
+      /* viewer fullscreen: real window fullscreen fills the stage; the toolbar
+         floats over the video and hides after pointer idle */
+      .fs-collapse { display: none; }
+      .viewer-overlay-status { display: none; }
+      body.viewer-fullscreen { background: var(--surface-sunken); overflow: hidden; }
+      body.viewer-fullscreen .app { display: block; height: 100%; }
+      body.viewer-fullscreen .sidebar,
+      body.viewer-fullscreen .topbar { display: none; }
+      body.viewer-fullscreen .workspace { display: block; height: 100%; }
+      body.viewer-fullscreen main { overflow: hidden; height: 100%; }
+      body.viewer-fullscreen .view.active { animation: none; }
+      body.viewer-fullscreen #view-viewer .view-inner { display: block; max-width: none; padding: 0; height: 100%; }
+      body.viewer-fullscreen #view-viewer > .view-inner > :not(.viewer-layout) { display: none; }
+      body.viewer-fullscreen .viewer-layout { display: block; height: 100%; }
+      body.viewer-fullscreen .viewer-layout > :not(.stage-card) { display: none; }
+      body.viewer-fullscreen .stage-card {
+        position: fixed; inset: 0; z-index: 40; padding: 0; gap: 0;
+        border: 0; border-radius: 0; background: var(--surface-sunken); display: block;
+      }
+      body.viewer-fullscreen .preview-frame {
+        position: fixed; inset: 0; width: 100vw; height: 100vh;
+        min-height: 0; border: 0; border-radius: 0; background: var(--surface-sunken);
+      }
+      body.viewer-fullscreen #viewer-badge { display: none !important; }
+      body.viewer-fullscreen .stage-toolbar {
+        position: fixed; top: 0; left: 0; right: 0; z-index: 50;
+        min-height: calc(var(--space-8) + var(--space-2));
+        padding: var(--space-2) var(--space-4);
+        background: color-mix(in srgb, var(--surface) 92%, transparent);
+        border-bottom: 1px solid var(--border-strong);
+        transition: opacity var(--dur) var(--ease);
+      }
+      body.viewer-fullscreen .viewer-overlay-status { display: inline; font-variant-numeric: tabular-nums; }
+      body.viewer-fullscreen #viewer-fullscreen .fs-expand { display: none; }
+      body.viewer-fullscreen #viewer-fullscreen .fs-collapse { display: inline; }
+      body.viewer-fullscreen.viewer-overlay-hidden .stage-toolbar { opacity: 0; pointer-events: none; }
 
       /* -------------------------------------------------- diagnostics */
       .diag-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); align-items: start; }
@@ -837,12 +873,14 @@
                 </section>
 
                 <section class="card stage-card" aria-label="Remote screen">
-                  <div class="stage-toolbar">
+                  <div id="viewer-toolbar" class="stage-toolbar">
                     <h3>Remote screen</h3>
+                    <span id="viewer-overlay-status" class="hint viewer-overlay-status" aria-hidden="true"></span>
                     <span class="spacer"></span>
-                    <button id="viewer-fullscreen" class="sm" type="button">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"></path></svg>
-                      Fullscreen
+                    <button id="viewer-fullscreen" class="sm" type="button" aria-pressed="false" title="Toggle fullscreen (Esc exits)">
+                      <svg class="fs-expand" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"></path></svg>
+                      <svg class="fs-collapse" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"></path></svg>
+                      <span id="viewer-fullscreen-label">Fullscreen</span>
                     </button>
                   </div>
                   <div id="remote-frame" class="preview-frame">

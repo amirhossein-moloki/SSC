@@ -530,6 +530,8 @@ interface ViewerSnapshot {
   cpu_to_gpu_bytes: number;
   gpu_to_gpu_bytes: number;
   cpu_copy_bytes: number;
+  fullscreen: boolean;
+  cursor_seq: number;
 }
 
 /* -------------------------------------------------------------- home */
@@ -868,6 +870,9 @@ const remoteCanvas = $<HTMLCanvasElement>("#remote");
 const remoteContext = remoteCanvas.getContext("2d")!;
 const remotePlaceholder = $<HTMLElement>("#remote-placeholder");
 const viewerFullscreenBtn = $<HTMLButtonElement>("#viewer-fullscreen");
+const viewerFullscreenLabel = $<HTMLElement>("#viewer-fullscreen-label");
+const viewerToolbar = $<HTMLElement>("#viewer-toolbar");
+const viewerOverlayStatusEl = $<HTMLElement>("#viewer-overlay-status");
 const viewerBadgeEl = $<HTMLElement>("#viewer-badge");
 const viewerNoticeEl = $<HTMLDivElement>("#viewer-notice");
 const viewerErrorEl = $<HTMLDivElement>("#viewer-error");
@@ -971,11 +976,17 @@ remoteCanvas.addEventListener("keydown", (event) => {
   if (!remoteRunning) {
     return;
   }
+  if (event.key === "Escape" && viewerFullscreen) {
+    return;
+  }
   event.preventDefault();
   pendingInput.push({ kind: "key", code: event.keyCode, down: true });
 });
 remoteCanvas.addEventListener("keyup", (event) => {
   if (!remoteRunning) {
+    return;
+  }
+  if (event.key === "Escape" && viewerFullscreen) {
     return;
   }
   event.preventDefault();
@@ -1112,6 +1123,16 @@ let lastViewer: ViewerSnapshot | null = null;
 let viewerConnecting = false;
 let videoRectRaf = 0;
 let lastVideoRectKey = "";
+let lastOverlayRectKey = "";
+let lastCursorSeq = 0;
+const OVERLAY_IDLE_MS = 2500;
+let viewerFullscreen = false;
+let viewerFullscreenBusy = false;
+/// Poll responses that started before our last toggle must not undo it.
+let fullscreenSyncUntil = 0;
+let overlayVisible = true;
+let overlayHideTimer: number | undefined;
+let lastInputWasKeyboard = false;
 
 function scheduleVideoRect(): void {
   if (videoRectRaf !== 0) {
@@ -1120,6 +1141,7 @@ function scheduleVideoRect(): void {
   videoRectRaf = window.requestAnimationFrame(() => {
     videoRectRaf = 0;
     void reportVideoRect();
+    void reportOverlayRect();
   });
 }
 
@@ -1169,8 +1191,142 @@ async function reportVideoRect(): Promise<void> {
 }
 
 window.addEventListener("resize", scheduleVideoRect);
-document.addEventListener("fullscreenchange", scheduleVideoRect);
 new ResizeObserver(scheduleVideoRect).observe(remoteCanvas);
+
+function clearOverlayTimer(): void {
+  if (overlayHideTimer !== undefined) {
+    window.clearTimeout(overlayHideTimer);
+    overlayHideTimer = undefined;
+  }
+}
+
+/// Reports the top overlay strip in physical pixels relative to the native
+/// surface so the renderer cuts a hole there and the WebView toolbar shows
+/// above the video. Zeroes keep the surface rectangular.
+async function reportOverlayRect(): Promise<void> {
+  const snapshot = lastViewer;
+  const active =
+    viewerFullscreen &&
+    overlayVisible &&
+    snapshot !== null &&
+    snapshot.state === "connected" &&
+    snapshot.native_video;
+  let payload = { x: 0, y: 0, width: 0, height: 0 };
+  if (active) {
+    const stage = remoteStage.getBoundingClientRect();
+    const bar = viewerToolbar.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const x = Math.round((bar.left - stage.left) * dpr);
+    const y = Math.round((bar.top - stage.top) * dpr);
+    const width = Math.round(bar.width * dpr);
+    const height = Math.round(bar.height * dpr);
+    if (width >= 1 && height >= 1) {
+      payload = { x: Math.max(0, x), y: Math.max(0, y), width, height };
+    }
+  }
+  const key = `${payload.x},${payload.y},${payload.width},${payload.height}`;
+  if (key === lastOverlayRectKey) {
+    return;
+  }
+  lastOverlayRectKey = key;
+  try {
+    await invoke("viewer_overlay_rect", payload);
+  } catch {
+    lastOverlayRectKey = "";
+  }
+}
+
+function setOverlayVisible(visible: boolean): void {
+  if (!viewerFullscreen) {
+    visible = true;
+  }
+  if (visible === overlayVisible) {
+    return;
+  }
+  overlayVisible = visible;
+  document.body.classList.toggle("viewer-overlay-hidden", !visible);
+  void reportOverlayRect();
+}
+
+function wakeOverlay(): void {
+  if (!viewerFullscreen) {
+    return;
+  }
+  setOverlayVisible(true);
+  clearOverlayTimer();
+  overlayHideTimer = window.setTimeout(() => {
+    overlayHideTimer = undefined;
+    if (!viewerFullscreen) {
+      return;
+    }
+    // Keyboard focus in the toolbar keeps the controls reachable; a pointer
+    // click on a toolbar button still auto-hides after the idle delay.
+    if (lastInputWasKeyboard && viewerToolbar.contains(document.activeElement)) {
+      return;
+    }
+    if (viewerToolbar.contains(document.activeElement)) {
+      (document.activeElement as HTMLElement | null)?.blur();
+    }
+    setOverlayVisible(false);
+  }, OVERLAY_IDLE_MS);
+}
+
+function applyViewerFullscreenChrome(): void {
+  document.body.classList.toggle("viewer-fullscreen", viewerFullscreen);
+  if (!viewerFullscreen) {
+    clearOverlayTimer();
+    overlayVisible = true;
+  }
+  document.body.classList.toggle("viewer-overlay-hidden", viewerFullscreen && !overlayVisible);
+  viewerFullscreenBtn.setAttribute("aria-pressed", String(viewerFullscreen));
+  viewerFullscreenLabel.textContent = viewerFullscreen ? "Exit fullscreen" : "Fullscreen";
+  viewerFullscreenBtn.title = viewerFullscreen ? "Exit fullscreen (Esc)" : "Enter fullscreen";
+  scheduleVideoRect();
+  void reportOverlayRect();
+}
+
+async function setViewerFullscreen(enabled: boolean): Promise<void> {
+  if (viewerFullscreenBusy || enabled === viewerFullscreen) {
+    return;
+  }
+  viewerFullscreenBusy = true;
+  viewerFullscreenBtn.disabled = true;
+  viewerFullscreenBtn.setAttribute("aria-busy", "true");
+  try {
+    const result = await invoke<boolean>("viewer_set_fullscreen", { enabled });
+    viewerFullscreen = result;
+    fullscreenSyncUntil = performance.now() + 1500;
+    if (viewerFullscreen) {
+      overlayVisible = true;
+      wakeOverlay();
+    }
+    applyViewerFullscreenChrome();
+  } catch (e) {
+    setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
+  } finally {
+    viewerFullscreenBusy = false;
+    viewerFullscreenBtn.removeAttribute("aria-busy");
+    viewerFullscreenBtn.disabled =
+      lastViewer === null || (lastViewer.state !== "connected" && !viewerFullscreen);
+  }
+}
+
+window.addEventListener("pointermove", () => {
+  lastInputWasKeyboard = false;
+  wakeOverlay();
+});
+window.addEventListener("pointerdown", () => {
+  lastInputWasKeyboard = false;
+  wakeOverlay();
+});
+window.addEventListener(
+  "keydown",
+  () => {
+    lastInputWasKeyboard = true;
+    wakeOverlay();
+  },
+  true,
+);
 
 // The native plane's rect is in physical pixels; moving the window to a
 // display with another scale factor changes devicePixelRatio without a resize.
@@ -1192,8 +1348,38 @@ function renderViewer(snapshot: ViewerSnapshot): void {
   const becameConnected =
     snapshot.state === "connected" && lastViewerState !== "connected";
   lastViewerState = snapshot.running ? snapshot.state : "";
-  if (becameConnected && currentSettings?.display.fullscreen_on_connect) {
-    void remoteCanvas.requestFullscreen().catch(() => undefined);
+  const cursorMoved =
+    typeof snapshot.cursor_seq === "number" && snapshot.cursor_seq !== lastCursorSeq;
+  if (typeof snapshot.cursor_seq === "number") {
+    lastCursorSeq = snapshot.cursor_seq;
+  }
+  if (!viewerFullscreenBusy) {
+    if (!snapshot.running) {
+      if (viewerFullscreen) {
+        void setViewerFullscreen(false);
+      } else if (snapshot.fullscreen) {
+        // Backend lost the session while fullscreen stayed requested.
+        void invoke("viewer_set_fullscreen", { enabled: false }).catch(() => undefined);
+      }
+    } else if (
+      snapshot.fullscreen !== viewerFullscreen &&
+      performance.now() >= fullscreenSyncUntil
+    ) {
+      viewerFullscreen = snapshot.fullscreen;
+      if (viewerFullscreen) {
+        overlayVisible = true;
+        wakeOverlay();
+      }
+      applyViewerFullscreenChrome();
+    }
+  }
+  if (becameConnected && currentSettings?.display.fullscreen_on_connect && !viewerFullscreen) {
+    void setViewerFullscreen(true);
+  }
+  // The native video child sits on the decode thread, so pointer events do
+  // not reach the WebView while it covers the stage; wake on cursor polling.
+  if (viewerFullscreen && cursorMoved) {
+    wakeOverlay();
   }
   const state = snapshot.running ? snapshot.state : viewerConnecting ? "connecting" : "idle";
   setState(viewerStateEl, state);
@@ -1257,14 +1443,17 @@ function renderViewer(snapshot: ViewerSnapshot): void {
     const rtt = snapshot.rtt_ms > 0 ? `${snapshot.rtt_ms.toFixed(0)} ms` : "–";
     viewerBadgeEl.textContent = `${quality} · ${rtt} · ${snapshot.fps.toFixed(0)} fps`;
     viewerBadgeEl.style.display = "inline-block";
+    viewerOverlayStatusEl.textContent = `${snapshot.state} · ${quality} · ${snapshot.fps.toFixed(0)} fps`;
   } else {
     viewerBadgeEl.style.display = "none";
+    viewerOverlayStatusEl.textContent = "";
   }
   setNotice(viewerNoticeEl, snapshot.notice);
   setNotice(viewerErrorEl, snapshot.last_error);
   viewerConnectBtn.disabled = snapshot.running || viewerConnecting;
   viewerDisconnectBtn.disabled = !snapshot.running;
-  viewerFullscreenBtn.disabled = snapshot.state !== "connected";
+  viewerFullscreenBtn.disabled =
+    viewerFullscreenBusy || (snapshot.state !== "connected" && !viewerFullscreen);
   if (!snapshot.running) {
     if (viewerTimer !== undefined) {
       window.clearInterval(viewerTimer);
@@ -1379,16 +1568,16 @@ viewerDisconnectBtn.addEventListener("click", async () => {
   }
 });
 
-viewerFullscreenBtn.addEventListener("click", async () => {
-  try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    } else {
-      await remoteCanvas.requestFullscreen();
+viewerFullscreenBtn.addEventListener("click", (event) => {
+  const enabling = !viewerFullscreen;
+  void setViewerFullscreen(enabling).then(() => {
+    if (enabling && viewerFullscreen && event.detail > 0) {
+      // Hand focus to the video so the overlay can idle-hide; keyboard
+      // activation keeps focus on the button and the overlay stays visible.
+      remoteCanvas.focus({ preventScroll: true });
+      wakeOverlay();
     }
-  } catch (e) {
-    setNotice(viewerErrorEl, `Fullscreen unavailable: ${String(e)}`);
-  }
+  });
 });
 
 /* -------------------------------------------------- diagnostics copy */
@@ -1450,6 +1639,7 @@ function diagnosticsText(snapshot: HostSnapshot | ViewerSnapshot, role: "host" |
     lines.push(`cpu_copy_bytes=${nativePlane ? snapshot.cpu_copy_bytes : "-"}`);
     lines.push(`stage_z=${snapshot.running ? snapshot.stage_z : "-"}`);
     lines.push(`fallback_reason=${snapshot.running ? (snapshot.fallback_reason ?? "none") : "-"}`);
+    lines.push(`fullscreen=${snapshot.fullscreen}`);
     lines.push(`notice=${snapshot.notice ?? "-"}`);
     lines.push(`last_error=${snapshot.last_error ?? "-"}`);
   }
@@ -2200,7 +2390,10 @@ document.addEventListener("keydown", (event) => {
     void openSettingsFromButton();
   }
   if (event.key === "Escape" && !settingsOverlay.open && !confirmDialog.open) {
-    if (currentView !== "home") {
+    if (viewerFullscreen) {
+      event.preventDefault();
+      void setViewerFullscreen(false);
+    } else if (currentView !== "home") {
       setView("home", true);
     }
   }

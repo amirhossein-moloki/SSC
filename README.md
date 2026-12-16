@@ -6,16 +6,16 @@ no account and no cloud service.
 
 Rust + Tauri 2. Windows 10+, macOS 13+, Linux (X11; Wayland is not supported yet).
 
-**Version:** 1.0.4 — see `PROGRESS.md` for verification evidence and known gaps.
+**Version:** 1.0.5 — see `PROGRESS.md` for verification evidence and known gaps.
 
 ## Install
 
 | OS | Package | Notes |
 |---|---|---|
-| Windows 10/11 | `SSC_1.0.4_x64-setup.exe` (NSIS) | **Per-user**, no admin prompt. Installs to `%LOCALAPPDATA%\SSC` |
-| Windows 10/11 | `SSC_1.0.4_x64_en-US.msi` | Per-machine (needs admin) — for managed deployments |
-| macOS 13+ | `SSC_1.0.4_aarch64.dmg` | **Unsigned**: first launch via right-click → Open, or `xattr -dr com.apple.quarantine /Applications/SSC.app` |
-| Linux (X11) | `SSC_1.0.4_amd64.AppImage` | `chmod +x` then run; needs a PulseAudio/PipeWire monitor source for audio |
+| Windows 10/11 | `SSC_1.0.5_x64-setup.exe` (NSIS) | **Per-user**, no admin prompt. Installs to `%LOCALAPPDATA%\SSC` |
+| Windows 10/11 | `SSC_1.0.5_x64_en-US.msi` | Per-machine (needs admin) — for managed deployments |
+| macOS 13+ | `SSC_1.0.5_aarch64.dmg` | **Unsigned**: first launch via right-click → Open, or `xattr -dr com.apple.quarantine /Applications/SSC.app` |
+| Linux (X11) | `SSC_1.0.5_amd64.AppImage` | `chmod +x` then run; needs a PulseAudio/PipeWire monitor source for audio |
 
 On first launch Windows may show a Defender Firewall prompt (or silently block
 incoming connections on the private network). **Allow SSC on private networks**;
