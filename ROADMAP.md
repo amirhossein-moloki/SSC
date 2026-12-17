@@ -325,6 +325,53 @@ no measured validation run (S6/validation Blocked: no Windows host). Full-app bu
 
 ---
 
+## M14 — Remote Virtual Gamepad (driver-independent core partially implemented; virtual backend blocked; ADR-033 Proposed)
+
+**Status:** **driver-independent core partially implemented (2026-12-17); Windows virtual-device
+backend/driver blocked.** Model/protocol ids 19–23/state machine/backend boundary + mock/WinRT
+Viewer capture/session wiring/UI exist and unit/protocol/mock/UI checks pass; no virtual-device
+driver, certificate or helper is installed or bundled, the default backend reports `Not
+Available`, and real hardware/game rows are BLOCKED. HIDMaestro 2.4.2 self-signed is not
+approved; no officially signed/WHQL or no-local-trust-anchor package was found. **ADR-033 remains
+Proposed; no backend selected.** Windows-first; Linux frozen; audio out of scope; existing
+TLS/TOFU/pairing/auth/lockout unchanged; no commit/push made.
+
+**Goal:** a physical controller on the Viewer drives a Host-created virtual controller for a game
+on the Host, over the authenticated TLS session, default OFF, with explicit Host approval, one
+Remote Gamepad in v1, independent Host mouse/keyboard, full release/reset on every exit path, and
+honest Player 1/2/driver/game reporting.
+
+| Stage | Content | Depends on | Gate |
+|---|---|---|---|
+| M14-S0 | Phase 0 reference docs (SPEC §15, ARCHITECTURE §17, ROADMAP M14, TASKS M14, TESTING §13, PROGRESS snapshot, README planned note, AGENTS §15, ADR-033 Proposed) | — | **docs only; no code** (done 2026-12-17) |
+| M14-S1 | Technology/license/driver decision: review ADR-033 candidates (HIDMaestro, ViGEmBus, VIIPER, libvirtualhid/VirtualPad, VHF/WinUHid), select or defer; create follow-up ADR/dependency-budget row | S0 | **human approval required** before any driver/crate/helper; HIDMaestro 2.4.2 self-signed not approved; no signed/no-trust-anchor package found (still blocked) |
+| M14-S2 | Pure shared model: gamepad state/buttons/axes/mapping validation, deadzone/sensitivity/trigger threshold/invert, sequence/rate/stale rules, unit tests | S0 | **implemented + tested** (2026-12-17; `ssc-core::gamepad`) |
+| M14-S3 | Protocol extension: ids 19–23 post-auth, `GAMEPAD_PROTOCOL_VERSION=1`, structs + golden fixtures + round-trip/adversarial/old-peer tests; keep `PROTOCOL_VERSION=1` | S2 | **implemented + tested** (`FEATURE_GAMEPAD` gated; five fixtures; ARCHITECTURE §4 updated) |
+| M14-S4 | Host state machine + backend interface + mock: approval/deny/pause/resume/disconnect/reset, session binding, bounded queues, metrics isolation | S2, S3 | **mostly implemented + mock-tested;** no real device claim; explicit outbox cap/enumerate method not implemented |
+| M14-S5 | Viewer capture adapter (Windows `Windows.Gaming.Input`) + mapping/output; other OS unavailable; hot-plug/selection; no M/K interference | S2 | **source + coalescer implemented; mock-tested only** (no physical controller run; no multi-controller picker) |
+| M14-S6 | Windows virtual gamepad backend adapter (only after S1 Accepted + install/license/security gates) + driver detection/status + installer/uninstaller/rollback plan | S1, S4 | **BLOCKED** on driver/signing decision; requires explicit UAC/driver install and legal/license clearance |
+| M14-S7 | UI + settings (planned GP-01..GP-10, schema v3 migration only when real), Host/Viewer states, diagnostics counters/status writer; harness/tsc/a11y/responsive evidence | S4, S5 | **Host/Viewer cards + diagnostics implemented/tested;** settings GP fields and viewer controller-select/input-test not implemented |
+| M14-S8 | Integration tests + real Windows hardware/game/Player-slot/M-K-concurrency/disconnect/force-kill/reset tests (TESTING §13) + packaging assessment + final docs/PROGRESS evidence | S6, S7 | **mock integration partial; real hardware/game rows BLOCKED**; real evidence only |
+
+**Dependencies / blockers (human):** ADR-033 is Proposed; candidate/license decision is open;
+driver installation requires Administrator/UAC and explicit consent (never silent/bundled without
+approval); physical controller and real installed game are required for real recognition and
+Player 1/2 tests (currently not confirmed on this machine); paid/commercial licenses
+(libvirtualhid/VirtualPad) or GPL/sidecar review (VIIPER) may block a candidate; any helper
+runtime (e.g. .NET) is a dependency decision.
+
+**Test stages:** unit (S2/S4), protocol/fixture (S3), mock integration (S4), Windows real hardware
+and game compatibility (S8), disconnect/recovery/force-kill (S8), performance/clock-safe metrics
+(S8); see `TESTING.md` §13. Simulated results are labeled separately and never count as real
+hardware/game recognition.
+
+**Exit criteria:** all `SPEC.md` §15 VG-AC rows pass with recorded evidence (or explicit
+BLOCKED/NOT TESTED with human-approval gap), `TESTING.md` §13 rows recorded, docs/capabilities
+honest, no security invariant or existing feature regressed, no silent driver/admin/cloud/relay
+behavior.
+
+---
+
 ## Working agreement
 
 1. Finish M(n) fully (all ACs green, docs updated) before opening M(n+1).

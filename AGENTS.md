@@ -239,3 +239,53 @@ A visually attractive but nonfunctional interface is a defect (see PRODUCT DESIG
     `tools/ui-harness` (real `index.html` + stubbed Tauri commands), console/network checks, and
     visual inspection of every screen/state/theme at the widths above. Record what was actually
     run; a screenshot of one screen does not prove the rest.
+
+## 15. Remote Virtual Gamepad rules (permanent, Windows-first track)
+
+These rules bind any future Remote Virtual Gamepad work. ADR-033 remains Proposed; the
+driver-independent core exists (2026-12-17: model/mapping, protocol ids 19–23 gated by
+`FEATURE_GAMEPAD`, Host state machine, backend boundary with default `UnavailableBackend` and
+test-only `MockBackend`, Windows `Windows.Gaming.Input` Viewer capture, session wiring, Host/
+Viewer/Diagnostics UI), but **no virtual-device driver, backend, certificate, helper or
+GP-01..GP-10 settings field exists or is approved**. Real hardware rows stay BLOCKED until a
+human-approved backend/driver exists.
+
+1. **Roles are fixed.** The game runs on the Host; the physical controller is attached to the
+   Viewer; the virtual controller is created only on the Host. Remote Gamepad is an independent
+   controller; Host mouse/keyboard stays independent and must not be remapped or blocked by it.
+2. **Opt-in, default OFF.** No virtual device or gamepad input exists until the Host explicitly
+   enables the feature and approves the Viewer controller. One Remote Gamepad in v1; the Host can
+   pause/resume/disable/disconnect/reset and has final control.
+3. **No silent system changes.** Never install a driver, request elevation, enable a virtual
+   device, or add a dependency/helper runtime without an explicit human-approved decision
+   (Accepted ADR + ARCHITECTURE §10 budget row) and, for driver installation, explicit user
+   action + OS/UAC consent. Detect and report driver/backend state; `Not Available`,
+   `Driver Not Installed` and `Driver Requires Setup` are honest states, not errors to hide.
+4. **Backend isolation.** Keep the virtual gamepad backend behind a testable boundary with a
+   deterministic mock for tests; Windows driver/FFI/helper calls stay in the ADR-021-approved
+   unsafe boundary. All other crates keep `#![forbid(unsafe_code)]`; no crate depends on the app.
+5. **Lifecycle safety.** Pause, disconnect, network loss, session end, Host stop and auth loss
+   release all buttons/triggers/sticks and reset/remove the virtual device within the documented
+   timeout. No deferred input after disconnect; no backend failure may break existing video/audio/
+   M/K sessions.
+6. **Security is frozen.** TLS 1.3, TOFU/fingerprint pinning, OTP/pairing, authentication, lockout
+   and the input gate stay unchanged. Gamepad transport is authenticated-session-only; no
+   plaintext, cloud, relay, telemetry, side service or outbound call is added. Input lifecycle
+   and validation follow ADR-008/SPEC §15: finite/range-checked, rate-limited, bounded queues,
+   stale/duplicate dropped.
+7. **Honest claims only.** Do not claim XInput/DirectInput visibility, "real game" recognition,
+   Player 1/Player 2 slot, zero latency or hardware support from probes, mocks, loopback-only or
+   unit tests. Use "Preferred Slot" unless a real-game test recorded in TESTING §13 verifies an
+   actual slot. Never disable/remove other physical controllers or manipulate enumeration/registry
+   to force a slot; never fabricate a PASS or leave fake tests unmarked.
+8. **Platform scope.** Windows-first; Linux is frozen (no Linux-specific changes except an
+   unavoidable shared-interface change that is documented); audio is completely out of scope;
+   other OSes report unavailable honestly.
+9. **Tests and evidence.** Unit, protocol/fixture, mock integration, Windows hardware/game,
+   disconnect/force-kill/reset and clock-safe performance rows are separate (TESTING §13).
+   Unavailable hardware/game rows stay BLOCKED/NOT TESTED; never report a feature complete from a
+   green build or mock alone.
+10. **Settings and docs.** Planned gamepad settings (SPEC §15.3) must not appear in the UI until
+    implemented with real runtime effects, validation, `SETTINGS_VERSION` migration and tests
+    (AGENTS §13). SPEC/ARCHITECTURE/README/installer text must never describe planned capability
+    as shipped; update docs in the same task reality changes.

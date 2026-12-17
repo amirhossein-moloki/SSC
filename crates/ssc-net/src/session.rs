@@ -700,6 +700,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gamepad_messages_are_rejected_before_authentication() {
+        let (mut host_side, mut viewer_side) = tokio::io::duplex(8192);
+        let host_task = tokio::spawn(async move {
+            let mut lockout = Lockout::new();
+            host_handshake(&mut host_side, &host_info(), "123456", &mut lockout, ip(4)).await
+        });
+        write_message(
+            &mut viewer_side,
+            &Message::Hello(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                viewer_platform: Platform::Windows,
+                wants_audio: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_message(&mut viewer_side).await.unwrap(),
+            Message::HelloAck(_)
+        ));
+        write_message(
+            &mut viewer_side,
+            &Message::GamepadRequest(ssc_core::protocol::GamepadRequest {
+                protocol_version: ssc_core::gamepad::GAMEPAD_PROTOCOL_VERSION,
+                controller_name: "Xbox-compatible controller".into(),
+                controller_id: 0,
+                vendor_id: 0,
+                product_id: 0,
+                preferred_slot: ssc_core::gamepad::PreferredSlot::Auto,
+            }),
+        )
+        .await
+        .unwrap();
+        let reply = read_message(&mut viewer_side).await.unwrap();
+        assert!(matches!(reply, Message::Error(_)), "got {reply:?}");
+        let host = host_task.await.unwrap();
+        assert!(
+            matches!(
+                host,
+                Err(SessionError::Unexpected {
+                    expected: "AuthRequest"
+                })
+            ),
+            "got {host:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn wrong_code_locks_out_after_three_attempts() {
         let mut lockout = Lockout::new();
         for attempt in 1..=3u8 {

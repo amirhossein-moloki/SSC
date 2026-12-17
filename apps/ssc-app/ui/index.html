@@ -322,13 +322,15 @@
         background: var(--surface-sunken); text-transform: capitalize;
       }
       .state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
-      .state[data-state="listening"], .state[data-state="connected"], .state[data-state="streaming"] {
+      .state[data-state="listening"], .state[data-state="connected"], .state[data-state="streaming"], .state[data-state="active"] {
         color: var(--ok); border-color: color-mix(in srgb, var(--ok) 50%, transparent); background: var(--ok-soft);
       }
       .state[data-state="streaming"]::before { animation: pulse 1.6s ease-in-out infinite; }
       @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
       .state[data-state="error"] { color: var(--danger); border-color: var(--danger-border); background: var(--danger-soft); }
-      .state[data-state="connecting"], .state[data-state="waiting"], .state[data-state="starting"] {
+      .state[data-state="connecting"], .state[data-state="waiting"], .state[data-state="starting"],
+      .state[data-state="waiting_for_host_approval"], .state[data-state="driver_not_installed"],
+      .state[data-state="driver_requires_setup"] {
         color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); background: var(--warn-soft);
       }
       .state[data-state="starting"]::before, .state[data-state="connecting"]::before { animation: pulse 0.9s ease-in-out infinite; }
@@ -422,6 +424,8 @@
       .identity-row dt { width: 86px; flex: none; font-size: var(--text-xs); color: var(--muted); font-weight: 600; }
       .identity-row dd { margin: 0; flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; }
       .identity-row dd .value { flex: 1; min-width: 0; }
+      .gamepad-card .card-title { flex: 1 1 280px; }
+      .gamepad-card .actions { margin-top: var(--space-3); }
 
       /* ----------------------------------------------------- viewer */
       .viewer-layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: var(--space-5); align-items: start; }
@@ -814,6 +818,47 @@
                 </section>
               </div>
 
+              <section class="card gamepad-card" aria-labelledby="host-gp-title">
+                <div class="card-head">
+                  <div class="card-title">
+                    <h3 id="host-gp-title">Remote Gamepad</h3>
+                    <p class="hint">Off by default. A virtual controller is created on this host only after you approve a viewer's controller. Independent of mouse, keyboard and video. Preferred Slot is a preference only — Player 1/2 is never guaranteed.</p>
+                  </div>
+                  <span class="spacer"></span>
+                  <span id="host-gp-state" class="state" data-state="disabled" aria-live="polite">Disabled</span>
+                </div>
+                <div id="host-gp-error" class="banner error" role="alert"></div>
+                <dl class="identity-list">
+                  <div class="identity-row">
+                    <dt>Driver</dt>
+                    <dd><span id="host-gp-driver" class="mono value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Backend</dt>
+                    <dd><span id="host-gp-backend" class="value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Preferred slot</dt>
+                    <dd><span id="host-gp-slot" class="mono value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Status</dt>
+                    <dd><span id="host-gp-reason" class="value">–</span></dd>
+                  </div>
+                </dl>
+                <div class="peer-bar">
+                  <span id="host-gp-pending" class="peer-text" aria-live="polite"></span>
+                  <button id="host-gp-approve" class="primary sm" type="button">Approve controller</button>
+                  <button id="host-gp-reject" class="danger sm" type="button">Reject controller</button>
+                </div>
+                <div class="actions" role="group" aria-label="Remote Gamepad controls">
+                  <button id="host-gp-toggle" type="button" aria-pressed="false">Enable Remote Gamepad</button>
+                  <button id="host-gp-pause" type="button">Pause controller</button>
+                  <button id="host-gp-reset" type="button">Reset controller</button>
+                  <button id="host-gp-disconnect" class="danger" type="button">Disconnect controller</button>
+                </div>
+              </section>
+
               <section class="card stats-card stats-scope" aria-label="Host summary">
                 <div class="stats-head"><h3>Live session</h3></div>
                 <dl id="host-summary" class="stats"></dl>
@@ -896,6 +941,43 @@
                   <p id="remote-hint" class="sr-only">When connected, move the pointer and type to control the remote machine. Focus is released when the window loses focus.</p>
                 </section>
               </div>
+
+              <section class="card gamepad-card" aria-labelledby="viewer-gp-title">
+                <div class="card-head">
+                  <div class="card-title">
+                    <h3 id="viewer-gp-title">Remote Gamepad</h3>
+                    <p class="hint">Off by default. Captures a physical controller attached to this PC with the native Windows API (Windows 10/11 x64) and sends it to the host after the host approves. The host uses a Preferred Slot; Player 1/2 is never guaranteed.</p>
+                  </div>
+                  <span class="spacer"></span>
+                  <span id="viewer-gp-state" class="state" data-state="disabled" aria-live="polite">Disabled</span>
+                </div>
+                <div id="viewer-gp-error" class="banner error" role="alert"></div>
+                <dl class="identity-list">
+                  <div class="identity-row">
+                    <dt>Capture</dt>
+                    <dd><span id="viewer-gp-capture" class="value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Host feature</dt>
+                    <dd><span id="viewer-gp-host" class="value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Host driver</dt>
+                    <dd><span id="viewer-gp-driver" class="mono value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Controller</dt>
+                    <dd><span id="viewer-gp-controller" class="value">–</span></dd>
+                  </div>
+                  <div class="identity-row">
+                    <dt>Status</dt>
+                    <dd><span id="viewer-gp-reason" class="value">–</span></dd>
+                  </div>
+                </dl>
+                <div class="actions" role="group" aria-label="Remote Gamepad capture controls">
+                  <button id="viewer-gp-toggle" type="button" aria-pressed="false">Enable Remote Gamepad</button>
+                </div>
+              </section>
 
               <section class="card stats-card stats-scope" aria-label="Viewer summary">
                 <div class="stats-head"><h3>Stream</h3></div>

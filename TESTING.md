@@ -511,3 +511,214 @@ Rows not run stay **U** here and in PROGRESS — never copied forward as passing
   packaged-build click-through are required before claiming "visually verified on all layouts".
 - Record partial coverage explicitly (which screens, which widths, which theme) with date.
 - Do not mark M11-T8/T9 done from DOM assertions alone.
+
+---
+
+## 13. Remote Virtual Gamepad tests (driver-independent parts tested; real hardware BLOCKED)
+
+> **Status (2026-12-17 validation):** driver-independent code exists (pure model, protocol ids
+> 19–23, Host state machine, backend boundary + mock, Windows `Windows.Gaming.Input` capture
+> source, viewer/host wiring, UI). Unit, protocol, simulated integration, `tsc` and UI-harness/
+> layout checks **PASS** as recorded below (`V` = verified; `P` = partial, see note; `U` =
+> unverified). A real Windows diagnostic run of `WindowsGamepadSource` reported **no compatible
+> controller attached** on this machine, so physical capture is not proven and stays blocked on
+> hardware. **No virtual-gamepad driver/backend exists or is installed**, so all real Windows
+> hardware/game rows (§13.4) remain **BLOCKED / NOT TESTED**; a mock/unit pass never counts as
+> real Windows, XInput/DirectInput or game recognition evidence (SPEC §15, ADR-033, AGENTS §15).
+
+### 13.1 Layers and honesty rules
+
+| Layer | What it proves | What it must not be used for |
+|---|---|---|
+| Unit (pure) | validation/mapping/state arithmetic, NaN/Inf/range, deadzone/sensitivity/threshold/invert, state machine transitions, reset rules | OS/driver visibility, XInput/DirectInput, game recognition |
+| Protocol/fixtures | ids 19+ framing, round-trip, adversarial sizes, old-peer ignore, schema/version behavior | session security changes (TLS/pairing/auth are unchanged and separately tested) |
+| Integration (mock) | Viewer model/protocol → Host validation/state machine → mock backend; approval/pause/disconnect/session-end/reconnect; counters isolated from M/K | real virtual device or game |
+| Windows hardware | driver detection, create/remove/reset, visibility in Windows, Game Controllers tool, real game, M/K concurrency, disconnect/force-kill cleanup | unsupported Player 1/2 guarantee |
+| Packaging | installer/UAC wording/behavior, uninstall/rollback cleanup, no shared-driver removal, existing features intact | silent install or fake capability |
+
+**Recording rule:** each result records date, Windows build/version, architecture, machine/GPU
+(if relevant), build profile, selected backend/driver version, controller model, game/version (for
+game rows), and PASS/FAIL/BLOCKED/NOT TESTED. Simulation is labeled `SIM`; real hardware/game is
+labeled `REAL`. Rows not actually run stay U here and under `## Blockers`/snapshot in PROGRESS.
+
+**Clock rule:** network/Host/e2e latency uses each endpoint's monotonic clock and only same-machine
+durations or paired send/receive deltas that do not subtract timestamps from different machines
+without a documented synchronized method. If synchronization is not available, report one-way
+components separately and mark e2e latency BLOCKED, not estimated.
+
+### 13.2 Unit and protocol tests (implemented IDs)
+
+| ID | Test | Expected | Status |
+|---|---|---|---|
+| GP-U01 | Button/D-pad/stick/trigger normalization and round-trip | lossless within declared ranges; neutral defaults | V (2026-12-17) — `ssc-core::gamepad` model/mapping tests + protocol fixture round-trip |
+| GP-U02 | NaN/Inf/subnormal/out-of-range analog values | rejected or deterministically clamped; counted invalid; no panic | V — `strict_validation_accepts_bounds_and_rejects_garbage`, `sanitized_is_deterministic_for_non_finite_and_unknown_bits`, `mapping_never_returns_non_finite_values`, host invalid-state tests |
+| GP-U03 | Deadzone/sensitivity/trigger threshold/invert X/Y and reset defaults | apply at one documented stage; bounds validated; drift controlled | V — `mapping_deadzone_trigger_threshold_and_inversion_apply_deterministically`, `mapping_sensitivity_clamps_and_validates_range`; no UI/settings fields (not implemented) |
+| GP-U04 | Duplicate/stale/reordered sequence + rate limiting + bounded queue | old/duplicate dropped; oldest dropped at bound; host stays responsive | V (2026-12-17) — duplicate coalescing, sequence/stale/wraparound and rate limit tested; host control outbox bounded at `MAX_OUTBOX_MESSAGES=32` (drops oldest `GamepadStatus` first, increments `outbox_dropped`) stress-tested by `outbox_is_bounded_and_drops_oldest_status_first`; steady-input 250 ms heartbeat covered by `coalescer_resends_unchanged_state_as_heartbeat` and `steady_held_input_heartbeat_keeps_host_from_watchdog_release` |
+| GP-U05 | Approval/deny/pause/resume/disable/disconnect/reset state machine | no active input without approval; idempotent Host controls; one controller v1 | V — `ssc-gamepad` host unit tests + `mock_e2e` |
+| GP-U06 | Release/reset on pause/disconnect/session end/auth loss/timeout | all buttons/triggers/sticks neutralized; no deferred input | P — pause, paused controller removal (`disconnect_while_paused_releases_destroys_and_returns_to_disconnected`), viewer disconnect, host disable/disconnect, watchdog and session teardown verified with mock; auth-loss/abrupt-process-exit behavior needs a real backend/OS run and is not tested |
+| GP-U07 | M/K isolation | gamepad path cannot alter Host M/K state/counters/gate; existing M/K tests unchanged | V (2026-12-17) — separate path/counters plus dedicated `hosting::tests::gamepad_input_is_isolated_from_held_mouse_keyboard_and_release`: held M/K input state unchanged by gamepad enable/approve/state/disable/disconnect, and `MockInjector` still releases held M/K on injector close |
+| GP-P01 | Protocol ids 19–23 after auth only; schema 1; `PROTOCOL_VERSION` stays 1 | only authenticated peers send/accept; pre-auth rejected/ignored per design | V (2026-12-17) — ids 19–23, `GAMEPAD_PROTOCOL_VERSION=1`, `FEATURE_GAMEPAD` negotiation and auth-gated app dispatch exist; `ssc-net` test `gamepad_messages_are_rejected_before_authentication` rejects a `GamepadRequest` sent before `AuthRequest` with a protocol error |
+| GP-P02 | Golden fixtures + round-trip + adversarial/oversize payloads | deterministic bytes; bounded size; malformed rejected without panic | V — five committed `wire/gamepad_*.hex` fixtures, `committed_golden_fixtures_match`, `roundtrip_all_messages`, decoder truncation/garbage/oversize/trailing tests |
+| GP-P03 | Old post-auth peer compatibility | unknown ids logged/ignored; session/video/audio/M/K continue | P — negotiation + host unit test `old_peer_without_gamepad_negotiation_never_receives_gamepad_messages`; full app old-peer session not run |
+
+### 13.3 Integration tests (simulated, implemented IDs)
+
+| ID | Test | Expected | Status |
+|---|---|---|---|
+| GP-I01 | Viewer fake controller → protocol → Host state machine → mock backend | approved flow reaches mock with expected state sequence | V — `mock_e2e::mock_host_end_to_end_request_approval_stream_pause_resume_reset_teardown` |
+| GP-I02 | Deny/reject/second controller/stale approval | no backend create/input; explicit reason/state | V (2026-12-17) — host unit tests `approve_requires_pending_request_and_reject_sends_denial`, `duplicate_request_is_rejected_while_another_controller_is_active` plus `mock_e2e::deny_decision_reaches_viewer_over_wire_without_creating_device` (deny round-trips over the wire, no device created) |
+| GP-I03 | Pause/resume while holding buttons/triggers/sticks | neutralize on pause; resume requires Host action and neutral first state | V — `mock_e2e` end-to-end + host unit test |
+| GP-I04 | Viewer disconnect, session end, stop hosting, watchdog timeout | mock receives release/reset/remove; counters increment; no deferred state | V — `mock_e2e` watchdog/viewer disconnect/teardown; host tests disable/disconnect/teardown, including disconnect while paused |
+| GP-I05 | Reconnect after drop | no replay before new approval/neutral handshake | V (mock, 2026-12-17) — `mock_e2e::reconnect_releases_old_device_and_never_replays_prior_input`: old device destroyed, fresh approval creates only (no submit, neutral), pre-disconnect sequence rejected stale within the session, new session resets sequence. Real hardware reconnect remains GP-W07/W08 blocked |
+| GP-I06 | Backend missing/error/mock failure | `Driver Not Installed`/`Error` visible; video/M/K session unaffected | P (mock) — `mock_faulted_backend_fails_approval_honestly_without_devices`, `unavailable_backend_is_reported_honestly`, enumerate lifecycle test; M/K injector isolation proven, but backend-failure inside a live video session was not run |
+| GP-I07 | Existing v1.0.5 regressions with feature OFF (default) | all current tests/behavior unchanged; no virtual device activity | V (automated) — default-off test + full `cargo test --workspace`; app binary not re-run manually in this phase |
+
+### 13.4 Windows hardware and game compatibility tests (REAL; BLOCKED)
+
+Prerequisites (human): an Accepted backend/driver decision (ADR-033/follow-up), explicit UAC
+driver installation if required, Windows x64 target, a physical controller on the Viewer, and an
+installed real game. As of 2026-12-17 the HIDMaestro 2.4.2 self-signed package is **not
+approved**, no officially signed/WHQL or no-local-trust-anchor candidate was found, no
+virtual-device backend exists in the build, and no driver/certificate/helper is installed.
+Until the gate is resolved these rows are **BLOCKED**, not skipped or fabricated.
+
+| ID | Test | Evidence required | Status |
+|---|---|---|---|
+| GP-W01 | Driver/backend detection and status states | real probe output; `Driver Not Installed`/`Requires Setup`/ready transitions on machine | BLOCKED / not run |
+| GP-W02 | Create virtual controller on Host after approval | device appears in Device Manager/Game Controllers (`joy.cpl`) with identity/enumeration info | BLOCKED / not run |
+| GP-W03 | Windows Game Controllers test tool input check | buttons/D-pad/sticks/triggers respond correctly; neutral on release | BLOCKED / not run |
+| GP-W04 | Real game recognition and play | named real game sees/moves the Host virtual controller (XInput and/or DirectInput where applicable) | BLOCKED / not run |
+| GP-W05 | Player 1/Player 2 preference observation | record requested slot vs actual game/Windows slot; claim "Player 1/2" only if observed; otherwise report Preferred Slot limitation | BLOCKED / not run |
+| GP-W06 | Concurrent Host M/K + Remote Gamepad | both operate simultaneously with independent counters/state; no M/K regression | BLOCKED / not run |
+| GP-W07 | Viewer disconnect while holding buttons/triggers | Host virtual controller releases/resets within documented timeout; game sees neutral | BLOCKED / not run |
+| GP-W08 | Force-kill SSC Viewer and Host during active input | no stuck controls after backend cleanup path; restart/re-request works or documented limitation | BLOCKED / not run |
+| GP-W09 | Reset/disable/pause/removal behavior | Host reset/remove works; re-create after reset works; errors actionable | BLOCKED / not run |
+| GP-W10 | Driver install/uninstall/rollback (if SSC offers it after approval) | UAC explicit; uninstall removes only SSC artifacts/device, leaves other drivers/controllers and physical pads; failure does not crash SSC | BLOCKED / not run |
+| GP-W11 | Other OS behavior | Linux unchanged/frozen; non-Windows reports `Not Available`; no Linux code change | V (cfg only) — `capture_supported()`/`native_source()` return unavailable off Windows and `#[cfg(not(windows))]` test exists; no non-Windows machine run and Linux untouched |
+
+### 13.5 Performance and diagnostics tests (planned)
+
+| ID | Metric/test | Recording rule | Status |
+|---|---|---|---|
+| GP-PF01 | Input update rate and CPU/memory bounds under hold/motion/button-mash load | platform/build/profile, measured rate, queue drops, invalid/dropped counters | U |
+| GP-PF02 | Host processing latency from receive to backend submit | Host monotonic clock only; p50/p95/p99 with sample count | U |
+| GP-PF03 | Network latency / e2e | same-machine loopback or documented clock-synchronized method only; never subtract unsynchronized cross-machine timestamps | U / BLOCKED if no method |
+| GP-PF04 | Diagnostics separation and privacy | gamepad counters separate from M/K; no code/key/raw input/pixel leakage; status file only when enabled | P — separate counters in model/UI/diagnostics/status-writer fields (`host-gamepad`/`viewer-gamepad`); no dedicated privacy/leakage audit run |
+| GP-PF05 | Session stability with gamepad active vs feature OFF | no video/audio/M/K regression; reconnect/stop/abrupt-exit counts recorded | U |
+
+### 13.6 Planned settings traceability (not implemented; extends §11.2)
+
+Rows below are **planned**, not present in `config.json` schema v2 or the Settings UI; they must
+stay absent from the shipped UI until a settings task bumps `SETTINGS_VERSION` with migration and
+tests. Default OFF and Host approval always required in v1 (a setting cannot bypass approval).
+
+| Planned ID | Field | Default | Validation | Apply | Runtime effect | Status |
+|---|---|---|---|---|---|---|
+| GP-01 | `gamepad.enabled` | false | bool | next session/real timing decided in task | enables feature only when backend exists | U / not implemented |
+| GP-02 | `gamepad.require_host_approval` | true | bool (v1 enforced true) | next session | Host approval requirement | U / not implemented |
+| GP-03 | `gamepad.controller_type` | xbox360 | backend-supported values | next session | virtual controller profile; hide unsupported | U / not implemented |
+| GP-04 | `gamepad.preferred_slot` | auto | auto/prefer_p1/prefer_p2 | next session | preference only; UI says Preferred Slot unless verified | U / not implemented |
+| GP-05 | `gamepad.deadzone` | 0.10 | 0.0–0.5 | next session | one documented mapping stage | U / not implemented |
+| GP-06 | `gamepad.sensitivity` | 1.00 | 0.25–2.0 | next session | mapping stage | U / not implemented |
+| GP-07 | `gamepad.trigger_threshold` | 0.05 | 0.0–0.5 | next session | trigger mapping | U / not implemented |
+| GP-08 | `gamepad.invert_x` | false | bool | next session | mapping stage | U / not implemented |
+| GP-09 | `gamepad.invert_y` | false | bool | next session | mapping stage | U / not implemented |
+| GP-10 | `gamepad.show_input_test` | false | bool | immediate | local Viewer test only | U / not implemented |
+
+### 13.7 Commands / automation status (run 2026-12-17, Windows 11 x64)
+
+Driver-independent tests and validation checks were run on 2026-12-17 (Windows 11 x64, debug
+test profile unless noted):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p ssc-gamepad --lib windows_native_capture_diagnostic -- --ignored --nocapture
+cargo test -p ssc-app gamepad_input_is_isolated -- --nocapture
+cd apps/ssc-app/ui && npm run build
+# UI harness served on 127.0.0.1:47890, driven in headless Chrome via CDP
+```
+
+- Static/unit/protocol/fixtures/mock integration: **PASS** — 192 passed, 0 failed, 18 ignored
+  (`cargo test --workspace`; includes `ssc-core` 39, `ssc-gamepad` 21 unit (1 ignored diagnostic)
+  + 8 `mock_e2e`, `ssc-net` 28, `ssc-app` 37). Existing ignored hardware/media tests remain
+  ignored.
+- `cargo fmt --all -- --check` **PASS**; `cargo clippy --workspace --all-targets -- -D warnings`
+  **PASS**; `npm run build` (`tsc -p tsconfig.json`) **PASS**.
+- New validation tests added this phase: host outbox bound + oldest-status drop, backend
+  `enumerate` lifecycle, disconnect while paused, heartbeat resend under steady held input,
+  reconnect/no-replay, deny-over-wire, Windows reading map (buttons/D-pad/sticks/triggers),
+  pre-auth gamepad message rejection in `ssc-net`, concurrent held M/K vs gamepad isolation in
+  `ssc-app`. All **PASS**.
+- Real Windows diagnostic (`windows_native_capture_diagnostic`, ignored test run with
+  `--ignored --nocapture`): the test itself completed **PASS** as a diagnostic, and its output was
+  `Windows.Gaming.Input reports no compatible controller attached` — no physical controller was
+  attached on this machine, so **no real capture PASS is claimed**.
+- UI harness (stubbed Tauri commands, headless Chrome): Host card default state `Disabled`,
+  reason contains `default OFF`, `aria-pressed=false`, driver `Not Available`; after enable
+  `aria-pressed=true`, state `Not available` with honest backend reason; disable opens confirm
+  dialog titled `Disable Remote Gamepad?`; after confirm state returns to `Disabled`,
+  `aria-pressed=false`; `consoleErrors: []`. **PASS**. Earlier 16-combination layout check and
+  screenshots (`out/gamepad-ui/`) remain recorded above.
+- Mock/simulated only: `MockBackend` (development selection `SSC_GAMEPAD_MOCK=1`),
+  `MockGamepadSource`, wire fixtures/reassembly, harness Tauri stubs. These are **not** real
+  controller, driver, XInput/DirectInput or game-recognition evidence.
+- Real hardware: no physical capture or virtual device was run; GP-W01..GP-W10 stay **BLOCKED**.
+  There is no virtual-device backend/driver in this build; the default backend is
+  `UnavailableBackend` and reports `Not Available`. No gamepad settings fields exist
+  (GP-01..GP-10 remain **U**).
+
+### 13.8 Windows capture source and polling review (2026-12-17)
+
+- `WindowsGamepadSource` uses safe `Windows.Gaming.Input` WinRT via the `windows` crate
+  (`Gamepad::Gamepads()` → `Size()` → `GetAt(0)` → `GetCurrentReading()`); no `unsafe` code and
+  no vendor-specific XInput/DirectInput calls.
+- Connection/removal: the source re-enumerates at most every 250 ms (or immediately when no device
+  is cached). `Size() == 0` or a `GetCurrentReading()` error clears the cached device and returns
+  `Ok(None)`; the viewer then sends `GamepadDisconnect` and the Host neutralizes/releases.
+- Mapping: `GamepadButtons` maps A/B/X/Y, shoulders, View, Menu, stick clicks and D-pad; triggers
+  and sticks read from `GamepadReading` f64 fields. Guide and paddles have no WGI mapping and stay
+  unset. Unit test `windows_reading_maps_buttons_sticks_and_triggers` covers all mapped bits.
+- Limitations: v1 uses only the first controller (`GetAt(0)`); WGI exposes no vendor/product id
+  or display name in this pool, so the captured controller reports a generic
+  `Xbox-compatible controller` name and ids 0; non-Xbox pads not exposed by Windows.Gaming.Input
+  are not detected; no WGI event subscription (polling only); no multi-controller picker.
+- Polling/rate: Viewer runtime uses a 50 ms control tick and a 4 ms (250 Hz) capture tick inside
+  the viewer tokio session task (independent of the WebView/UI), feeding `UpdateCoalescer`
+  (≈120 Hz cap, minimum send interval, dedupe, 250 ms heartbeat resend for steady held state).
+  Synchronous WinRT calls run on the async session task, not a dedicated capture thread; real
+  timing/jitter under physical load is unmeasured (GP-PF01..GP-PF03 remain U/BLOCKED).
+- Reconnect: a fresh controller is picked up by the 250 ms re-enumeration; within one
+  authenticated session the Viewer sequence stays monotonic across reconnects and the Host keeps
+  the last sequence, so pre-disconnect states are rejected stale. New SSC sessions reset sequence
+  on both sides.
+
+### 13.9 Manual physical-controller capture test (prepare; real hardware BLOCKED)
+
+Not run in this phase: the Windows diagnostic above reported no compatible controller attached
+on this machine. To execute later when a physical pad is available, record date, Windows build,
+machine, controller model, Viewer/Host build, and PASS/FAIL/BLOCKED:
+
+1. Attach an Xbox-compatible controller recognized by Windows.Gaming.Input (check
+   `joy.cpl` / Windows Settings first) to the **Viewer** machine. Optionally run the ignored
+   diagnostic first:
+   `cargo test -p ssc-gamepad --lib windows_native_capture_diagnostic -- --ignored --nocapture`
+   and confirm it prints a captured controller instead of "no compatible controller attached".
+2. Start SSC on Viewer and Host on the same LAN. In the Host UI enable Remote Gamepad
+   (default OFF), start hosting, and connect/authenticate Viewer as usual. On Viewer enable
+   Remote Gamepad and request the controller; on Host approve it. Expect Host state `Connected`
+   and then `Active` after the first Viewer input.
+3. Exercise A/B/X/Y, shoulders, View/Menu, stick clicks, all four D-pad directions, both sticks
+   (including release/drift) and both triggers; verify Host diagnostics show changing input
+   counters/state and release returns neutral. Hold a button for >2 s and confirm the Host stays
+   `Active` (250 ms heartbeat, no watchdog reset). Note whether the pad appears as
+   Xbox-compatible in WGI; non-WGI/non-Xbox pads are expected to be undetected and should be
+   recorded as a limitation.
+4. While holding a button, unplug the controller (and separately pause, resume, reset, disable,
+   viewer disconnect, and network cut). Expect neutral/release, no deferred input, and that
+   video/M/K session continues. Reconnect the controller, re-request/re-approve, and confirm no
+   prior input is replayed; changing to a new SSC session starts a fresh sequence.
+5. Record actual results only. Do not claim XInput/DirectInput visibility, Player 1/2 slots,
+   real-game recognition, virtual-controller creation or driver behavior from this test — those
+   remain GP-W01..GP-W10 blocked until an approved backend/driver exists.

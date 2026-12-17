@@ -3,7 +3,9 @@
 > **Working name:** SSC (Screen Share & Control). Rename is a doc-only change; see `DECISIONS.md` ADR-011.
 > **Status:** v1.0 baseline (2026-12-06) + **v1.1 media addendum** (2026-12-06). v1.0 sections are
 > shipped and verified where `PROGRESS.md` says so; v1.1 requirements (§12) are **targets gated by
-> Proposed ADRs 017–023** and are not implemented yet.
+> Proposed ADRs 017–023** and are not implemented yet. §15 Remote Virtual Gamepad has its
+> driver-independent core implemented (2026-12-17); the real Windows virtual-device backend/
+> driver is blocked and ADR-033 remains Proposed.
 > **Scope of this document:** WHAT we build and for whom. HOW it is built lives in `ARCHITECTURE.md`.
 
 ---
@@ -483,3 +485,138 @@ normative for every UI change; acceptance is measured by the checks in TESTING �
   Apply/Cancel/Reset, confirm dialogs, Escape behavior.
 - UX-AC-5: Every visible control writes real state or is disabled with a reason; settings effects
   (theme, hide stats, scaling) proven at runtime.
+
+---
+
+## 15. Remote Virtual Gamepad (driver-independent core implemented; real virtual backend blocked)
+
+> **Status (2026-12-17):** the driver-independent parts are implemented: pure model/mapping/
+> validation (`ssc-core::gamepad`), protocol ids 19–23 gated by `FEATURE_GAMEPAD`, the Host
+> state machine (`ssc-gamepad::HostGamepad`), the backend boundary with `UnavailableBackend` and
+> test-only `MockBackend`, Windows `Windows.Gaming.Input` Viewer capture, session wiring, and
+> Host/Viewer/Diagnostics UI for enable/disable, approve/reject, pause/resume, reset, disconnect,
+> and driver/backend status. **No Windows virtual-controller backend, driver or certificate is
+> implemented, bundled or installed:** the default backend reports `Not Available`; the real
+> Host virtual controller is blocked by the unresolved driver/signing decision (**ADR-033
+> remains Proposed**). Gamepad settings GP-01..GP-10 are still not implemented (`config.json`
+> schema unchanged); viewer opt-in is runtime state only. `TESTING.md` §13 records what is
+> unit/protocol/mock-verified vs BLOCKED real-hardware rows. This section must not be
+> advertised as a working virtual controller until real evidence exists.
+
+### 15.1 Product flow and non-negotiable rules
+
+```
+Viewer physical controller → Viewer capture → authenticated SSC TLS session
+→ Host validation + approval → Host virtual controller backend → Windows controller → Host game
+```
+
+- **VG-1 (roles):** the game runs on the **Host**; the physical controller is attached to the
+  **Viewer**; the virtual controller is created only on the **Host**. Remote Gamepad is an
+  independent controller, not a remapping of Host mouse/keyboard.
+- **VG-2 (opt-in/default off):** Remote Gamepad is disabled by default. The Host explicitly
+  enables it and approves a Viewer controller request before any virtual device/input exists.
+  Only one Remote Gamepad is active in v1.
+- **VG-3 (Host control):** the Host can enable/disable the feature, approve or reject a viewer
+  controller, see connected controller identity/status, temporarily pause/resume sending,
+  disconnect the virtual controller, and reset it. Host approval is final; a disabled/denied
+  controller never activates.
+- **VG-4 (Host-only device):** the virtual controller is created on the Host after approval and
+  removed/released on disconnect or session end. The Viewer never creates a virtual device and
+  never receives Host input injection authority.
+- **VG-5 (transport):** gamepad traffic uses the existing authenticated TLS session, only after
+  `AuthResult::Ok`, with the existing session lifetime/teardown. No cloud, relay, side service,
+  telemetry or outbound connection is added. Protocol ids 19+ and a gamepad schema version are
+  used so v1 peers ignore unknown post-auth messages; `PROTOCOL_VERSION` is not changed by this
+  feature.
+- **VG-6 (validation and bounds):** Host validates every message against the authenticated
+  session; analog/digital values are finite and range-clamped; NaN/Inf/out-of-range are rejected
+  or clamped deterministically; stale/duplicate/reordered updates are dropped by sequence;
+  update rate is bounded; memory/CPU/queues are bounded. No gamepad input is applied before
+  approval or after disconnect/teardown.
+- **VG-7 (lifecycle and reset):** pause, explicit disconnect, network loss, session end, auth
+  loss, Host stop, and abrupt exit paths release all virtual buttons/triggers/sticks and reset
+  or remove the virtual controller. No deferred input is applied after disconnect. If the
+  backend is unavailable, the feature reports a state and does not fail the video/audio/M/K
+  session.
+- **VG-8 (input mapping):** buttons, D-pad, sticks and triggers are mapped explicitly and
+  documented. Mapping options (controller type, preferred slot, deadzone, sensitivity, trigger
+  threshold, invert X/Y, input test, reset defaults) apply in one defined place with validated
+  ranges and drift control; changing mapping cannot affect Host mouse/keyboard injection.
+- **VG-9 (Player 1/2 honesty):** Automatic / Prefer Player 1 / Prefer Player 2 is a preference,
+  not a guarantee. Windows, the backend driver and the game decide actual enumeration/slot
+  assignment; SSC never disables or reorders other physical controllers. UI labels use
+  "Preferred Slot" unless a real-game test in `TESTING.md` §13 confirms an actual slot claim.
+- **VG-10 (simultaneous input):** Host mouse/keyboard and Remote Gamepad remain independent
+  paths; both can operate in the same session without sharing state or release logic. Viewer
+  mouse/keyboard capture is not broken or duplicated by gamepad capture.
+- **VG-11 (other OS and unavailable hardware):** Windows is the first and only v1 target.
+  Linux remains frozen; macOS/other platforms report unavailable honestly. A missing physical
+  controller, driver, backend or game shows an explicit state; no fake controller or fake test
+  result is produced.
+- **VG-12 (Windows permissions):** SSC never silently installs a driver, elevates itself, or
+  activates a virtual controller without the user's explicit Host action and OS/UAC consent.
+  Driver distribution, signing, configuration, removal and rollback follow ADR-033 and the
+  installer requirements; failure to install a driver must not crash the app or affect existing
+  features.
+- **VG-13 (security unchanged):** TLS 1.3, TOFU/fingerprint pinning, per-session 6-digit pairing
+  code, constant-time compare, authentication, lockout, input gate and no-telemetry rule are
+  unchanged. Gamepad messages are authenticated-session-only; no plaintext mode, no new
+  unattended/remote-admin capability, no logging of raw input streams/codes/keys.
+
+### 15.2 State vocabulary (required UI/backend states)
+
+| State | Meaning |
+|---|---|
+| `Not Available` | Platform/backend cannot provide a virtual gamepad |
+| `Driver Not Installed` | Backend driver is absent; Host may show guidance only (no silent install) |
+| `Driver Requires Setup` | Driver present but needs user/admin setup or reboot/sign-in step |
+| `Disabled` | Feature is off (default) or Host explicitly disabled it |
+| `Waiting for Host Approval` | Viewer request is pending on the Host |
+| `Connecting` | Approval accepted; virtual controller is being created/reset on Host |
+| `Connected` | Virtual controller exists and is ready for input |
+| `Active` | Approved controller is sending accepted input updates |
+| `Disconnected` | Controller/session detached; all inputs released/reset |
+| `Error` | A bounded, visible failure with a reason and recovery action |
+
+### 15.3 Planned settings (not part of the current 30-field inventory)
+
+These fields are **planned only**; they must not appear in the Settings UI or `SPEC.md` §13.1
+inventory until a settings task bumps `SETTINGS_VERSION`, adds validation/migration/tests and a
+runtime effect (AGENTS §13). No GP field is in `config.json` schema v2 today; the implemented
+Host/Viewer gamepad cards use runtime state and a runtime toggle only. Planned defaults: feature
+**off**, Host approval **required**.
+
+| Planned ID | Field (proposed) | Default | Validation / effect |
+|---|---|---|---|
+| GP-01 | `gamepad.enabled` | false | bool; Host opt-in; runtime effect is real only after backend exists |
+| GP-02 | `gamepad.require_host_approval` | true | bool; v1 always requires approval (setting cannot bypass it) |
+| GP-03 | `gamepad.controller_type` | xbox360 | supported backend identities only; hide unsupported options |
+| GP-04 | `gamepad.preferred_slot` | auto | auto / prefer_p1 / prefer_p2; UI says "Preferred Slot" unless verified |
+| GP-05 | `gamepad.deadzone` | 0.10 | 0.0–0.5; validated on Viewer/Host at one documented stage |
+| GP-06 | `gamepad.sensitivity` | 1.00 | 0.25–2.0; validated |
+| GP-07 | `gamepad.trigger_threshold` | 0.05 | 0.0–0.5; validated |
+| GP-08 | `gamepad.invert_x` | false | bool |
+| GP-09 | `gamepad.invert_y` | false | bool |
+| GP-10 | `gamepad.show_input_test` | false | local Viewer input test only; no Host injection |
+
+Advanced diagnostics are separate from these settings and never include sensitive session data.
+
+### 15.4 Planned acceptance criteria
+
+- **VG-AC-1:** Default install/run has Remote Gamepad off and no virtual device/driver activity;
+  existing Host/Viewer session, M/K, video and audio behavior are unchanged.
+- **VG-AC-2:** A Viewer request stays pending until the Host approves; deny/pause/disconnect
+  paths produce explicit states and create/accept no active input.
+- **VG-AC-3:** With an approved backend/driver on real Windows, a physical Viewer controller
+  appears as a Host virtual controller and reaches a tested Windows API/game; any unrun platform
+  or game row stays BLOCKED/NOT TESTED.
+- **VG-AC-4:** Host mouse/keyboard and Remote Gamepad work independently; Viewer disconnect
+  while holding buttons/triggers/sticks releases/resets the Host virtual controller.
+- **VG-AC-5:** Network cut, session end, stop hosting and abrupt-exit cleanup leave no stuck
+  buttons/triggers or deferred input and remove/reset the virtual controller per backend rules.
+- **VG-AC-6:** Input validation rejects/clamps NaN/Inf/out-of-range/stale updates; rate limits
+  and bounded queues hold under load.
+- **VG-AC-7:** No Player 1/2 claim is made without real-game evidence; UI uses "Preferred Slot"
+  and explains the Windows/driver/game limitation.
+- **VG-AC-8:** Diagnostics show real backend/driver/device state and counters; unavailable,
+  simulated and real-hardware results are clearly distinguished. No fake PASS is recorded.

@@ -16,6 +16,7 @@ ssc-input = { path = "../../crates/ssc-input" }
 ssc-audio = { path = "../../crates/ssc-audio" }
 ssc-media-hw = { path = "../../crates/ssc-media-hw" }
 ssc-render = { path = "../../crates/ssc-render" }
+ssc-gamepad = { path = "../../crates/ssc-gamepad" }
 tauri = { version = "2", features = ["tray-icon"] }
 serde = { workspace = true }
 jpeg-encoder = "0.6"

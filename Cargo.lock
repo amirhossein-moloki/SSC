@@ -3744,6 +3744,7 @@ dependencies = [
  "ssc-audio",
  "ssc-capture",
  "ssc-core",
+ "ssc-gamepad",
  "ssc-input",
  "ssc-media-hw",
  "ssc-net",
@@ -3803,6 +3804,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ssc-gamepad"
+version = "1.0.5"
+dependencies = [
+ "serde",
+ "ssc-core",
+ "thiserror 2.0.21",
+ "windows 0.61.3",
 ]
 
 [[package]]

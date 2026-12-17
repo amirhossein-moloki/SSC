@@ -95,8 +95,43 @@
     return errors;
   }
 
-  let host = { running: false, state: "idle", port: 47600, code: "-", fingerprint: "00".repeat(32), fingerprint_short: "0000 0000", local_ips: [], peer: null, last_error: null, notice: null, frames: 0, fps: 0, quality: null, target_fps: null, control_active: false, audio_frames: 0, audio_active: false };
-  let viewer = { running: false, state: "idle", addr: "", host_fingerprint: null, width: 0, height: 0, frames: 0, fps: 0, rtt_ms: 0, reconnects: 0, quality: null, target_fps: null, audio_frames: 0, audio_buf_ms: 0, audio_active: false, last_error: null, notice: null };
+  function defaultHostGamepad() {
+    return {
+      enabled: false,
+      peer_supported: false,
+      state: "disabled",
+      driver: "not_available",
+      backend_name: "none",
+      backend_detail: "No approved virtual gamepad backend is implemented in this build; driver/helper pending ADR-033 decision",
+      preferred_slot: "auto",
+      paused: false,
+      await_neutral: false,
+      pending_controller: null,
+      controller_name: null,
+      devices: [],
+      reason: "Remote Gamepad is disabled on this host (default OFF)",
+      counters: {
+        requests_received: 0, requests_rejected: 0, duplicate_requests: 0, approvals: 0, denials: 0,
+        updates_received: 0, updates_accepted: 0, updates_invalid: 0, updates_stale: 0,
+        updates_rate_limited: 0, updates_while_paused: 0, updates_not_neutral: 0,
+        updates_before_approval: 0, invalid_messages: 0, watchdog_resets: 0,
+        disconnect_events: 0, host_resets: 0, backend_errors: 0, outbox_dropped: 0, last_error: null,
+      },
+    };
+  }
+
+  function defaultViewerGamepad() {
+    return {
+      enabled: false, capture_supported: true, host_supported: false, state: "disabled",
+      host_driver: "not_available", preferred_slot: "auto", paused: false,
+      controller_attached: false, controller_name: null, host_reason: "",
+      local_reason: "Remote Gamepad is disabled on this viewer (default OFF)",
+      sent_updates: 0, last_error: null,
+    };
+  }
+
+  let host = { running: false, state: "idle", port: 47600, code: "-", fingerprint: "00".repeat(32), fingerprint_short: "0000 0000", local_ips: [], peer: null, last_error: null, notice: null, frames: 0, fps: 0, quality: null, target_fps: null, control_active: false, audio_frames: 0, audio_active: false, gamepad: defaultHostGamepad() };
+  let viewer = { running: false, state: "idle", addr: "", host_fingerprint: null, width: 0, height: 0, frames: 0, fps: 0, rtt_ms: 0, reconnects: 0, quality: null, target_fps: null, audio_frames: 0, audio_buf_ms: 0, audio_active: false, last_error: null, notice: null, gamepad: defaultViewerGamepad() };
   let preview = { running: false, width: 0, height: 0, encoded_frames: 0, last_encode_ms: 0, last_error: null };
   let viewerTick = 0;
 
@@ -138,6 +173,25 @@
         return null;
       case "host_block":
         return host.peer;
+      case "host_gamepad_set_enabled": {
+        const gp = host.gamepad;
+        gp.enabled = args.enabled === true;
+        gp.state = gp.enabled ? "not_available" : "disabled";
+        gp.reason = gp.enabled
+          ? "No approved virtual gamepad backend is implemented in this build; driver/helper pending ADR-033 decision"
+          : "Remote Gamepad is disabled on this host (default OFF)";
+        return clone(gp);
+      }
+      case "host_gamepad_approve":
+      case "host_gamepad_reject":
+        throw "no controller request is waiting for approval";
+      case "host_gamepad_pause":
+        throw "no Remote Gamepad is connected";
+      case "host_gamepad_resume":
+        throw "Remote Gamepad is not paused";
+      case "host_gamepad_reset":
+      case "host_gamepad_disconnect":
+        throw "no Remote Gamepad is connected";
       case "viewer_status":
         if (viewer.running && viewer.state === "connected") {
           viewerTick += 1;
@@ -158,6 +212,21 @@
       case "viewer_disconnect":
         viewer = { ...viewer, running: false, state: "idle", host_fingerprint: null, frames: 0, fps: 0, quality: null, target_fps: null, audio_frames: 0, audio_active: false };
         return null;
+      case "viewer_gamepad_set_enabled": {
+        const gp = viewer.gamepad;
+        gp.enabled = args.enabled === true;
+        gp.controller_attached = false;
+        gp.controller_name = null;
+        gp.paused = false;
+        if (gp.enabled) {
+          gp.state = "disabled";
+          gp.local_reason = "Remote Gamepad enabled; waiting for the host session";
+        } else {
+          gp.state = "disabled";
+          gp.local_reason = "Remote Gamepad is disabled on this viewer";
+        }
+        return clone(gp);
+      }
       case "start_preview":
         preview = { running: true, width: 1920, height: 1080, encoded_frames: 0, last_encode_ms: 5, last_error: null };
         return null;

@@ -15,7 +15,10 @@ use ssc_capture::{CaptureError, CaptureSource, Frame};
 use ssc_core::protocol::{
     negotiate, AudioFrame, ErrorCode, ErrorMsg, Goodbye, InputBatch, InputEvent, MediaSelect,
     MediaSwitch, Message, PerfAdjust, Ping, Pong, VideoCodec, VideoFrame, VideoFrameV2,
-    MEDIA_PROTOCOL_VERSION,
+    FEATURE_GAMEPAD, MEDIA_PROTOCOL_VERSION,
+};
+use ssc_gamepad::{
+    HostGamepad, HostGamepadSnapshot, MockBackend, UnavailableBackend, VirtualGamepadBackend,
 };
 use ssc_input::{spawn as spawn_injector, EnigoInjector, Injector, InjectorHandle, MockInjector};
 use ssc_net::adapt::AdaptiveEncoder;
@@ -94,6 +97,9 @@ pub struct HostSnapshot {
     pub encode_ms_p50: f64,
     pub encode_ms_p95: f64,
     pub encode_ms_p99: f64,
+    /// Remote Gamepad host state (ADR-033). Default OFF and independent of
+    /// mouse/keyboard, video and audio paths.
+    pub gamepad: HostGamepadSnapshot,
 }
 
 pub struct HostShared {
@@ -103,16 +109,105 @@ pub struct HostShared {
     /// Peers refused for the lifetime of this hosting run (M6-T2 "block").
     pub blocked: Mutex<Vec<std::net::IpAddr>>,
     pub status: Mutex<HostSnapshot>,
+    /// Host-side Remote Gamepad state machine. Backend selection is explicit:
+    /// a simulator only when `SSC_GAMEPAD_MOCK=1`, otherwise no backend.
+    pub gamepad: Mutex<HostGamepad>,
+}
+
+fn gamepad_backend() -> Box<dyn VirtualGamepadBackend> {
+    let mock = matches!(
+        std::env::var("SSC_GAMEPAD_MOCK").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    if mock {
+        Box::new(MockBackend::new().0)
+    } else {
+        Box::new(UnavailableBackend::new())
+    }
 }
 
 impl HostShared {
     fn new() -> Arc<Self> {
+        let gamepad = Mutex::new(HostGamepad::new(gamepad_backend()));
+        let gamepad_snapshot = gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot();
+        let status = HostSnapshot {
+            gamepad: gamepad_snapshot,
+            ..HostSnapshot::default()
+        };
         Arc::new(Self {
             stop: AtomicBool::new(false),
             abort_session: AtomicBool::new(false),
             blocked: Mutex::new(Vec::new()),
-            status: Mutex::new(HostSnapshot::default()),
+            status: Mutex::new(status),
+            gamepad,
         })
+    }
+
+    /// Status snapshot with the current gamepad state folded in.
+    #[must_use]
+    pub fn snapshot(&self) -> HostSnapshot {
+        let mut snapshot = self
+            .status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        snapshot.gamepad = self.gamepad_snapshot();
+        snapshot
+    }
+
+    #[must_use]
+    pub fn gamepad_snapshot(&self) -> HostGamepadSnapshot {
+        self.gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot()
+    }
+
+    pub fn gamepad_set_enabled(&self, enabled: bool) -> HostGamepadSnapshot {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.set_enabled(enabled);
+        gamepad.snapshot()
+    }
+
+    pub fn gamepad_approve(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.approve(Instant::now()).map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
+    }
+
+    pub fn gamepad_reject(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.reject().map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
+    }
+
+    pub fn gamepad_pause(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.pause(Instant::now()).map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
+    }
+
+    pub fn gamepad_resume(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.resume(Instant::now()).map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
+    }
+
+    pub fn gamepad_reset(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad.reset(Instant::now()).map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
+    }
+
+    pub fn gamepad_disconnect(&self) -> Result<HostGamepadSnapshot, String> {
+        let mut gamepad = self.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+        gamepad
+            .disconnect("disconnected by host")
+            .map_err(|e| e.to_string())?;
+        Ok(gamepad.snapshot())
     }
 
     /// Ends the current viewer session; the listener keeps running (M6-T2).
@@ -181,6 +276,15 @@ pub fn start(
     };
 
     let local_ips = local_ipv4s().iter().map(ToString::to_string).collect();
+    let gamepad = {
+        let mut state = shared
+            .gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.teardown_session();
+        state.set_enabled(false);
+        state.snapshot()
+    };
     let initial = HostSnapshot {
         running: true,
         state: "starting".into(),
@@ -189,6 +293,7 @@ pub fn start(
         fingerprint_short: fingerprint.get(..8).unwrap_or(&fingerprint).to_owned(),
         fingerprint,
         local_ips,
+        gamepad,
         ..Default::default()
     };
     let code = initial.code.clone();
@@ -482,9 +587,28 @@ async fn session(
     } else {
         None
     };
-    stream_video(stream, source, first, media, input, audio, config, shared)
-        .await
-        .map(SessionOutcome::AuthorizedSession)
+    let gamepad_peer = match &media {
+        MediaMode::Jpeg(selected) | MediaMode::H264(selected, _) => {
+            selected.media_features & FEATURE_GAMEPAD != 0
+        }
+        MediaMode::V1Jpeg | MediaMode::Dead => false,
+    };
+    {
+        let mut gamepad = shared
+            .gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        gamepad.start_session(gamepad_peer);
+    }
+    let outcome = stream_video(stream, source, first, media, input, audio, config, shared).await;
+    {
+        let mut gamepad = shared
+            .gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        gamepad.teardown_session();
+    }
+    outcome.map(SessionOutcome::AuthorizedSession)
 }
 
 /// What the host streams after the (optional) media handshake.
@@ -791,6 +915,11 @@ async fn stream_video(
         tokio::time::interval(Duration::from_micros(1_000_000 / u64::from(last_fps)));
     video_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut watchdog = tokio::time::interval(Duration::from_millis(250));
+    let gamepad_peer = selected
+        .as_ref()
+        .is_some_and(|sel| sel.media_features & FEATURE_GAMEPAD != 0);
+    let mut gamepad_timer = tokio::time::interval(Duration::from_millis(20));
+    gamepad_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let reader_task = tokio::spawn(async move {
@@ -1017,11 +1146,46 @@ async fn stream_video(
                             }
                         }
                     }
+                    Message::GamepadRequest(request) => {
+                        if gamepad_peer {
+                            let mut gamepad =
+                                shared.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+                            gamepad.handle_request(&request, Instant::now());
+                        }
+                    }
+                    Message::GamepadState(state) => {
+                        if gamepad_peer {
+                            let mut gamepad =
+                                shared.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+                            gamepad.handle_state(&state, Instant::now());
+                        }
+                    }
+                    Message::GamepadDisconnect(disconnect) => {
+                        if gamepad_peer {
+                            let mut gamepad =
+                                shared.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+                            gamepad.handle_disconnect(&disconnect, Instant::now());
+                        }
+                    }
                     Message::Error(err) => {
                         end_reason = format!("viewer reported an error: {}", err.message);
                         break 'session;
                     }
                     _ => {}
+                }
+            }
+            _ = gamepad_timer.tick(), if gamepad_peer => {
+                let messages = {
+                    let mut gamepad =
+                        shared.gamepad.lock().unwrap_or_else(PoisonError::into_inner);
+                    gamepad.tick(Instant::now());
+                    gamepad.drain_outbox()
+                };
+                for message in messages {
+                    if let Err(e) = send_bounded(&mut writer, &message).await {
+                        end_reason = e;
+                        break 'session;
+                    }
                 }
             }
             _ = video_timer.tick() => {
@@ -1453,7 +1617,7 @@ fn jpeg_fallback_select(selected: &MediaSelect, cause: &str) -> MediaSelect {
         codec: VideoCodec::Jpeg,
         h264_profile: None,
         pixel_format: ssc_core::protocol::PixelFormat::Bgra,
-        media_features: 0,
+        media_features: selected.media_features & FEATURE_GAMEPAD,
         copy_tier: ssc_core::protocol::CopyTier::T0,
         reason: format!("JPEG fallback ({cause})"),
         ..selected.clone()
@@ -1578,6 +1742,149 @@ mod tests {
         let mut deduped = ips.clone();
         deduped.dedup();
         assert_eq!(ips, deduped, "duplicate addresses in {ips:?}");
+    }
+
+    #[test]
+    fn gamepad_input_is_isolated_from_held_mouse_keyboard_and_release() {
+        let (mock, ops) = MockInjector::new();
+        let mut injector = spawn_injector(Box::new(mock), 1920, 1080);
+        injector.set_gate(true);
+        let hold_input = filter_batch(
+            batch(vec![
+                InputEvent::Key {
+                    code: 65,
+                    down: true,
+                },
+                InputEvent::MouseMove {
+                    pos: ssc_core::protocol::NormalizedPos::new(0.5, 0.5).expect("valid pos"),
+                },
+                InputEvent::MouseButton {
+                    button: ssc_core::protocol::MouseButton::Left,
+                    down: true,
+                },
+            ]),
+            true,
+            true,
+        );
+        assert_eq!(injector.submit(&hold_input), 3);
+        let wait_ops = |ops: &std::sync::Arc<std::sync::Mutex<Vec<String>>>, count: usize| {
+            for _ in 0..500 {
+                if ops.lock().expect("ops lock").len() >= count {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        wait_ops(&ops, 3);
+        assert_eq!(ops.lock().expect("ops lock").len(), 3);
+        let mk_after_hold = ops.lock().expect("ops lock").clone();
+
+        let (backend, mock_handle) = MockBackend::new();
+        let mut host = HostGamepad::new(Box::new(backend));
+        host.start_session(true);
+        host.set_enabled(true);
+        host.drain_outbox();
+        let now = Instant::now();
+        host.handle_request(
+            &ssc_core::protocol::GamepadRequest {
+                protocol_version: ssc_core::gamepad::GAMEPAD_PROTOCOL_VERSION,
+                controller_name: "Xbox-compatible controller".into(),
+                controller_id: 0,
+                vendor_id: 0,
+                product_id: 0,
+                preferred_slot: ssc_core::gamepad::PreferredSlot::PreferP1,
+            },
+            now,
+        );
+        host.approve(now).expect("approve");
+        host.handle_state(
+            &ssc_core::protocol::GamepadState {
+                protocol_version: ssc_core::gamepad::GAMEPAD_PROTOCOL_VERSION,
+                seq: 0,
+                timestamp_us: 1_000,
+                buttons: ssc_core::gamepad::BUTTON_A,
+                left_trigger: 0.0,
+                right_trigger: 0.5,
+                left_stick_x: 0.0,
+                left_stick_y: 0.0,
+                right_stick_x: 0.0,
+                right_stick_y: 0.0,
+            },
+            now + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(
+            mock_handle.current_input().buttons,
+            ssc_core::gamepad::BUTTON_A
+        );
+        assert_eq!(
+            ops.lock().expect("ops lock").clone(),
+            mk_after_hold,
+            "gamepad input/release never touches the M/K injector"
+        );
+
+        // Disabling the gamepad releases only the mock virtual device; held
+        // mouse/keyboard state stays exactly as it was.
+        host.set_enabled(false);
+        assert!(!mock_handle.is_created());
+        assert!(mock_handle.current_input().is_neutral());
+        assert_eq!(ops.lock().expect("ops lock").clone(), mk_after_hold);
+
+        // Mouse/keyboard still works after the gamepad was disabled.
+        let next = batch(vec![InputEvent::MouseMove {
+            pos: ssc_core::protocol::NormalizedPos::new(0.25, 0.75).expect("valid pos"),
+        }]);
+        assert_eq!(injector.submit(&next), 1);
+        wait_ops(&ops, 4);
+        assert_eq!(ops.lock().expect("ops lock").len(), 4);
+        assert!(ops
+            .lock()
+            .expect("ops lock")
+            .last()
+            .is_some_and(|op| op.starts_with("move ")));
+
+        // A second gamepad cycle and viewer disconnect also leave M/K alone.
+        host.set_enabled(true);
+        host.handle_request(
+            &ssc_core::protocol::GamepadRequest {
+                protocol_version: ssc_core::gamepad::GAMEPAD_PROTOCOL_VERSION,
+                controller_name: "Xbox-compatible controller".into(),
+                controller_id: 0,
+                vendor_id: 0,
+                product_id: 0,
+                preferred_slot: ssc_core::gamepad::PreferredSlot::Auto,
+            },
+            now + std::time::Duration::from_millis(20),
+        );
+        host.approve(now + std::time::Duration::from_millis(20))
+            .expect("approve again");
+        let after_gamepad_cycle = ops.lock().expect("ops lock").clone();
+        assert_eq!(after_gamepad_cycle.len(), 4);
+        assert!(!after_gamepad_cycle.iter().any(|op| op == "release_all"));
+        host.handle_disconnect(
+            &ssc_core::protocol::GamepadDisconnect {
+                protocol_version: ssc_core::gamepad::GAMEPAD_PROTOCOL_VERSION,
+                by_host: false,
+                reason: "controller removed".into(),
+            },
+            now + std::time::Duration::from_millis(30),
+        );
+        assert_eq!(ops.lock().expect("ops lock").clone(), after_gamepad_cycle);
+
+        // Teardown of the M/K injector itself still releases the held key/button.
+        injector.close();
+        let final_ops = ops.lock().expect("ops lock").clone();
+        assert!(
+            final_ops.contains(&"key 65 up".to_string()),
+            "{final_ops:?}"
+        );
+        assert!(
+            final_ops.contains(&"button left up".to_string()),
+            "{final_ops:?}"
+        );
+        assert!(
+            final_ops.contains(&"release_all".to_string()),
+            "{final_ops:?}"
+        );
     }
 
     #[test]

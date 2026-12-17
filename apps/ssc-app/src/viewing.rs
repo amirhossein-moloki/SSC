@@ -13,10 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ssc_audio::{AudioDecoder, JitterBuffer, Playback, PlaybackOptions};
-use ssc_core::protocol::{
-    ErrorCode, Goodbye, InputBatch, InputEvent, MediaSelect, Message, MouseButton, NormalizedPos,
-    PerfReport, Ping, Pong, VideoCodec,
+use ssc_core::gamepad::{
+    GamepadSessionState, MappingConfig, PreferredSlot, GAMEPAD_PROTOCOL_VERSION,
 };
+use ssc_core::protocol::{
+    ErrorCode, GamepadDecision, GamepadDisconnect, GamepadRequest, GamepadState, Goodbye,
+    InputBatch, InputEvent, MediaSelect, Message, MouseButton, NormalizedPos, PerfReport, Ping,
+    Pong, VideoCodec, FEATURE_GAMEPAD,
+};
+use ssc_gamepad::{GamepadSource, UpdateCoalescer};
 use ssc_input::Coalescer;
 use ssc_net::session::{read_message, viewer_handshake, write_message, SessionError};
 use ssc_net::tls::{self, PinPolicy};
@@ -24,6 +29,7 @@ use ssc_net::tls::{self, PinPolicy};
 use crate::current_platform;
 use crate::media_decode::{EncodedAccessUnit, NativeVideoStats};
 use crate::settings::ViewerConfig;
+use crate::viewer_gamepad::{bounded_controller_name, ViewerGamepad, ViewerGamepadSnapshot};
 
 const RECONNECT_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
 /// Stop waiting on a host that stopped sending: a healthy host answers pings
@@ -104,6 +110,8 @@ pub struct ViewerSnapshot {
     pub audio_frames: u64,
     pub audio_buf_ms: u32,
     pub audio_active: bool,
+    /// Remote Gamepad viewer state, filled from the shared snapshot.
+    pub gamepad: ViewerGamepadSnapshot,
 }
 
 pub struct ViewerShared {
@@ -143,6 +151,7 @@ pub struct ViewerShared {
     pub raw_seq: AtomicU64,
     pub raw_frame: Mutex<Option<crate::media_decode::RawRgbaFrame>>,
     pub native: Mutex<Option<crate::media_decode::NativePipeline>>,
+    pub gamepad: Mutex<ViewerGamepad>,
 }
 
 impl ViewerShared {
@@ -171,6 +180,7 @@ impl ViewerShared {
             raw_seq: AtomicU64::new(0),
             raw_frame: Mutex::new(None),
             native: Mutex::new(None),
+            gamepad: Mutex::new(ViewerGamepad::new()),
         })
     }
 
@@ -436,6 +446,28 @@ fn start_native(_shared: &Arc<ViewerShared>, _select: &MediaSelect) -> Result<()
     Err("native H.264 decode is unavailable on this platform".into())
 }
 
+/// Snapshot of the viewer's Remote Gamepad state for status and UI.
+pub fn gamepad_snapshot(shared: &ViewerShared) -> ViewerGamepadSnapshot {
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot
+        .clone()
+}
+
+/// Sets the viewer's local gamepad opt-in. Fails when capture is unsupported.
+pub fn set_gamepad_enabled(
+    shared: &ViewerShared,
+    enabled: bool,
+) -> Result<ViewerGamepadSnapshot, String> {
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .set_enabled(enabled)
+}
+
 pub fn start(
     addr: String,
     code: String,
@@ -463,6 +495,11 @@ pub fn start(
     shared.stop_native();
     shared.native_stats.reset();
     shared.raw_seq.store(0, Ordering::SeqCst);
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset_for_new_session();
     shared.set_video_rect(ssc_render::Rect::new(0, 0, 0, 0));
     shared.set_overlay_rect(ssc_render::Rect::new(0, 0, 0, 0));
     *shared.frame.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -624,6 +661,11 @@ async fn run(
 }
 
 fn finish(shared: &ViewerShared, notice: &str) {
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .end_attempt();
     update(shared, |s| {
         s.running = false;
         s.state = "stopped".into();
@@ -634,6 +676,11 @@ fn finish(shared: &ViewerShared, notice: &str) {
 }
 
 fn finish_error(shared: &ViewerShared, message: String) {
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .end_attempt();
     update(shared, |s| {
         s.running = false;
         s.state = "error".into();
@@ -674,6 +721,11 @@ async fn attempt(
         s.notice = None;
         s.video_codec = "jpeg".into();
     });
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .start_attempt();
     let connecting = tls::connect_via(
         target,
         config.local_bind,
@@ -724,6 +776,7 @@ async fn attempt(
         crate::media_view::force_no_zc(),
     );
     let mut negotiated: Option<MediaSelect> = None;
+    let mut gp_host_supported = false;
     let mut prefetched: Option<Message> = None;
     if let Err(e) = send_bounded(&mut stream, &Message::MediaCaps(media_caps.clone())).await {
         return AttemptEnd::Dropped(e);
@@ -751,12 +804,25 @@ async fn attempt(
                     ));
                 }
             }
+            gp_host_supported = select.media_features & FEATURE_GAMEPAD != 0;
+            shared
+                .gamepad
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .set_host_supported(gp_host_supported);
             negotiated = Some(select);
         }
         Ok(Ok(other)) => prefetched = Some(other),
         Ok(Err(e)) => return AttemptEnd::Dropped(format!("connection ended: {e}")),
         // Silent v1 host: nothing to negotiate.
         Err(_) => {}
+    }
+    if negotiated.is_none() {
+        shared
+            .gamepad
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_host_supported(false);
     }
 
     let base_frames = shared
@@ -797,6 +863,26 @@ async fn attempt(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut audio_timer = tokio::time::interval(Duration::from_millis(20));
     audio_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut gp_control = tokio::time::interval(Duration::from_millis(50));
+    gp_control.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut gp_tick_timer = tokio::time::interval(Duration::from_millis(4));
+    gp_tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut gp_enabled = shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .snapshot
+        .enabled;
+    let mut gp_source: Option<Box<dyn GamepadSource>> = None;
+    let mut gp_requested = false;
+    let mut gp_connected = false;
+    let mut gp_blocked = false;
+    let mut gp_wait_host_enable = false;
+    let mut gp_paused = false;
+    let mut gp_seq: u32 = 0;
+    let mut gp_session_started = Instant::now();
+    let mut gp_coalescer = UpdateCoalescer::default_target();
+    let gp_mapping = MappingConfig::default();
 
     let mut frames = 0u64;
     let mut window_frames = 0u64;
@@ -894,6 +980,33 @@ async fn attempt(
                                     shared.stop_native();
                                     update(shared, |s| s.native_video = false);
                                 }
+                                let new_supported =
+                                    select.media_features & FEATURE_GAMEPAD != 0;
+                                if gp_host_supported
+                                    && !new_supported
+                                    && (gp_requested || gp_connected)
+                                {
+                                    let disconnect = Message::GamepadDisconnect(GamepadDisconnect {
+                                        protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                                        by_host: false,
+                                        reason: "host removed Remote Gamepad feature".into(),
+                                    });
+                                    if let Err(e) =
+                                        send_bounded(&mut writer, &disconnect).await
+                                    {
+                                        break 'session AttemptEnd::Dropped(e);
+                                    }
+                                    gp_requested = false;
+                                    gp_connected = false;
+                                    gp_paused = false;
+                                    gp_coalescer.reset();
+                                }
+                                gp_host_supported = new_supported;
+                                shared
+                                    .gamepad
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .set_host_supported(new_supported);
                                 negotiated = Some(select);
                             }
                             Err(e) => {
@@ -937,6 +1050,31 @@ async fn attempt(
                                 shared.stop_native();
                                 update(shared, |s| s.native_video = false);
                             }
+                            let new_supported =
+                                switch.select.media_features & FEATURE_GAMEPAD != 0;
+                            if gp_host_supported
+                                && !new_supported
+                                && (gp_requested || gp_connected)
+                            {
+                                let disconnect = Message::GamepadDisconnect(GamepadDisconnect {
+                                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                                    by_host: false,
+                                    reason: "host removed Remote Gamepad feature".into(),
+                                });
+                                if let Err(e) = send_bounded(&mut writer, &disconnect).await {
+                                    break 'session AttemptEnd::Dropped(e);
+                                }
+                                gp_requested = false;
+                                gp_connected = false;
+                                gp_paused = false;
+                                gp_coalescer.reset();
+                            }
+                            gp_host_supported = new_supported;
+                            shared
+                                .gamepad
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .set_host_supported(new_supported);
                             negotiated = Some(switch.select);
                             tracing::info!(codec = codec_label(codec), "media switch accepted");
                         }
@@ -1015,6 +1153,230 @@ async fn attempt(
                                 format!("host error: {}", err.message)
                             };
                             break 'session AttemptEnd::Fatal(message);
+                        }
+                    }
+                    Message::GamepadApproval(approval) => {
+                        if approval.protocol_version == GAMEPAD_PROTOCOL_VERSION {
+                            match approval.decision {
+                                GamepadDecision::Approve => {
+                                    if gp_host_supported {
+                                        gp_connected = true;
+                                        gp_requested = false;
+                                        gp_blocked = false;
+                                        gp_wait_host_enable = false;
+                                        gp_paused = false;
+                                        // Sequence stays monotonic across controller reconnects
+                                        // in this session so the host rejects replayed states.
+                                        gp_session_started = Instant::now();
+                                        gp_coalescer.reset();
+                                        let mut guard = shared
+                                            .gamepad
+                                            .lock()
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        let s = &mut guard.snapshot;
+                                        s.state = GamepadSessionState::Connected;
+                                        s.paused = false;
+                                        s.local_reason =
+                                            "approved by host; sending controller state".into();
+                                        s.last_error = None;
+                                    }
+                                }
+                                GamepadDecision::Deny => {
+                                    gp_connected = false;
+                                    gp_requested = false;
+                                    gp_blocked = true;
+                                    gp_paused = false;
+                                    gp_coalescer.reset();
+                                    let mut guard = shared
+                                        .gamepad
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let s = &mut guard.snapshot;
+                                    s.paused = false;
+                                    s.state = GamepadSessionState::Disconnected;
+                                    s.local_reason = if approval.reason.is_empty() {
+                                        "host rejected the controller".into()
+                                    } else {
+                                        format!("host rejected the controller: {}", approval.reason)
+                                    };
+                                }
+                                GamepadDecision::Pause => {
+                                    gp_paused = true;
+                                    let mut guard = shared
+                                        .gamepad
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let s = &mut guard.snapshot;
+                                    s.paused = true;
+                                    s.local_reason = "paused by host; controller neutral".into();
+                                }
+                                GamepadDecision::Resume => {
+                                    gp_paused = false;
+                                    gp_coalescer.reset();
+                                    let mut guard = shared
+                                        .gamepad
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let s = &mut guard.snapshot;
+                                    s.paused = false;
+                                    s.local_reason =
+                                        "resumed by host; waiting for neutral state".into();
+                                }
+                                GamepadDecision::Disable => {
+                                    gp_connected = false;
+                                    gp_requested = false;
+                                    gp_blocked = false;
+                                    gp_paused = false;
+                                    gp_wait_host_enable = true;
+                                    gp_coalescer.reset();
+                                    let mut guard = shared
+                                        .gamepad
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let s = &mut guard.snapshot;
+                                    s.paused = false;
+                                    s.state = GamepadSessionState::Disabled;
+                                    s.local_reason = "Remote Gamepad disabled by host".into();
+                                }
+                                GamepadDecision::Reset => {
+                                    gp_coalescer.reset();
+                                    gp_paused = false;
+                                    let mut guard = shared
+                                        .gamepad
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    let s = &mut guard.snapshot;
+                                    s.paused = false;
+                                    s.local_reason =
+                                        "host reset the controller; waiting for neutral state".into();
+                                }
+                            }
+                        }
+                    }
+                    Message::GamepadStatus(status) => {
+                        if status.protocol_version == GAMEPAD_PROTOCOL_VERSION {
+                            match status.state {
+                                GamepadSessionState::Disabled => {
+                                    gp_connected = false;
+                                    gp_requested = false;
+                                    gp_coalescer.reset();
+                                    gp_wait_host_enable = true;
+                                }
+                                GamepadSessionState::NotAvailable
+                                | GamepadSessionState::DriverNotInstalled
+                                | GamepadSessionState::DriverRequiresSetup => {
+                                    gp_connected = false;
+                                    gp_requested = false;
+                                    gp_coalescer.reset();
+                                    gp_wait_host_enable = true;
+                                }
+                                GamepadSessionState::Error => {
+                                    gp_connected = false;
+                                    gp_requested = false;
+                                    gp_coalescer.reset();
+                                    gp_blocked = true;
+                                }
+                                GamepadSessionState::Disconnected => {
+                                    if gp_connected {
+                                        gp_connected = false;
+                                        gp_requested = false;
+                                        gp_coalescer.reset();
+                                    }
+                                    if !gp_blocked {
+                                        gp_wait_host_enable = false;
+                                    }
+                                }
+                                GamepadSessionState::WaitingForHostApproval => {
+                                    if gp_host_supported && !gp_blocked {
+                                        gp_requested = true;
+                                        gp_wait_host_enable = false;
+                                    }
+                                }
+                                GamepadSessionState::Connecting
+                                | GamepadSessionState::Connected
+                                | GamepadSessionState::Active => {}
+                            }
+                            gp_paused = status.paused;
+                            let mut guard = shared
+                                .gamepad
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let s = &mut guard.snapshot;
+                            s.host_driver = status.driver;
+                            s.preferred_slot = status.preferred_slot;
+                            s.paused = status.paused;
+                            s.host_reason = status.reason.clone();
+                            if s.enabled {
+                                s.state = status.state;
+                                s.local_reason = match status.state {
+                                    GamepadSessionState::Disabled => {
+                                        "host has Remote Gamepad disabled; enable it on the host"
+                                            .into()
+                                    }
+                                    GamepadSessionState::NotAvailable
+                                    | GamepadSessionState::DriverNotInstalled
+                                    | GamepadSessionState::DriverRequiresSetup => {
+                                        if status.reason.is_empty() {
+                                            "host Remote Gamepad backend is unavailable".into()
+                                        } else {
+                                            format!("host: {}", status.reason)
+                                        }
+                                    }
+                                    GamepadSessionState::WaitingForHostApproval => {
+                                        "waiting for host approval".into()
+                                    }
+                                    GamepadSessionState::Connecting => {
+                                        "host is connecting the virtual controller".into()
+                                    }
+                                    GamepadSessionState::Connected => {
+                                        "controller connected; waiting for first state".into()
+                                    }
+                                    GamepadSessionState::Active => "controller active".into(),
+                                    GamepadSessionState::Disconnected => {
+                                        if status.reason.is_empty() {
+                                            "host is ready for a controller request".into()
+                                        } else {
+                                            format!("host: {}", status.reason)
+                                        }
+                                    }
+                                    GamepadSessionState::Error => {
+                                        if status.reason.is_empty() {
+                                            "host gamepad error".into()
+                                        } else {
+                                            format!("host: {}", status.reason)
+                                        }
+                                    }
+                                };
+                            }
+                        }
+                    }
+                    Message::GamepadDisconnect(disconnect)
+                        if disconnect.protocol_version == GAMEPAD_PROTOCOL_VERSION =>
+                    {
+                        gp_connected = false;
+                        gp_requested = false;
+                        gp_paused = false;
+                        gp_coalescer.reset();
+                        if disconnect.by_host {
+                            gp_blocked = true;
+                        }
+                        gp_wait_host_enable = false;
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.paused = false;
+                        if s.enabled {
+                            s.state = GamepadSessionState::Disconnected;
+                            s.local_reason = if disconnect.by_host {
+                                format!(
+                                    "host disconnected the controller: {}",
+                                    disconnect.reason
+                                )
+                            } else {
+                                format!("controller disconnected: {}", disconnect.reason)
+                            };
                         }
                     }
                     _ => {}
@@ -1188,6 +1550,259 @@ async fn attempt(
                     }
                 }
             }
+            _ = gp_control.tick() => {
+                let enabled = shared
+                    .gamepad
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .snapshot
+                    .enabled;
+                if enabled != gp_enabled {
+                    gp_enabled = enabled;
+                }
+                if !gp_enabled {
+                    if gp_requested || gp_connected || gp_wait_host_enable {
+                        let disconnect = Message::GamepadDisconnect(GamepadDisconnect {
+                            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                            by_host: false,
+                            reason: "disabled by viewer".into(),
+                        });
+                        if let Err(e) = send_bounded(&mut writer, &disconnect).await {
+                            break 'session AttemptEnd::Dropped(e);
+                        }
+                    }
+                    gp_requested = false;
+                    gp_connected = false;
+                    gp_blocked = false;
+                    gp_wait_host_enable = false;
+                    gp_paused = false;
+                    gp_coalescer.reset();
+                    gp_source = None;
+                    let mut guard = shared
+                        .gamepad
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let s = &mut guard.snapshot;
+                    s.paused = false;
+                    s.controller_attached = false;
+                    s.controller_name = None;
+                    if s.capture_supported && s.state != GamepadSessionState::Disabled {
+                        s.state = GamepadSessionState::Disabled;
+                        s.local_reason = "Remote Gamepad is disabled on this viewer".into();
+                    }
+                    continue;
+                }
+                if !gp_host_supported {
+                    let mut guard = shared
+                        .gamepad
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let s = &mut guard.snapshot;
+                    if s.capture_supported
+                        && s.state != GamepadSessionState::NotAvailable
+                    {
+                        s.state = GamepadSessionState::NotAvailable;
+                        s.local_reason = "Host did not negotiate Remote Gamepad".into();
+                    }
+                    continue;
+                }
+                if gp_connected || gp_requested || gp_blocked || gp_wait_host_enable {
+                    continue;
+                }
+                if gp_source.is_none() {
+                    match ssc_gamepad::native_source() {
+                        Ok(source) => gp_source = Some(source),
+                        Err(e) => {
+                            let mut guard = shared
+                                .gamepad
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            let s = &mut guard.snapshot;
+                            s.state = GamepadSessionState::Error;
+                            s.last_error = Some(e.clone());
+                            s.local_reason = format!("controller capture unavailable: {e}");
+                            continue;
+                        }
+                    }
+                }
+                let captured = gp_source.as_mut().map(|source| source.capture());
+                match captured {
+                    Some(Ok(Some(controller))) => {
+                        let name = bounded_controller_name(&controller.name);
+                        let request = GamepadRequest {
+                            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                            controller_name: name.clone(),
+                            controller_id: controller.controller_id,
+                            vendor_id: controller.vendor_id,
+                            product_id: controller.product_id,
+                            preferred_slot: PreferredSlot::Auto,
+                        };
+                        if let Err(e) =
+                            send_bounded(&mut writer, &Message::GamepadRequest(request)).await
+                        {
+                            break 'session AttemptEnd::Dropped(e);
+                        }
+                        gp_requested = true;
+                        gp_blocked = false;
+                        gp_wait_host_enable = false;
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.controller_attached = true;
+                        s.controller_name = Some(name.clone());
+                        s.last_error = None;
+                        if s.state != GamepadSessionState::WaitingForHostApproval {
+                            s.state = GamepadSessionState::WaitingForHostApproval;
+                        }
+                        s.local_reason =
+                            format!("controller detected ({name}); waiting for host approval");
+                    }
+                    Some(Ok(None)) => {
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        let had = s.controller_attached || s.controller_name.is_some();
+                        s.controller_attached = false;
+                        s.controller_name = None;
+                        if s.state != GamepadSessionState::Disconnected || had {
+                            s.state = GamepadSessionState::Disconnected;
+                            s.local_reason =
+                                "No compatible controller attached; connect one to request the host"
+                                    .into();
+                        }
+                    }
+                    Some(Err(e)) => {
+                        gp_source = None;
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.controller_attached = false;
+                        s.controller_name = None;
+                        s.state = GamepadSessionState::Error;
+                        s.last_error = Some(e.clone());
+                        s.local_reason = format!("controller capture failed: {e}");
+                    }
+                    None => {}
+                }
+            }
+            _ = gp_tick_timer.tick(), if gp_connected && gp_enabled => {
+                let captured = match gp_source.as_mut() {
+                    Some(source) => source.capture(),
+                    None => Ok(None),
+                };
+                match captured {
+                    Ok(Some(controller)) => {
+                        // Paused controllers still poll so removal is detected and
+                        // reported; no input is sent until the host resumes.
+                        if gp_paused {
+                            continue;
+                        }
+                        let input = gp_mapping.map(controller.raw);
+                        let now = Instant::now();
+                        if !gp_coalescer.should_send(now, input) {
+                            continue;
+                        }
+                        let seq = gp_seq;
+                        gp_seq = gp_seq.wrapping_add(1);
+                        let timestamp_us =
+                            u64::try_from(gp_session_started.elapsed().as_micros())
+                                .unwrap_or(u64::MAX);
+                        let state = GamepadState {
+                            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                            seq,
+                            timestamp_us,
+                            buttons: input.buttons,
+                            left_trigger: input.left_trigger,
+                            right_trigger: input.right_trigger,
+                            left_stick_x: input.left_stick_x,
+                            left_stick_y: input.left_stick_y,
+                            right_stick_x: input.right_stick_x,
+                            right_stick_y: input.right_stick_y,
+                        };
+                        if let Err(e) =
+                            send_bounded(&mut writer, &Message::GamepadState(state)).await
+                        {
+                            break 'session AttemptEnd::Dropped(e);
+                        }
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.sent_updates = s.sent_updates.saturating_add(1);
+                        s.controller_attached = true;
+                        let name = bounded_controller_name(&controller.name);
+                        if s.controller_name.as_deref() != Some(name.as_str()) {
+                            s.controller_name = Some(name.clone());
+                            if matches!(
+                                s.state,
+                                GamepadSessionState::Connected | GamepadSessionState::Active
+                            ) {
+                                s.local_reason = format!("controller active ({name})");
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let disconnect = Message::GamepadDisconnect(GamepadDisconnect {
+                            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                            by_host: false,
+                            reason: "controller removed".into(),
+                        });
+                        if let Err(e) = send_bounded(&mut writer, &disconnect).await {
+                            break 'session AttemptEnd::Dropped(e);
+                        }
+                        gp_connected = false;
+                        gp_requested = false;
+                        gp_paused = false;
+                        gp_coalescer.reset();
+                        gp_source = None;
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.controller_attached = false;
+                        s.controller_name = None;
+                        s.paused = false;
+                        s.state = GamepadSessionState::Disconnected;
+                        s.local_reason =
+                            "Controller disconnected; reconnect to request the host again".into();
+                    }
+                    Err(e) => {
+                        let disconnect = Message::GamepadDisconnect(GamepadDisconnect {
+                            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                            by_host: false,
+                            reason: "controller capture failed".into(),
+                        });
+                        if let Err(err) = send_bounded(&mut writer, &disconnect).await {
+                            break 'session AttemptEnd::Dropped(err);
+                        }
+                        gp_connected = false;
+                        gp_requested = false;
+                        gp_paused = false;
+                        gp_blocked = true;
+                        gp_coalescer.reset();
+                        gp_source = None;
+                        let mut guard = shared
+                            .gamepad
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let s = &mut guard.snapshot;
+                        s.controller_attached = false;
+                        s.controller_name = None;
+                        s.paused = false;
+                        s.state = GamepadSessionState::Error;
+                        s.last_error = Some(e.clone());
+                        s.local_reason = format!("controller capture failed: {e}");
+                    }
+                }
+            }
             Some(batch) = input_rx.recv() => {
                 if let Err(e) = send_bounded(&mut writer, &Message::InputBatch(batch)).await {
                     break 'session AttemptEnd::Dropped(e);
@@ -1216,6 +1831,27 @@ async fn attempt(
         ),
     )
     .await;
+
+    if gp_requested || gp_connected {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            write_message(
+                &mut writer,
+                &Message::GamepadDisconnect(GamepadDisconnect {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    by_host: false,
+                    reason: "viewer session ended".into(),
+                }),
+            ),
+        )
+        .await;
+    }
+    drop(gp_source);
+    shared
+        .gamepad
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .end_attempt();
 
     let goodbye = match &outcome {
         AttemptEnd::Stop | AttemptEnd::HostLeft(_) => "viewer left",

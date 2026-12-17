@@ -18,6 +18,17 @@ use ssc_core::protocol::{
     MEDIA_PROTOCOL_VERSION,
 };
 
+/// Remote Gamepad capture capability advertised by this viewer. Offered only
+/// where native controller capture exists; the feature stays opt-in and
+/// requires host approval regardless of this advertisement.
+fn gamepad_feature() -> u32 {
+    if ssc_gamepad::capture_supported() {
+        ssc_core::protocol::FEATURE_GAMEPAD
+    } else {
+        0
+    }
+}
+
 /// `SSC_FORCE_NO_DECODE=1` hides the decoder so the capability demotion stays
 /// testable on capable hardware.
 pub fn force_no_decode() -> bool {
@@ -132,7 +143,7 @@ fn caps_for_h264(h264: bool, hw: bool) -> MediaCaps {
         audio: AudioCaps {
             opus_48k_stereo: true,
         },
-        media_features: if h264 { FEATURE_H264_WIRE } else { 0 },
+        media_features: (if h264 { FEATURE_H264_WIRE } else { 0 }) | gamepad_feature(),
         // T2 (native GPU presentation without a transfer) exists only when the
         // decoder itself is hardware-backed on Windows; a software decode that
         // uploads into the renderer is the counted-upload tier T1, and Linux
@@ -243,7 +254,7 @@ mod tests {
         let jpeg_only = caps_for_h264(false, false);
         assert_eq!(jpeg_only.codecs, vec![VideoCodec::Jpeg]);
         assert!(!jpeg_only.hw_decode);
-        assert_eq!(jpeg_only.media_features, 0);
+        assert_eq!(jpeg_only.media_features, gamepad_feature());
         assert_eq!(jpeg_only.copy_tier, CopyTier::T0);
     }
 
@@ -253,7 +264,7 @@ mod tests {
         let hw = caps_for_h264(true, true);
         assert_eq!(hw.codecs, vec![VideoCodec::H264, VideoCodec::Jpeg]);
         assert!(hw.hw_decode);
-        assert_eq!(hw.media_features, FEATURE_H264_WIRE);
+        assert_eq!(hw.media_features, FEATURE_H264_WIRE | gamepad_feature());
         if cfg!(windows) {
             assert_eq!(hw.copy_tier, CopyTier::T2);
         } else {
@@ -266,7 +277,7 @@ mod tests {
         let sw = caps_for_h264(true, false);
         assert_eq!(sw.codecs, vec![VideoCodec::H264, VideoCodec::Jpeg]);
         assert!(!sw.hw_decode);
-        assert_eq!(sw.media_features, FEATURE_H264_WIRE);
+        assert_eq!(sw.media_features, FEATURE_H264_WIRE | gamepad_feature());
         if cfg!(windows) {
             // Windows still presents through the D3D11 renderer, so a software
             // MFT costs exactly one counted upload per frame: T1, not T0.

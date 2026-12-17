@@ -16,6 +16,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::gamepad::{
+    GamepadDriverState, GamepadError, GamepadInput, GamepadSessionState, PreferredSlot,
+    GAMEPAD_PROTOCOL_VERSION,
+};
+
 /// Current protocol version carried in `Hello` / `HelloAck`.
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -56,6 +61,11 @@ pub enum MsgType {
     MediaSwitch = 16,
     MediaSwitchAck = 17,
     VideoFrameV2 = 18,
+    GamepadRequest = 19,
+    GamepadApproval = 20,
+    GamepadState = 21,
+    GamepadDisconnect = 22,
+    GamepadStatus = 23,
 }
 
 impl TryFrom<u8> for MsgType {
@@ -81,6 +91,11 @@ impl TryFrom<u8> for MsgType {
             16 => MsgType::MediaSwitch,
             17 => MsgType::MediaSwitchAck,
             18 => MsgType::VideoFrameV2,
+            19 => MsgType::GamepadRequest,
+            20 => MsgType::GamepadApproval,
+            21 => MsgType::GamepadState,
+            22 => MsgType::GamepadDisconnect,
+            23 => MsgType::GamepadStatus,
             other => return Err(ProtocolError::UnknownMessageType(other)),
         })
     }
@@ -296,6 +311,12 @@ pub const MEDIA_PROTOCOL_VERSION: u16 = 3;
 /// negotiation would promise a stream it cannot deliver.
 pub const FEATURE_H264_WIRE: u32 = 1 << 0;
 
+/// Feature bit: this peer can exchange the post-auth gamepad schema at both
+/// roles. Only when both peers set it does `MediaSelect::media_features` carry
+/// it, so gamepad messages (ids 19–23) are never sent to an older peer that
+/// would reject unknown message types.
+pub const FEATURE_GAMEPAD: u32 = 1 << 1;
+
 /// Video codecs a peer can produce (host) or consume (viewer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
@@ -393,8 +414,8 @@ pub struct MediaSwitchAck {
 
 /// True when `select` never raises any leg negotiated for these caps
 /// (ADR-024: a reselection may only lower — e.g. H.264 → JPEG after an
-/// encoder loss — never upgrade codec, profile, resolution, fps, audio, or
-/// the measured copy tier).
+/// encoder loss — never upgrade codec, profile, resolution, fps, audio,
+/// the measured copy tier, or add a media/capability feature bit).
 #[must_use]
 pub fn selection_is_allowed(host: &MediaCaps, viewer: &MediaCaps, select: &MediaSelect) -> bool {
     let expected = negotiate(host, viewer);
@@ -420,6 +441,7 @@ pub fn selection_is_allowed(host: &MediaCaps, viewer: &MediaCaps, select: &Media
         && select.width <= expected.width
         && select.height <= expected.height
         && select.copy_tier <= expected.copy_tier
+        && select.media_features & !expected.media_features == 0
 }
 
 /// Rebuilds the host half of a bundle that was already negotiated, as seen by
@@ -531,6 +553,95 @@ pub fn negotiate(host: &MediaCaps, viewer: &MediaCaps) -> MediaSelect {
     }
 }
 
+/// Viewer request to attach its physical controller as a Remote Gamepad.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadRequest {
+    pub protocol_version: u16,
+    pub controller_name: String,
+    pub controller_id: u32,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub preferred_slot: PreferredSlot,
+}
+
+/// Host → viewer decision on a [`GamepadRequest`] or session control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GamepadDecision {
+    Approve,
+    Deny,
+    Pause,
+    Resume,
+    Disable,
+    Reset,
+}
+
+/// Host decision message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadApproval {
+    pub protocol_version: u16,
+    pub decision: GamepadDecision,
+    pub reason: String,
+}
+
+/// One normalized controller state update (viewer → host).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GamepadState {
+    pub protocol_version: u16,
+    pub seq: u32,
+    pub timestamp_us: u64,
+    pub buttons: u32,
+    pub left_trigger: f32,
+    pub right_trigger: f32,
+    pub left_stick_x: f32,
+    pub left_stick_y: f32,
+    pub right_stick_x: f32,
+    pub right_stick_y: f32,
+}
+
+impl GamepadState {
+    /// Strict trust-boundary check: schema version, finite values, ranges,
+    /// and known button bits. Non-finite or out-of-range data is rejected, not
+    /// silently clamped.
+    pub fn validate(&self) -> Result<(), GamepadError> {
+        if self.protocol_version != GAMEPAD_PROTOCOL_VERSION {
+            return Err(GamepadError::ProtocolVersion(self.protocol_version));
+        }
+        self.input().validate()
+    }
+
+    #[must_use]
+    pub fn input(&self) -> GamepadInput {
+        GamepadInput {
+            buttons: self.buttons,
+            left_trigger: self.left_trigger,
+            right_trigger: self.right_trigger,
+            left_stick_x: self.left_stick_x,
+            left_stick_y: self.left_stick_y,
+            right_stick_x: self.right_stick_x,
+            right_stick_y: self.right_stick_y,
+        }
+    }
+}
+
+/// Session teardown notice for the gamepad channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadDisconnect {
+    pub protocol_version: u16,
+    pub by_host: bool,
+    pub reason: String,
+}
+
+/// Honest state/driver report mirrored from the Host state machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GamepadStatus {
+    pub protocol_version: u16,
+    pub state: GamepadSessionState,
+    pub driver: GamepadDriverState,
+    pub preferred_slot: PreferredSlot,
+    pub paused: bool,
+    pub reason: String,
+}
+
 /// Any protocol message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -552,6 +663,11 @@ pub enum Message {
     MediaSwitch(MediaSwitch),
     MediaSwitchAck(MediaSwitchAck),
     VideoFrameV2(VideoFrameV2),
+    GamepadRequest(GamepadRequest),
+    GamepadApproval(GamepadApproval),
+    GamepadState(GamepadState),
+    GamepadDisconnect(GamepadDisconnect),
+    GamepadStatus(GamepadStatus),
 }
 
 impl Message {
@@ -577,6 +693,11 @@ impl Message {
             Message::MediaSwitch(_) => MsgType::MediaSwitch,
             Message::MediaSwitchAck(_) => MsgType::MediaSwitchAck,
             Message::VideoFrameV2(_) => MsgType::VideoFrameV2,
+            Message::GamepadRequest(_) => MsgType::GamepadRequest,
+            Message::GamepadApproval(_) => MsgType::GamepadApproval,
+            Message::GamepadState(_) => MsgType::GamepadState,
+            Message::GamepadDisconnect(_) => MsgType::GamepadDisconnect,
+            Message::GamepadStatus(_) => MsgType::GamepadStatus,
         }
     }
 }
@@ -628,6 +749,11 @@ pub fn encode(msg: &Message) -> Result<Vec<u8>, ProtocolError> {
         Message::MediaSwitch(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::MediaSwitchAck(m) => bincode::serde::encode_to_vec(m, codec())?,
         Message::VideoFrameV2(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::GamepadRequest(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::GamepadApproval(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::GamepadState(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::GamepadDisconnect(m) => bincode::serde::encode_to_vec(m, codec())?,
+        Message::GamepadStatus(m) => bincode::serde::encode_to_vec(m, codec())?,
     };
     let len = 1 + payload.len();
     if len > MAX_MESSAGE_LEN {
@@ -741,6 +867,27 @@ pub fn decode(buf: &[u8]) -> Result<(Message, usize), ProtocolError> {
         MsgType::VideoFrameV2 => {
             let (m, n) = bincode::serde::decode_from_slice::<VideoFrameV2, _>(payload, codec())?;
             (Message::VideoFrameV2(m), n)
+        }
+        MsgType::GamepadRequest => {
+            let (m, n) = bincode::serde::decode_from_slice::<GamepadRequest, _>(payload, codec())?;
+            (Message::GamepadRequest(m), n)
+        }
+        MsgType::GamepadApproval => {
+            let (m, n) = bincode::serde::decode_from_slice::<GamepadApproval, _>(payload, codec())?;
+            (Message::GamepadApproval(m), n)
+        }
+        MsgType::GamepadState => {
+            let (m, n) = bincode::serde::decode_from_slice::<GamepadState, _>(payload, codec())?;
+            (Message::GamepadState(m), n)
+        }
+        MsgType::GamepadDisconnect => {
+            let (m, n) =
+                bincode::serde::decode_from_slice::<GamepadDisconnect, _>(payload, codec())?;
+            (Message::GamepadDisconnect(m), n)
+        }
+        MsgType::GamepadStatus => {
+            let (m, n) = bincode::serde::decode_from_slice::<GamepadStatus, _>(payload, codec())?;
+            (Message::GamepadStatus(m), n)
         }
     };
     if consumed != payload.len() {
@@ -944,6 +1091,59 @@ mod tests {
                     payload: vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E],
                 }),
             ),
+            (
+                "gamepad_request",
+                Message::GamepadRequest(GamepadRequest {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    controller_name: "Xbox Wireless Controller".into(),
+                    controller_id: 0,
+                    vendor_id: 0x045E,
+                    product_id: 0x0B13,
+                    preferred_slot: PreferredSlot::PreferP1,
+                }),
+            ),
+            (
+                "gamepad_approval",
+                Message::GamepadApproval(GamepadApproval {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    decision: GamepadDecision::Approve,
+                    reason: "approved by host".into(),
+                }),
+            ),
+            (
+                "gamepad_state",
+                Message::GamepadState(GamepadState {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    seq: 17,
+                    timestamp_us: 123_456_789,
+                    buttons: crate::gamepad::BUTTON_A | crate::gamepad::BUTTON_DPAD_UP,
+                    left_trigger: 0.25,
+                    right_trigger: 0.75,
+                    left_stick_x: -0.5,
+                    left_stick_y: 0.5,
+                    right_stick_x: 0.125,
+                    right_stick_y: -0.125,
+                }),
+            ),
+            (
+                "gamepad_disconnect",
+                Message::GamepadDisconnect(GamepadDisconnect {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    by_host: true,
+                    reason: "host disabled".into(),
+                }),
+            ),
+            (
+                "gamepad_status",
+                Message::GamepadStatus(GamepadStatus {
+                    protocol_version: GAMEPAD_PROTOCOL_VERSION,
+                    state: GamepadSessionState::NotAvailable,
+                    driver: GamepadDriverState::NotAvailable,
+                    preferred_slot: PreferredSlot::Auto,
+                    paused: false,
+                    reason: "no approved backend in this build".into(),
+                }),
+            ),
         ]
     }
 
@@ -993,7 +1193,7 @@ mod tests {
     fn msg_type_ids_are_stable() {
         for (name, msg) in samples() {
             let ty = msg.msg_type() as u8;
-            assert!((1..=18).contains(&ty), "{name}: type id {ty} out of range");
+            assert!((1..=23).contains(&ty), "{name}: type id {ty} out of range");
         }
     }
 
@@ -1420,5 +1620,67 @@ mod tests {
             ..jpeg
         };
         assert!(!selection_is_allowed(&jpeg_only, &viewer, &faster));
+    }
+
+    #[test]
+    fn gamepad_feature_is_only_negotiated_when_both_peers_set_it() {
+        let mut new_host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        new_host.media_features |= FEATURE_GAMEPAD;
+        let mut new_viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        new_viewer.media_features |= FEATURE_GAMEPAD;
+        let old_viewer = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+        let old_host = caps(Endpoint::Nvidia, CopyTier::T0, 1920, 1080);
+
+        let old_new = negotiate(&old_host, &new_viewer);
+        assert_eq!(old_new.media_features & FEATURE_GAMEPAD, 0);
+        let new_old = negotiate(&new_host, &old_viewer);
+        assert_eq!(new_old.media_features & FEATURE_GAMEPAD, 0);
+        let both = negotiate(&new_host, &new_viewer);
+        assert_ne!(both.media_features & FEATURE_GAMEPAD, 0);
+        assert_eq!(caps_from_select(&both).media_features, both.media_features);
+
+        // A new viewer must accept a selection from an old host that lacks the
+        // gamepad feature, and a reselection can never add a feature bit back.
+        assert!(selection_is_allowed(&old_host, &new_viewer, &old_new));
+        let mut upgraded = old_new.clone();
+        upgraded.media_features |= FEATURE_GAMEPAD;
+        assert!(!selection_is_allowed(&old_host, &new_viewer, &upgraded));
+    }
+
+    #[test]
+    fn gamepad_state_validation_is_strict_at_the_trust_boundary() {
+        let base = GamepadState {
+            protocol_version: GAMEPAD_PROTOCOL_VERSION,
+            seq: 1,
+            timestamp_us: 16_667,
+            buttons: crate::gamepad::BUTTON_A,
+            left_trigger: 0.0,
+            right_trigger: 1.0,
+            left_stick_x: -1.0,
+            left_stick_y: 1.0,
+            right_stick_x: 0.0,
+            right_stick_y: 0.0,
+        };
+        assert!(base.validate().is_ok());
+        assert_eq!(base.input().buttons, crate::gamepad::BUTTON_A);
+
+        let mut wrong_version = base;
+        wrong_version.protocol_version = GAMEPAD_PROTOCOL_VERSION + 1;
+        assert_eq!(
+            wrong_version.validate(),
+            Err(GamepadError::ProtocolVersion(GAMEPAD_PROTOCOL_VERSION + 1))
+        );
+        let mut nan = base;
+        nan.left_stick_x = f32::NAN;
+        assert!(nan.validate().is_err());
+        let mut inf = base;
+        inf.right_trigger = f32::INFINITY;
+        assert!(inf.validate().is_err());
+        let mut out_of_range = base;
+        out_of_range.left_trigger = 1.5;
+        assert!(out_of_range.validate().is_err());
+        let mut unknown_bits = base;
+        unknown_bits.buttons = 1 << 31;
+        assert!(unknown_bits.validate().is_err());
     }
 }

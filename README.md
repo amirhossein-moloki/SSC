@@ -86,6 +86,42 @@ session is authenticated, and every teardown path releases all held keys/buttons
   (or `SSC_FORCE_NO_HW=1` / `SSC_FORCE_NO_DECODE=1`) to simulate CPU-only
   endpoints. These are capability-path tests, not physical GPU validation.
 
+## Remote Gamepad (driver-independent parts implemented; real virtual controller unavailable)
+
+The driver-independent layers of the Remote Gamepad track are in the tree as of 2026-12-17
+(SPEC §15, ARCHITECTURE §17, **ADR-033 still Proposed**): the shared gamepad model/mapping/
+validation, protocol ids 19–23 gated by `FEATURE_GAMEPAD` (sent only when both peers negotiate
+it), the Host state machine, `UnavailableBackend` + test-only `MockBackend`, Windows
+`Windows.Gaming.Input` Viewer capture, session wiring, and Host/Viewer/Diagnostics UI for
+enable/disable, approve/reject, pause/resume, reset, disconnect and driver/backend status.
+
+**No virtual-gamepad driver, certificate, helper or virtual-device backend ships or is
+installed.** The default backend reports `Not Available`, so no Host virtual controller can be
+created yet; the real Host-side virtual controller remains blocked by the unresolved
+driver/signing decision (HIDMaestro 2.4.2 self-signed is not approved; no officially
+signed/WHQL or no-local-trust-anchor package was found). Gamepad settings GP-01..GP-10 are not
+implemented (`config.json` schema unchanged); `SSC_GAMEPAD_MOCK=1` selects a test-only simulated
+backend and does not create a Windows controller.
+
+Design guarantees kept in the implemented parts:
+
+- A physical controller on the Viewer is intended to drive a virtual controller created on the
+  Host for a game running on the Host. Host mouse/keyboard remains independent.
+- Default OFF; the Host explicitly enables the feature and approves each Viewer controller.
+  One Remote Gamepad in v1. The Host can pause, disconnect or reset it; held inputs are released
+  at session end/disconnect.
+- Player 1/Player 2 is a preference, not a guarantee: Windows, the driver and the game decide
+  actual slot/enumeration. The UI says "Preferred Slot"; SSC never disables other physical
+  controllers.
+- Any required driver must be installed only by an explicit user action with Administrator/UAC
+  consent and is not silently installed or bundled without an approved license/distribution plan.
+  `Driver Not Installed`/`Requires Setup`/`Not Available` states are shown honestly.
+- No cloud, relay, telemetry or side service. Linux stays frozen and audio is out of scope; TLS
+  1.3, TOFU pinning, pairing code, authentication and lockout are unchanged.
+
+No lower bandwidth, hardware-acceleration, XInput/DirectInput or game-recognition claim is made
+for this feature until `PROGRESS.md` records real test evidence.
+
 ## Roadmap — hardware media (v1.1, partially landed)
 
 v1.0 encodes each frame as JPEG in software and sends it over TLS/TCP. The v1.1 track is

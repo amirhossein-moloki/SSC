@@ -1,8 +1,12 @@
 # SSC — Technical Architecture
 
 > **Status:** v1.0 as-built (verified on Windows where `PROGRESS.md` records it) + **v1.1 target
-> media architecture** (§13–§14, gated by Proposed ADR-017…ADR-023). Sections §1–§12 describe
-> the shipped v1.0; nothing in §13 is implemented.
+> media architecture** (§13–§14, gated by Proposed ADR-017…ADR-023) + **Remote Virtual Gamepad
+> architecture** (§17: driver-independent core implemented 2026-12-17; Windows virtual-device
+> backend/driver unimplemented and gated by Proposed ADR-033).
+> Sections §1–§12 describe the shipped v1.0; §13 remains unimplemented target. In §17 the pure
+> model/protocol/state machine/mock/WinRT capture/UI are in the tree, while the virtual-device
+> backend, driver and settings are not.
 > **Audience:** the implementing agent and any human maintainer.
 
 ---
@@ -134,6 +138,18 @@ only negotiates must leave it clear, which demotes the session to JPEG with an e
 `VideoFrameV2` (ADR-026) is sent only when the selection is H.264; JPEG sessions keep id 5
 unchanged. Its payload is one encoded access unit and is never interpreted by the transport.
 
+### Gamepad extension (driver-independent core implemented; ADR-033 Proposed)
+
+Ids 19–23 are the Remote Virtual Gamepad messages: 19 `GamepadRequest`, 20 `GamepadApproval`,
+21 `GamepadState`, 22 `GamepadDisconnect`, 23 `GamepadStatus`. They are sent only after
+`AuthResult::Ok` on the same TLS session with a separate `GAMEPAD_PROTOCOL_VERSION = 1`;
+`PROTOCOL_VERSION` stays 1. Presence is negotiated with the `FEATURE_GAMEPAD` bit in
+`MediaCaps`/`MediaSelect` (schema v3): both roles only emit/accept gamepad messages when the
+negotiated selection carries the bit, demotion-only reselection preserves it, and a selection
+cannot add the bit back. Old post-auth peers that do not set the bit are never sent gamepad
+messages and ignore unknown ids. No virtual-device backend or driver is implemented; see §17 and
+`SPEC.md` §15.
+
 ### Handshake sequence
 
 1. TCP connect → TLS handshake (Viewer verifies/pins cert fingerprint; first time asks user).
@@ -219,6 +235,7 @@ Exact per-OS paths via Tauri's path API; never hardcode.
 | `tracing`, `tracing-subscriber` | logging, `diagnostics.log_level` | none |
 | `serde_json` | settings persistence + fixtures | schema drift — covered by version field |
 | `if-addrs` | settings interface list | link-local/tentative addresses skipped by validation |
+| `windows` 0.61 (`Gaming_Input`, `Foundation_Collections`, safe WinRT wrappers) | Viewer physical controller capture via `Windows.Gaming.Input` (`ssc-gamepad`, Windows-only, ADR-033) | MIT/Apache-2.0; same `windows` binding already in the tree for media/render; no driver, FFI or virtual-device API added; virtual backend remains gated by ADR-033 |
 | `openh264` 0.9.10 (Linux only) | software H.264 decode (viewer, ADR-029) | bundled BSD-2 source; installer H.264 gate stays ADR-022 |
 | `nv-codec-headers` (vendored headers only, MIT) + C shims `native/ssc_nvenc*.c`, `ssc_nvdec_cuda.c` | NVENC encode (host, both OSes) and NVDEC decode (Linux viewer, ADR-030) behind the ADR-021 `unsafe` boundary | vendor runtimes are `dlopen`ed (`libnvidia-encode`, `libnvcuvid`); nothing is redistributed |
 | `gtk` 0.19 (Linux app only) + C shim `native/ssc_gl_presenter.c` | `GtkGLArea` video overlay and CUDA↔GL interop presentation (ADR-031); `libGL`/`libEGL`/`libcuda` are `dlopen`ed | same gtk version Tauri 2/tao already links; GTK3 is upstream-deprecated but is what tao uses on Linux |
@@ -242,6 +259,15 @@ corresponding ADR is Accepted:
 | VA-API bindings + PipeWire/portal crates | Linux capture/decode | ADR-019/020/021 |
 
 Each entry must state license, maintenance status, and whether a safe wrapper exists (ADR-021).
+
+**Remote Virtual Gamepad (ADR-033 Proposed; driver-independent core implemented):** no
+virtual-device backend, driver, client library or helper runtime is in the dependency budget or
+in the tree. The only gamepad dependency is the existing `windows` 0.61 safe wrapper with the
+`Gaming_Input` and `Foundation_Collections` features in `ssc-gamepad` for Viewer capture (see
+§10). Any selected backend (including a driver payload, FFI binding or helper process/.NET
+runtime) requires an Accepted ADR and a new row here before it enters `Cargo.toml`;
+Windows-only FFI must stay inside the ADR-021-approved boundary crate. All other crates keep
+`#![forbid(unsafe_code)]`.
 
 ## 11. Failure and degradation matrix
 
@@ -694,3 +720,191 @@ at 1280/900/700/600 px have no page-level horizontal overflow and dialogs fit th
 injects `harness-boot.js` (stubs `window.__TAURI__.core.invoke` for settings/host/viewer/preview,
 rewrites `ssc.localhost` frame fetches to same-origin PNGs), and adds `sizes.html` for
 multi-width layout checks. It is not bundled with the app and adds no runtime dependency.
+
+---
+
+## 17. Remote Virtual Gamepad architecture (driver-independent core implemented; virtual-device backend pending ADR-033)
+
+> **Gate:** the driver-independent layers are implemented (2026-12-17): `ssc-core::gamepad`
+> model/mapping/validation, protocol ids 19–23 gated by `FEATURE_GAMEPAD`, the `ssc-gamepad`
+> crate with `HostGamepad`, the `VirtualGamepadBackend` boundary, `UnavailableBackend`,
+> test-only `MockBackend`, `WindowsGamepadSource` (`Windows.Gaming.Input`) plus
+> `MockGamepadSource`, the app Host/Viewer runtime wiring and the Host/Viewer/Diagnostics UI.
+> **No Windows virtual-controller backend, driver, certificate, helper, installer payload or
+> gamepad settings fields exist.** The default backend is `UnavailableBackend` (honest
+> `Not Available`); `SSC_GAMEPAD_MOCK=1` selects the simulated mock for development/testing and
+> is never real-device evidence. ADR-033 remains Proposed; backend selection, driver/license
+> approval and real Windows validation are open human gates. The game runs on the Host, the
+> physical controller is on the Viewer, and the virtual controller is created only on the Host.
+
+### 17.1 Component flow
+
+```
+[Viewer OS gamepad] → WindowsGamepadSource (Windows.Gaming.Input; other OS unavailable)
+      → CapturedController → MappingConfig::map + UpdateCoalescer (ssc-gamepad)
+      → Viewer session task → Message::Gamepad* (TLS, post-auth, ids 19–23, FEATURE_GAMEPAD)
+      → Host session task → Message::Gamepad* + HostGamepad (auth/session gate + validation)
+      → HostGamepad state machine (approval, pause, stale/reset, teardown)
+      → VirtualGamepadBackend (UnavailableBackend default; MockBackend test-only; Windows driver adapter when Accepted)
+      → Windows virtual controller → Host game/API
+```
+
+- **Crate boundaries (implemented):** protocol structs live in `ssc-core::protocol` alongside the
+  existing versioned messages; the pure model/mapping/validation lives in `ssc-core::gamepad`
+  and is unit-tested without Windows; `ssc-gamepad` owns the backend boundary, Host state
+  machine, mock backend, WinRT capture source and coalescer and keeps
+  `#![forbid(unsafe_code)]`; app wiring lives in `ssc-app` (`viewing.rs`, `hosting.rs`,
+  `viewer_gamepad.rs`, `main.rs`) and UI in `apps/ssc-app/ui`. No crate may depend on the Tauri
+  app. A Windows virtual-gamepad backend adapter (driver/FFI/helper) is not in the tree and must
+  be isolated behind the ADR-021 unsafe/FFI boundary only after ADR-033 is Accepted. A helper
+  process/runtime (if a candidate requires one) is an explicit dependency decision, not an
+  implicit side service.
+
+### 17.2 Viewer physical gamepad input
+
+- Viewer capture is implemented for Windows with the native `Windows.Gaming.Input::Gamepad`
+  runtime API (safe WinRT wrappers in `ssc-gamepad`, no driver, no helper). Other OSes report
+  capture unavailable (`capture_supported() == false`); Linux code is not changed. The source
+  re-enumerates after controller removal; a user-facing multi-controller picker and hot-plug
+  event loop are not implemented (one Remote Gamepad v1; first reported controller is used).
+- Polling runs on the Viewer runtime tick (4 ms capture tick in `viewing.rs`), not on tokio core
+  blocking calls; one active Remote Gamepad in v1.
+- Capture normalizes buttons, D-pad, sticks and triggers into the shared model (`GamepadInput`);
+  `UpdateCoalescer` drops duplicate identical states and enforces ~120 Hz spacing; it never
+  touches Viewer mouse/keyboard capture/state. `Windows.Gaming.Input` does not expose vendor/
+  product ids or a display name here, so the source reports a generic name with zero ids rather
+  than inventing values.
+- `MappingConfig` (deadzone, sensitivity, trigger threshold, invert X/Y) is implemented and
+  validated in `ssc-core::gamepad` with one application point (`map`); gamepad settings fields
+  (GP-01..GP-10) are not implemented in `config.json` or the Settings UI yet. Viewer input test
+  and per-controller selection are not implemented; viewer opt-in is runtime state only and
+  sends nothing without Host approval.
+
+### 17.3 Network transport
+
+- Post-auth messages (implemented in `ssc-core::protocol`, ids 19–23):
+  `GamepadRequest` (Viewer asks to attach/identify controller), `GamepadApproval` (Host grant/deny/
+  pause/disable/reset with reason), `GamepadState` (bounded controller state, sequence + timestamp
+  inputs), `GamepadDisconnect` (either role, reason), `GamepadStatus` (backend/driver/device/error
+  state, requested slot info).
+- All are sent only on an authenticated TLS session whose negotiated selection carries
+  `FEATURE_GAMEPAD`; handshake and security are unchanged. `GAMEPAD_PROTOCOL_VERSION = 1` is
+  separate from `PROTOCOL_VERSION = 1`; old peers without the feature bit are not sent gamepad
+  messages and ignore unknown post-auth ids. No new connection, port, cloud/relay or side service.
+- State messages carry bounded fields; payload size is bounded well below the 8 MiB frame limit.
+  The Host accepts gamepad messages only in the authenticated state and only from the peer that
+  owns the session. Disconnect/auth loss invalidates pending/queued updates immediately.
+- Rate/sequence policy: sequence and timestamp (session-local monotonic clock, never cross-machine
+  timestamp subtraction) let the Host drop duplicate/stale/reordered state; the queue is bounded
+  with drop-oldest semantics; no unbounded buffering and no replay after disconnect. The update
+  rate target (60–120 Hz initial range) is finalized by measurement in `TESTING.md` §13.
+
+### 17.4 Host input pipeline and state machine
+
+- Gamepad path is separate from `InputBatch` mouse/keyboard injection. Existing `ssc-input`
+  injection, `ReleaseAll`, `filter_batch`, input gate and Host M/K bookkeeping stay unchanged.
+- Host validates: authenticated session, feature enabled, approval exists, controller/session
+  owner matches, finite numeric values and declared ranges, digital masks, sequence/rate limits,
+  queue bounds. Invalid values are rejected or clamped deterministically and counted separately
+  from M/K stats; malformed messages do not panic or disconnect the video/M/K session unless
+  framing itself is corrupt (existing protocol rule).
+- State machine states map to `SPEC.md` §15.2: Host starts `Disabled`/`Driver Not Installed`/
+  `Driver Requires Setup`/`Not Available` as appropriate; Viewer request → `Waiting for Host
+  Approval`; approval → `Connecting` → `Connected`/`Active`; pause keeps the device alive but
+  neutralizes input; disconnect/end → `Disconnected`; failures → `Error` with reason and recovery.
+- Pause/resume/disable/disconnect are Host-controlled and idempotent. A second controller or
+  stale request is rejected with a visible reason (one Remote Gamepad in v1). No deferred input:
+  updates arriving after pause/disconnect/teardown are dropped.
+- On any teardown path (Viewer disconnect, Goodbye, error, watchdog timeout, session limit, Host
+  stop, auth failure) the Host sends/receives no further input, releases all virtual controls,
+  resets/removes the virtual controller, and records reset/disconnect counters. The gamepad path
+  can fail without failing video/audio/M/K.
+
+### 17.5 Virtual gamepad backend boundary
+
+- A Host-side trait separates session logic from Windows specifics (implemented in
+  `crates/ssc-gamepad/src/backend.rs`):
+  `VirtualGamepadBackend` with `probe() -> BackendProbe` (backend present, driver state,
+  capability), `create(&BackendDeviceRequest)` (identity/preferred slot), `submit(GamepadInput)`,
+  `neutralize()`, `reset()`, `destroy()`. A read-only `enumerate info` method is not implemented
+  yet.
+- A deterministic **mock backend** (`MockBackend`, `MockHandle`, `MockFaults`, `MockCall`) is
+  mandatory for unit/integration tests and is clearly marked simulated. It validates call
+  ordering, full-release/reset behavior and state transitions; it is never evidence of real
+  Windows/game recognition. `UnavailableBackend` is the default product backend and reports
+  `Not Available` honestly.
+- A **Windows backend adapter** is added only after an Accepted backend ADR and dependency-budget
+  row. It isolates all driver/FFI/helper calls behind ADR-021's unsafe boundary and reports typed
+  errors; no driver API type crosses into protocol/UI/settings/session code.
+- Backend capabilities are honest: `probe` must check the actual driver/device/API at runtime
+  (never hardware names/model lists); missing driver/API shows `Driver Not Installed`/`Not
+  Available` and never fabricates a device. The `preferred_slot` request is passed as a
+  preference; actual slot/enumeration is read-only diagnostics, never manipulated by disabling
+  or reordering other physical controllers.
+- Rumble/vibration is optional and only exposed if the selected backend truly supports it; it is
+  not required for v1 and must not be claimed otherwise.
+
+### 17.6 Windows driver integration and install policy
+
+- Driver detection is read-only at runtime. SSC never installs a driver, elevates, or activates a
+  virtual device without an explicit Host action and OS/UAC consent; an installer/package is not
+  silently bundled or executed (ADR-033).
+- Candidate backends and their gates are recorded in ADR-033 (HIDMaestro, ViGEmBus, VIIPER,
+  libvirtualhid/VirtualPad, VHF/WinUHid). No candidate is selected here. If an accepted candidate
+  needs a helper runtime or official vendor installer, the ADR must document its license,
+  distribution, start/stop lifecycle, update behavior, uninstall and rollback, and where its
+  artifacts live; it must not add a network service or telemetry.
+- Uninstall/rollback removes only SSC-created virtual controllers and SSC-owned driver/package
+  state through the backend's supported cleanup path; it must never remove another program's
+  driver/devices or any physical controller. Driver install failure shows an actionable state
+  (including `Driver Requires Setup`/`Error`) and leaves existing SSC features working.
+
+### 17.7 Session lifecycle and error handling
+
+- Before approval: request/status messages only; no virtual device and no input accepted.
+- Approved session: create/reset device during `Connecting`; transition to `Connected`/`Active`
+  only after backend confirms; updates are sequence/rate-limited.
+- Pause: Host stops applying input immediately and neutralizes the virtual controller; resume
+  requires Host action and neutral state first (no buffered press).
+- Network interruption: viewer updates stop; Host watchdog neutralizes/resets the virtual
+  controller within a bounded, documented timeout; the existing session watchdog/reconnect rules
+  decide whether the session itself survives. No input is replayed after reconnect until a new
+  approval/neutral handshake.
+- Session end/stop/error: release all buttons/triggers/sticks, reset and remove the virtual
+  controller, clear pending gamepad state on both roles, record counters. Abrupt exit cannot
+  guarantee code runs; the backend's documented driver/device cleanup (e.g. driver-owned release
+  on consumer exit) is a required evaluation item and must be tested before any claim.
+- Errors are typed per crate (thiserror), logged without input/code/key contents, surfaced in UI
+  state and diagnostics, and never panic. No `unwrap`/`expect`/`todo!` outside tests.
+
+### 17.8 Threading, queues and resource bounds
+
+- Capture/polling and backend device calls are blocking OS work on dedicated threads, not tokio
+  core threads; channels are bounded with drop-oldest/coalescing for state. Host applies input on
+  a bounded path that cannot block video encoding/network reads.
+- CPU/memory are bounded: fixed-size state messages, bounded queues, capped per-session update
+  rate, no per-sample allocation growth. The existing per-session watchdog/select architecture
+  gains a gamepad reset path without adding a second session lifecycle.
+
+### 17.9 Diagnostics and observability
+
+- Separate gamepad counters, never merged into M/K statistics. Implemented now: state, driver
+  state, backend name/detail, preferred slot, request/approval/denial/update/invalid/stale/
+  rate-limited/paused/before-approval/disconnect/reset/backend-error counters and last error;
+  input update rate and Host processing latency are not measured yet. "Network latency" and
+  "Host processing latency" must use each machine's own monotonic clock when added; no
+  cross-machine timestamp subtraction.
+- Summary is shown in the Host/Viewer cards and detailed counters flow through the existing
+  Advanced Diagnostics and status-file writer (`host-gamepad` / `viewer-gamepad` lines) when
+  enabled. Never include pairing codes, keys, raw input streams, raw pixels or other sensitive
+  session data. Simulated/mock and real hardware results are labeled distinctly.
+
+### 17.10 Security invariants and evidence gate
+
+- ADR-033 and AGENTS §15 govern: default OFF, explicit Host approval, one controller v1,
+  authenticated-session-only, full release/reset on disconnect/pause/end, no hidden admin/driver
+  install, no cloud/relay/telemetry, no changes to TLS 1.3/TOFU/fingerprint/OTP/pairing/auth/
+  lockout/input gate, Linux frozen, audio out of scope.
+- No "Player 1/2", XInput/DirectInput, hardware-visible or game-recognized claim is made from
+  probes, mocks or unit tests alone. `TESTING.md` §13 defines the real Windows hardware/game
+  tests; unrun rows stay BLOCKED/NOT TESTED in `PROGRESS.md`.

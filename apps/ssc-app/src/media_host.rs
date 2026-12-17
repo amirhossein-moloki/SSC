@@ -12,9 +12,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ssc_core::protocol::{
-    AudioCaps, CopyTier, H264Profile, MediaCaps, PixelFormat, VideoCodec, FEATURE_H264_WIRE,
-    MEDIA_PROTOCOL_VERSION,
+    AudioCaps, CopyTier, H264Profile, MediaCaps, PixelFormat, VideoCodec, FEATURE_GAMEPAD,
+    FEATURE_H264_WIRE, MEDIA_PROTOCOL_VERSION,
 };
+
+/// Remote Gamepad negotiation is Windows-first (ADR-033 scope); other
+/// platforms keep the pre-gamepad capability set unchanged.
+pub(crate) const fn gamepad_feature() -> u32 {
+    if cfg!(target_os = "windows") {
+        FEATURE_GAMEPAD
+    } else {
+        0
+    }
+}
 
 /// `SSC_FORCE_NO_HW=1` forces the CPU-only (JPEG) host shape so the fallback
 /// chain stays testable on hardware that could do better (AGENTS §12.2).
@@ -81,7 +91,7 @@ pub fn host_caps_with(width: u32, height: u32, fps: u32, no_hw: bool) -> MediaCa
         audio: AudioCaps {
             opus_48k_stereo: true,
         },
-        media_features: if h264 { FEATURE_H264_WIRE } else { 0 },
+        media_features: (if h264 { FEATURE_H264_WIRE } else { 0 }) | gamepad_feature(),
         copy_tier: if h264 { CopyTier::T1 } else { CopyTier::T0 },
     }
 }
@@ -658,7 +668,7 @@ mod tests {
         let caps = host_caps_with(1920, 1080, 60, true);
         assert_eq!(caps.codecs, vec![VideoCodec::Jpeg]);
         assert!(!caps.hw_encode);
-        assert_eq!(caps.media_features, 0);
+        assert_eq!(caps.media_features, gamepad_feature());
         assert_eq!(caps.copy_tier, CopyTier::T0);
         assert_eq!(caps.max_fps, 60);
     }

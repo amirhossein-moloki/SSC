@@ -819,3 +819,128 @@
 - [ ] P6 Unattended access
 - [ ] P7 HEVC / AV1 codecs
 - [ ] P8 HDR / 4K / 60 fps
+
+---
+
+## M14 — Remote Virtual Gamepad (driver-independent core partially implemented; virtual backend blocked)
+
+> **Constraints for this track:** Windows-first; Linux frozen; audio out of scope; TLS 1.3, TOFU,
+> fingerprint, OTP, pairing, authentication and lockout unchanged; game runs on Host, physical
+> pad on Viewer, virtual pad created on Host only; Host M/K independent; default OFF; explicit
+> Host approval; one Remote Gamepad in v1; full release/reset at session end/disconnect; no
+> cloud/relay/sidecar without an Accepted ADR; no hidden driver/admin install; no fake tests or
+> Player 1/2 claims. Do not install a driver/dependency or commit/push without human approval
+> (unless the active mission explicitly changes that rule).
+
+- [x] M14-T0 **Phase 0 reference docs (docs only).** Updated SPEC §15, ARCHITECTURE §4/§10.1/§17,
+      ROADMAP M14, TASKS M14, TESTING §13, PROGRESS snapshot, README planned note, AGENTS §15;
+      ADR-033 recorded Proposed. No Rust/TS/JS/HTML/CSS/protocol/driver/dependency/UI changes;
+      no commit/push. Verified 2026-12-17 (git diff scope check; docs only).
+- [x] M14-T1 **Record ADR-033 Proposed (technology/license/driver/security policy).** Candidate
+      review (HIDMaestro, ViGEmBus, VIIPER, libvirtualhid, VirtualPad, VHF/WinUHid, limited
+      alternatives), gates and open human decisions recorded; status **Proposed**, not Accepted.
+      Verified 2026-12-17 (`DECISIONS.md` ADR-033, docs only).
+- [ ] M14-T2 **Human decision: backend/license/driver.** Review ADR-033 candidates with the
+      product owner; choose/defer; if a candidate/helper/dependency is selected, write the
+      follow-up ADR and ARCHITECTURE §10 budget row (license, distribution, install/uninstall,
+      rollback, Windows compatibility, maintenance, unsafe/FFI boundary). **BLOCKED on human
+      approval**; no driver install or dependency addition before this is Accepted.
+- [x] M14-T3 **Pure shared gamepad model and mapping/validation.** Typed identity/state, buttons,
+      D-pad, sticks, triggers, connection state; finite/range clamping, NaN/Inf/out-of-range
+      handling, deadzone, sensitivity, trigger threshold, invert X/Y, reset defaults; pure unit
+      tests; no OS/driver code. **Verified 2026-12-17:** `crates/ssc-core/src/gamepad.rs` +
+      `cargo test -p ssc-core` (model/mapping/validation tests pass).
+- [x] M14-T4 **Protocol extension (ids 19+, schema 1).** Add `GAMEPAD_PROTOCOL_VERSION = 1` and
+      post-auth `GamepadRequest/Approval/State/Disconnect/Status` structs in `ssc-core::protocol`
+      without changing `PROTOCOL_VERSION = 1`; golden fixtures + round-trip/adversarial/old-peer
+      ignore tests; update ARCHITECTURE §4 when implemented (AGENTS §8). **Verified 2026-12-17:**
+      ids 19–23, `FEATURE_GAMEPAD` negotiation, five `wire/gamepad_*.hex` fixtures, protocol
+      tests pass; ARCHITECTURE §4 updated.
+- [ ] M14-T5 **Host gamepad state machine.** Session/auth binding, default OFF, explicit approval/
+      deny/pause/resume/disable/disconnect, one-controller enforcement, sequence/rate/stale drop,
+      bounded queue, no deferred input, state vocabulary from SPEC §15.2; unit tests. **Partial
+      2026-12-17 (validation update):** `HostGamepad` implemented and tested (default OFF,
+      approval/deny, pause/resume, disable/disconnect/reset, one controller, sequence/rate/stale/
+      invalid rejection, watchdog, teardown, counters); state updates are dropped/coalesced; the
+      control-event outbox is now explicitly bounded (`MAX_OUTBOX_MESSAGES=32`, drops oldest
+      `GamepadStatus` first, increments `outbox_dropped`) with stress test; sequence stays
+      monotonic across controller reconnects within one session to reject replay. Auth-loss/
+      abrupt-exit with a real backend remains open.
+- [ ] M14-T6 **Backend interface + deterministic mock.** `probe/status/create/submit/neutralize/
+      reset/destroy/enumerate` boundary; mock backend for lifecycle/full-release/reset tests;
+      typed errors (`thiserror`); no Windows/driver API in shared/session/UI code. **Partial
+      2026-12-17 (validation update):** `VirtualGamepadBackend` (probe/create/submit/neutralize/
+      reset/destroy/enumerate), `BackendDeviceInfo` snapshot `devices`, `UnavailableBackend`
+      (empty enumerate), `MockBackend` with call/fault recording, enumerate lifecycle and
+      tests implemented; real driver backend still BLOCKED (M14-T8).
+- [ ] M14-T7 **Viewer physical gamepad capture (Windows-first).** Windows XInput-family adapter,
+      hot-plug/active selection, normalized state, coalescing/no duplicate sends, rate cap; other
+      OSes report unavailable; Linux untouched; no Viewer M/K interference; unit/integration tests
+      with fakes. **Partial 2026-12-17 (validation update):** `WindowsGamepadSource` (safe
+      `Windows.Gaming.Input` WinRT, 250 ms re-enumeration, cached-device clear on removal/read
+      error) + `GamepadSource`/`MockGamepadSource` + `UpdateCoalescer` (heartbeat resend) and
+      Windows button/stick/trigger mapping unit test implemented; paused polling detects removal.
+      Real Windows diagnostic ran and reported no compatible controller attached; physical
+      capture, non-Xbox pad behavior, multi-controller picker and measured timing remain open.
+- [ ] M14-T8 **Windows virtual gamepad backend adapter (BLOCKED on M14-T2 and driver/license/
+      security gates).** Implement only the Accepted backend; isolate FFI/helper calls behind
+      ADR-021 unsafe boundary; runtime probe/status; create/reset/remove; honest driver/device
+      capability; mock remains test-only. No backend/driver is selected in Phase 0. **Remains
+      BLOCKED 2026-12-17:** HIDMaestro 2.4.2 self-signed model not approved; no officially
+      signed/WHQL or no-local-trust-anchor package found; default backend is `UnavailableBackend`.
+- [ ] M14-T9 **Driver detection, setup guidance, install/uninstall/rollback policy.** Read-only
+      detection states (`Not Available`, `Driver Not Installed`, `Driver Requires Setup`, `Error`);
+      no silent install/elevation; explicit user action + UAC only if approved; uninstall removes
+      only SSC-created devices/driver state, never shared/other controllers; add installer docs
+      and failure resilience (driver failure must not break existing features).
+- [ ] M14-T10 **Settings schema v3 (only for real fields).** Add approved GP-01..GP-10 fields with
+      defaults/ranges/apply timing/tests, bump `SETTINGS_VERSION`, migration test, update SPEC §13.1
+      and TESTING §11.2 traceability; hide unsupported options; default OFF/approval required.
+- [ ] M14-T11 **Host/Viewer/Diagnostics UI.** Host enable/disable, approval/reject, connected
+      identity/status, pause/resume, disconnect, backend/driver status, reset; Viewer select
+      physical controller, request, status, test buttons, stop sending, detach, multiple
+      controllers as supported by v1 scope; separate gamepad diagnostics summary + advanced
+      counters; states/busy/empty/success/error/a11y/responsive per AGENTS §14; harness + `tsc`
+      evidence. **Partial 2026-12-17:** Host/Viewer gamepad cards (enable/disable, approve/reject,
+      pending/controller display, pause/resume, reset, disconnect, driver/backend/reason,
+      preferred-slot label) and diagnostics counters/status-writer fields implemented (now incl.
+      `outbox_dropped` and backend `devices`); harness interactions + `tsc` + 16-combination
+      layout check + screenshots (`out/gamepad-ui/`) done, plus 2026-12-17 headless harness
+      enable/confirm-disable check PASS. Viewer controller selection/input test buttons and
+      gamepad settings UI are not implemented.
+- [ ] M14-T12 **Session lifecycle, reset and cleanup wiring.** Pause/network cut/session end/Host
+      stop/auth loss/reconnect paths neutralize + reset/remove device; bounded timeout; all held
+      buttons/triggers/sticks released; no deferred input; abrupt-exit cleanup behavior verified
+      per backend; existing M/K `ReleaseAll` and session paths unchanged. **Partial 2026-12-17
+      (validation update):** Host/Viewer session wiring, host stop/session end/viewer
+      disconnect/watchdog release and pause/disconnect-while-paused paths implemented and tested
+      with mock; viewer keeps polling while paused to detect controller removal; auth-loss and
+      abrupt-exit behavior still needs a real backend/OS run.
+- [ ] M14-T13 **Integration tests (simulated).** Viewer capture/model → protocol → Host validation/
+      state machine → mock backend; approve/deny, pause/resume, duplicate/stale/out-of-range, rate
+      limit, disconnect/session end/reconnect; separate from M/K counters. **Partial 2026-12-17
+      (validation update):** eight `mock_e2e` tests + host unit tests cover approval flow,
+      pause/resume, invalid/stale/duplicate/rate limits, heartbeat steady-hold, disconnect/
+      watchdog/teardown, reconnect/no-replay, deny-over-wire and backend failure; pre-auth
+      rejection tested in `ssc-net`; concurrent held M/K vs gamepad isolation tested in
+      `ssc-app`; real hardware reconnect remains blocked.
+- [ ] M14-T14 **Windows real hardware tests (BLOCKED until driver/UAC approval + physical pad).**
+      Driver detection, virtual controller creation, visible in Windows, Game Controllers test
+      tool, real game recognition, Player 1/Player 2 preference observations, concurrent M/K +
+      remote gamepad, viewer disconnect while held, force-kill SSC cleanup, reset,
+      install/uninstall if applicable. Record only actual results; unavailable = BLOCKED/NOT TESTED.
+      **Still BLOCKED 2026-12-17** — no virtual-device backend/driver in build; no hardware run.
+      Ignored `windows_native_capture_diagnostic` ran and reported
+      `Windows.Gaming.Input reports no compatible controller attached` on this machine.
+- [ ] M14-T15 **Performance and clock-safe metrics.** Capture/update rate, Host processing, network
+      and end-to-end latency where clock-safe (no cross-machine timestamp subtraction), CPU/memory/
+      queue/CPU bounds, invalid/dropped/disconnect/reset counters; record platform/build/profile.
+- [ ] M14-T16 **Packaging/distribution.** Decide installer/driver guidance or package only after
+      license/driver ADR Accepted; state UAC/admin clearly; no silent driver install; verify
+      NSIS/MSI behavior and uninstall cleanup does not touch other software's drivers/devices;
+      update README/installer text honestly (do not advertise unimplemented capability).
+- [ ] M14-T17 **Final docs/PROGRESS evidence and 18-point acceptance.** Update SPEC/ARCHITECTURE/
+      DECISIONS/ROADMAP/TESTING/PROGRESS/README/AGENTS only where reality changed; complete the
+      mission acceptance report with PASS/FAIL/BLOCKED/NOT TESTED separated by unit/simulation/
+      real hardware; do not claim Player 1/2, XInput/DirectInput or game recognition without real
+      evidence.

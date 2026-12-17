@@ -148,6 +148,12 @@ const HOST_STATS = [
     { key: "h.g2g", label: "gpu→gpu", id: "host-g2g" },
     { key: "h.cpu_copy", label: "cpu copy", id: "host-cpu-copy" },
     { key: "h.stage_z", label: "copy tier", id: "host-stage-z" },
+    { key: "h.gp_state", label: "gamepad", id: "host-gp-state-stat" },
+    { key: "h.gp_driver", label: "gamepad driver", id: "host-gp-driver-stat" },
+    { key: "h.gp_backend", label: "gamepad backend", id: "host-gp-backend-stat" },
+    { key: "h.gp_updates", label: "gamepad updates", id: "host-gp-updates" },
+    { key: "h.gp_invalid", label: "gamepad invalid", id: "host-gp-invalid" },
+    { key: "h.gp_watchdog", label: "gamepad watchdog", id: "host-gp-watchdog" },
 ];
 const HOST_SUMMARY = ["h.frames", "h.fps", "h.quality", "h.target_fps", "h.control"];
 const VIEWER_STATS = [
@@ -175,6 +181,9 @@ const VIEWER_STATS = [
     { key: "v.cpu_copy", label: "cpu copy", id: "viewer-cpu-copy" },
     { key: "v.stage_z", label: "copy tier", id: "viewer-stage-z" },
     { key: "v.fallback", label: "fallback", id: "viewer-fallback" },
+    { key: "v.gp_state", label: "gamepad", id: "viewer-gp-state-stat" },
+    { key: "v.gp_driver", label: "host gamepad driver", id: "viewer-gp-driver-stat" },
+    { key: "v.gp_updates", label: "gamepad sent", id: "viewer-gp-updates" },
 ];
 const VIEWER_SUMMARY = ["v.fps", "v.rtt", "v.quality", "v.size"];
 const PREVIEW_STATS = [
@@ -563,6 +572,7 @@ function renderHost(snapshot) {
     setStat("h.g2g", formatBytes(snapshot.gpu_to_gpu_bytes));
     setStat("h.cpu_copy", formatBytes(snapshot.cpu_copy_bytes));
     setStat("h.stage_z", snapshot.running ? snapshot.stage_z : "–");
+    renderHostGamepad(snapshot.gamepad);
     setNotice(hostNoticeEl, snapshot.notice);
     setNotice(hostErrorEl, snapshot.last_error);
     hostStartBtn.disabled = snapshot.running || hostStarting;
@@ -694,6 +704,229 @@ hostBlockBtn.addEventListener("click", async () => {
 hostCopyCodeBtn.addEventListener("click", () => copyText(hostCopiedCode, "Pairing code"));
 hostCopyAddrBtn.addEventListener("click", () => copyText(hostCopiedAddr, "Host address"));
 hostCopyFpBtn.addEventListener("click", () => copyText(hostCopiedFp, "Fingerprint"));
+/* -------------------------------------------------------- gamepad ui */
+function gamepadStateLabel(state) {
+    switch (state) {
+        case "not_available":
+            return "Not available";
+        case "driver_not_installed":
+            return "Driver not installed";
+        case "driver_requires_setup":
+            return "Driver requires setup";
+        case "disabled":
+            return "Disabled";
+        case "waiting_for_host_approval":
+            return "Waiting for approval";
+        case "connecting":
+            return "Connecting";
+        case "connected":
+            return "Connected";
+        case "active":
+            return "Active";
+        case "disconnected":
+            return "Disconnected";
+        case "error":
+            return "Error";
+        default:
+            return state || "–";
+    }
+}
+function driverStateLabel(driver) {
+    switch (driver) {
+        case "not_available":
+            return "Not Available";
+        case "driver_not_installed":
+            return "Driver Not Installed";
+        case "driver_requires_setup":
+            return "Driver Requires Setup";
+        case "ready":
+            return "Ready";
+        default:
+            return driver || "–";
+    }
+}
+function preferredSlotLabel(slot) {
+    switch (slot) {
+        case "prefer_p1":
+            return "Prefer P1 (best effort)";
+        case "prefer_p2":
+            return "Prefer P2 (best effort)";
+        default:
+            return "Auto (host chooses)";
+    }
+}
+function setGamepadStateBadge(el, state) {
+    el.textContent = gamepadStateLabel(state);
+    if (el.dataset.state !== state) {
+        el.dataset.state = state;
+    }
+}
+function setButtonLabel(button, label) {
+    if (button.getAttribute("aria-busy") !== "true") {
+        button.textContent = label;
+        button.dataset.idleLabel = label;
+    }
+}
+/* ------------------------------------------------------ host gamepad */
+const hostGpStateEl = $("#host-gp-state");
+const hostGpErrorEl = $("#host-gp-error");
+const hostGpDriverEl = $("#host-gp-driver");
+const hostGpBackendEl = $("#host-gp-backend");
+const hostGpSlotEl = $("#host-gp-slot");
+const hostGpReasonEl = $("#host-gp-reason");
+const hostGpPendingEl = $("#host-gp-pending");
+const hostGpApproveBtn = $("#host-gp-approve");
+const hostGpRejectBtn = $("#host-gp-reject");
+const hostGpToggleBtn = $("#host-gp-toggle");
+const hostGpPauseBtn = $("#host-gp-pause");
+const hostGpResetBtn = $("#host-gp-reset");
+const hostGpDisconnectBtn = $("#host-gp-disconnect");
+let hostGpBusy = null;
+let hostGpActionError = null;
+function renderHostGamepad(gp) {
+    setGamepadStateBadge(hostGpStateEl, gp.state);
+    hostGpDriverEl.textContent = driverStateLabel(gp.driver);
+    hostGpBackendEl.textContent = gp.backend_name
+        ? `${gp.backend_name} — ${gp.backend_detail}`
+        : "–";
+    hostGpBackendEl.title = gp.backend_detail;
+    hostGpSlotEl.textContent = preferredSlotLabel(gp.preferred_slot);
+    const statusParts = [gp.reason || "–"];
+    if (gp.paused) {
+        statusParts.push("paused; controller neutral");
+    }
+    if (gp.await_neutral) {
+        statusParts.push("waiting for neutral input");
+    }
+    if (!gp.peer_supported) {
+        statusParts.push("no viewer has negotiated Remote Gamepad");
+    }
+    hostGpReasonEl.textContent = statusParts.join(" · ");
+    hostGpPendingEl.textContent = gp.pending_controller
+        ? `Request from ${gp.pending_controller} — waiting for your decision`
+        : gp.controller_name
+            ? `Controller: ${gp.controller_name}`
+            : "No controller request waiting.";
+    const busy = hostGpBusy !== null;
+    const deviceActive = gp.state === "connected" || gp.state === "active";
+    const hasPending = gp.pending_controller !== null;
+    hostGpApproveBtn.disabled = busy || !hasPending || !gp.enabled;
+    hostGpRejectBtn.disabled = busy || !hasPending;
+    hostGpToggleBtn.disabled = busy;
+    hostGpToggleBtn.setAttribute("aria-pressed", String(gp.enabled));
+    setButtonLabel(hostGpToggleBtn, gp.enabled ? "Disable Remote Gamepad" : "Enable Remote Gamepad");
+    hostGpPauseBtn.disabled = busy || !gp.enabled || !deviceActive;
+    setButtonLabel(hostGpPauseBtn, gp.paused ? "Resume controller" : "Pause controller");
+    hostGpResetBtn.disabled = busy || !gp.enabled || !deviceActive;
+    hostGpDisconnectBtn.disabled =
+        busy ||
+            !(hasPending ||
+                deviceActive ||
+                gp.state === "waiting_for_host_approval" ||
+                gp.state === "connecting");
+    setNotice(hostGpErrorEl, hostGpActionError ?? gp.counters.last_error);
+    setStat("h.gp_state", gamepadStateLabel(gp.state));
+    setStat("h.gp_driver", driverStateLabel(gp.driver));
+    setStat("h.gp_backend", gp.backend_name || "–");
+    setStat("h.gp_updates", `${gp.counters.updates_accepted} / ${gp.counters.updates_received}`);
+    setStat("h.gp_invalid", String(gp.counters.updates_invalid + gp.counters.invalid_messages));
+    setStat("h.gp_watchdog", String(gp.counters.watchdog_resets));
+}
+async function hostGamepadAction(button, busyLabel, command, args) {
+    const hadFocus = document.activeElement === button;
+    hostGpBusy = command;
+    hostGpActionError = null;
+    setBusy(button, true, busyLabel);
+    try {
+        const gp = await invoke(command, args);
+        if (lastHost) {
+            lastHost = { ...lastHost, gamepad: gp };
+            renderHost(lastHost);
+        }
+        else {
+            renderHostGamepad(gp);
+        }
+        toast("Remote Gamepad updated");
+    }
+    catch (e) {
+        hostGpActionError = String(e);
+        setNotice(hostGpErrorEl, hostGpActionError);
+        toast(hostGpActionError, "error");
+    }
+    finally {
+        hostGpBusy = null;
+        setBusy(button, false, "");
+        if (lastHost) {
+            renderHost(lastHost);
+        }
+        if (hadFocus && !button.disabled) {
+            button.focus();
+        }
+    }
+}
+hostGpToggleBtn.addEventListener("click", async () => {
+    if (!lastHost) {
+        return;
+    }
+    const gp = lastHost.gamepad;
+    if (gp.enabled) {
+        const ok = await confirmAction({
+            title: "Disable Remote Gamepad?",
+            message: "Any pending or active virtual controller is released and removed immediately, and the viewer is notified. Other SSC features are unaffected.",
+            confirmLabel: "Disable Remote Gamepad",
+            danger: true,
+        });
+        if (!ok) {
+            return;
+        }
+    }
+    await hostGamepadAction(hostGpToggleBtn, gp.enabled ? "Disabling…" : "Enabling…", "host_gamepad_set_enabled", { enabled: !gp.enabled });
+});
+hostGpApproveBtn.addEventListener("click", () => {
+    void hostGamepadAction(hostGpApproveBtn, "Approving…", "host_gamepad_approve");
+});
+hostGpRejectBtn.addEventListener("click", async () => {
+    const pending = lastHost?.gamepad.pending_controller;
+    const ok = await confirmAction({
+        title: "Reject controller?",
+        message: `${pending ?? "The pending controller"} will not be connected. The viewer can request again only through a new request.`,
+        confirmLabel: "Reject controller",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
+    await hostGamepadAction(hostGpRejectBtn, "Rejecting…", "host_gamepad_reject");
+});
+hostGpPauseBtn.addEventListener("click", () => {
+    const paused = lastHost?.gamepad.paused === true;
+    void hostGamepadAction(hostGpPauseBtn, paused ? "Resuming…" : "Pausing…", paused ? "host_gamepad_resume" : "host_gamepad_pause");
+});
+hostGpResetBtn.addEventListener("click", async () => {
+    const ok = await confirmAction({
+        title: "Reset virtual controller?",
+        message: "All buttons, triggers and sticks are neutralized. New input is accepted only after the viewer sends a neutral state.",
+        confirmLabel: "Reset controller",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
+    await hostGamepadAction(hostGpResetBtn, "Resetting…", "host_gamepad_reset");
+});
+hostGpDisconnectBtn.addEventListener("click", async () => {
+    const name = lastHost?.gamepad.controller_name ?? lastHost?.gamepad.pending_controller;
+    const ok = await confirmAction({
+        title: "Disconnect controller?",
+        message: `${name ?? "The virtual controller"} is neutralized and removed. The viewer stays connected with video and mouse/keyboard control unchanged.`,
+        confirmLabel: "Disconnect controller",
+        danger: true,
+    });
+    if (!ok) {
+        return;
+    }
+    await hostGamepadAction(hostGpDisconnectBtn, "Disconnecting…", "host_gamepad_disconnect");
+});
 /* ------------------------------------------------------------ viewer */
 const viewerAddr = $("#viewer-addr");
 const viewerCode = $("#viewer-code");
@@ -1204,6 +1437,7 @@ function renderViewer(snapshot) {
     setStat("v.cpu_copy", nativePlane ? formatBytes(snapshot.cpu_copy_bytes) : "–");
     setStat("v.stage_z", snapshot.running ? snapshot.stage_z : "–");
     setStat("v.fallback", snapshot.running ? (snapshot.fallback_reason ?? "none") : "–");
+    renderViewerGamepad(snapshot.gamepad);
     remoteCanvas.style.opacity = externalPlane ? "0" : "";
     // Directly, not via requestAnimationFrame: a background or occluded window
     // has its rAF paused, and the native surface would then never learn its
@@ -1352,6 +1586,104 @@ viewerFullscreenBtn.addEventListener("click", (event) => {
         }
     });
 });
+/* ---------------------------------------------------- viewer gamepad */
+const viewerGpStateEl = $("#viewer-gp-state");
+const viewerGpErrorEl = $("#viewer-gp-error");
+const viewerGpCaptureEl = $("#viewer-gp-capture");
+const viewerGpHostEl = $("#viewer-gp-host");
+const viewerGpDriverEl = $("#viewer-gp-driver");
+const viewerGpControllerEl = $("#viewer-gp-controller");
+const viewerGpReasonEl = $("#viewer-gp-reason");
+const viewerGpToggleBtn = $("#viewer-gp-toggle");
+let viewerGpBusy = false;
+let viewerGpActionError = null;
+function renderViewerGamepad(gp) {
+    setGamepadStateBadge(viewerGpStateEl, gp.state);
+    viewerGpCaptureEl.textContent = gp.capture_supported
+        ? "Supported (native Windows capture)"
+        : "Not available on this platform";
+    viewerGpHostEl.textContent = gp.host_supported
+        ? "Negotiated with host"
+        : "Not negotiated";
+    viewerGpDriverEl.textContent = driverStateLabel(gp.host_driver);
+    viewerGpControllerEl.textContent =
+        gp.controller_attached && gp.controller_name
+            ? `${gp.controller_name} (attached)`
+            : gp.controller_attached
+                ? "Controller attached"
+                : "None attached";
+    const parts = [gp.local_reason || "–"];
+    if (gp.host_reason) {
+        parts.push(`Host: ${gp.host_reason}`);
+    }
+    if (gp.host_supported) {
+        parts.push(`Preferred slot: ${preferredSlotLabel(gp.preferred_slot)}`);
+    }
+    if (gp.paused) {
+        parts.push("paused by host");
+    }
+    viewerGpReasonEl.textContent = parts.join(" · ");
+    setNotice(viewerGpErrorEl, viewerGpActionError ?? gp.last_error);
+    viewerGpToggleBtn.disabled = viewerGpBusy || !gp.capture_supported;
+    viewerGpToggleBtn.setAttribute("aria-pressed", String(gp.enabled));
+    setButtonLabel(viewerGpToggleBtn, gp.enabled ? "Disable Remote Gamepad" : "Enable Remote Gamepad");
+    setStat("v.gp_state", gamepadStateLabel(gp.state));
+    setStat("v.gp_driver", driverStateLabel(gp.host_driver));
+    setStat("v.gp_updates", String(gp.sent_updates));
+}
+viewerGpToggleBtn.addEventListener("click", async () => {
+    if (!lastViewer) {
+        return;
+    }
+    const gp = lastViewer.gamepad;
+    if (gp.enabled &&
+        (gp.controller_attached ||
+            gp.state === "active" ||
+            gp.state === "connected" ||
+            gp.state === "waiting_for_host_approval")) {
+        const ok = await confirmAction({
+            title: "Disable Remote Gamepad?",
+            message: "Local controller capture stops and the host releases the virtual controller. Video and mouse/keyboard control stay unchanged.",
+            confirmLabel: "Disable Remote Gamepad",
+            danger: true,
+        });
+        if (!ok) {
+            return;
+        }
+    }
+    const hadFocus = document.activeElement === viewerGpToggleBtn;
+    viewerGpBusy = true;
+    viewerGpActionError = null;
+    setBusy(viewerGpToggleBtn, true, gp.enabled ? "Disabling…" : "Enabling…");
+    try {
+        const next = await invoke("viewer_gamepad_set_enabled", {
+            enabled: !gp.enabled,
+        });
+        if (lastViewer) {
+            lastViewer = { ...lastViewer, gamepad: next };
+            renderViewer(lastViewer);
+        }
+        else {
+            renderViewerGamepad(next);
+        }
+        toast("Remote Gamepad updated");
+    }
+    catch (e) {
+        viewerGpActionError = String(e);
+        setNotice(viewerGpErrorEl, viewerGpActionError);
+        toast(viewerGpActionError, "error");
+    }
+    finally {
+        viewerGpBusy = false;
+        setBusy(viewerGpToggleBtn, false, "");
+        if (lastViewer) {
+            renderViewer(lastViewer);
+        }
+        if (hadFocus && !viewerGpToggleBtn.disabled) {
+            viewerGpToggleBtn.focus();
+        }
+    }
+});
 /* -------------------------------------------------- diagnostics copy */
 function diagnosticsText(snapshot, role) {
     const lines = [`SSC ${role} diagnostics`];
@@ -1376,6 +1708,24 @@ function diagnosticsText(snapshot, role) {
         lines.push(`gpu_to_gpu_bytes=${snapshot.gpu_to_gpu_bytes}`);
         lines.push(`cpu_copy_bytes=${snapshot.cpu_copy_bytes}`);
         lines.push(`stage_z=${snapshot.running ? snapshot.stage_z : "-"}`);
+        const gp = snapshot.gamepad;
+        lines.push(`gamepad_enabled=${gp.enabled}`);
+        lines.push(`gamepad_state=${gp.state}`);
+        lines.push(`gamepad_driver=${gp.driver}`);
+        lines.push(`gamepad_backend=${gp.backend_name || "-"}`);
+        lines.push(`gamepad_preferred_slot=${gp.preferred_slot}`);
+        lines.push(`gamepad_paused=${gp.paused}`);
+        lines.push(`gamepad_updates=${gp.counters.updates_accepted}/${gp.counters.updates_received}`);
+        lines.push(`gamepad_invalid=${gp.counters.updates_invalid + gp.counters.invalid_messages}`);
+        lines.push(`gamepad_watchdog_resets=${gp.counters.watchdog_resets}`);
+        lines.push(`gamepad_backend_errors=${gp.counters.backend_errors}`);
+        lines.push(`gamepad_outbox_dropped=${gp.counters.outbox_dropped}`);
+        lines.push(`gamepad_devices=${gp.devices.length === 0
+            ? "-"
+            : gp.devices
+                .map((d) => `${d.device_id}:${d.name}:${d.preferred_slot}`)
+                .join(",")}`);
+        lines.push(`gamepad_reason=${gp.reason || "-"}`);
         lines.push(`notice=${snapshot.notice ?? "-"}`);
         lines.push(`last_error=${snapshot.last_error ?? "-"}`);
     }
@@ -1410,6 +1760,19 @@ function diagnosticsText(snapshot, role) {
         lines.push(`stage_z=${snapshot.running ? snapshot.stage_z : "-"}`);
         lines.push(`fallback_reason=${snapshot.running ? (snapshot.fallback_reason ?? "none") : "-"}`);
         lines.push(`fullscreen=${snapshot.fullscreen}`);
+        const gp = snapshot.gamepad;
+        lines.push(`gamepad_enabled=${gp.enabled}`);
+        lines.push(`gamepad_state=${gp.state}`);
+        lines.push(`gamepad_capture_supported=${gp.capture_supported}`);
+        lines.push(`gamepad_host_supported=${gp.host_supported}`);
+        lines.push(`gamepad_host_driver=${gp.host_driver}`);
+        lines.push(`gamepad_paused=${gp.paused}`);
+        lines.push(`gamepad_controller=${gp.controller_name ?? "-"}`);
+        lines.push(`gamepad_attached=${gp.controller_attached}`);
+        lines.push(`gamepad_sent_updates=${gp.sent_updates}`);
+        lines.push(`gamepad_reason=${gp.local_reason || "-"}`);
+        lines.push(`gamepad_host_reason=${gp.host_reason || "-"}`);
+        lines.push(`gamepad_last_error=${gp.last_error ?? "-"}`);
         lines.push(`notice=${snapshot.notice ?? "-"}`);
         lines.push(`last_error=${snapshot.last_error ?? "-"}`);
     }

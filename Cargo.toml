@@ -8,6 +8,7 @@ members = [
     "crates/ssc-net",
     "crates/ssc-media-hw",
     "crates/ssc-render",
+    "crates/ssc-gamepad",
     "crates/ssc-cli",
     "apps/ssc-app",
 ]

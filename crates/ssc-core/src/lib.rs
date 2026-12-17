@@ -4,6 +4,7 @@
 //! depend on the same protocol definitions; see `ARCHITECTURE.md` §4.
 #![forbid(unsafe_code)]
 
+pub mod gamepad;
 pub mod protocol;
 pub mod settings;
 

@@ -28,6 +28,7 @@ mod media_decode;
 mod media_host;
 mod media_view;
 mod settings;
+mod viewer_gamepad;
 mod viewing;
 
 const PREVIEW_QUALITY: u8 = 70;
@@ -191,6 +192,56 @@ fn host_block(state: tauri::State<'_, Arc<hosting::HostShared>>) -> Option<Strin
     state.block_current_peer()
 }
 
+#[tauri::command]
+fn host_gamepad_set_enabled(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+    enabled: bool,
+) -> ssc_gamepad::HostGamepadSnapshot {
+    state.gamepad_set_enabled(enabled)
+}
+
+#[tauri::command]
+fn host_gamepad_approve(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_approve()
+}
+
+#[tauri::command]
+fn host_gamepad_reject(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_reject()
+}
+
+#[tauri::command]
+fn host_gamepad_pause(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_pause()
+}
+
+#[tauri::command]
+fn host_gamepad_resume(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_resume()
+}
+
+#[tauri::command]
+fn host_gamepad_reset(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_reset()
+}
+
+#[tauri::command]
+fn host_gamepad_disconnect(
+    state: tauri::State<'_, Arc<hosting::HostShared>>,
+) -> Result<ssc_gamepad::HostGamepadSnapshot, String> {
+    state.gamepad_disconnect()
+}
+
 struct SettingsState {
     dir: PathBuf,
     current: Mutex<AppSettings>,
@@ -340,11 +391,7 @@ fn settings_save(
 
 #[tauri::command]
 fn host_status(state: tauri::State<'_, Arc<hosting::HostShared>>) -> hosting::HostSnapshot {
-    state
-        .status
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    state.snapshot()
 }
 
 #[tauri::command]
@@ -488,7 +535,16 @@ fn viewer_status(state: tauri::State<'_, Arc<viewing::ViewerShared>>) -> viewing
         .clone();
     snapshot.fullscreen = state.is_fullscreen();
     snapshot.cursor_seq = state.observe_cursor();
+    snapshot.gamepad = viewing::gamepad_snapshot(state.inner());
     snapshot
+}
+
+#[tauri::command]
+fn viewer_gamepad_set_enabled(
+    state: tauri::State<'_, Arc<viewing::ViewerShared>>,
+    enabled: bool,
+) -> Result<viewer_gamepad::ViewerGamepadSnapshot, String> {
+    viewing::set_gamepad_enabled(state.inner(), enabled)
 }
 
 /// Records the canvas draw rate and rAF cadence the UI actually observes, so
@@ -614,11 +670,7 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             thread::sleep(std::time::Duration::from_millis(500));
             continue;
         }
-        let host = host
-            .status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let host = host.snapshot();
         let viewer = viewer_shared
             .status
             .lock()
@@ -626,13 +678,16 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             .clone();
         let viewer = viewing::ViewerSnapshot {
             fullscreen: viewer_shared.is_fullscreen(),
+            gamepad: viewing::gamepad_snapshot(&viewer_shared),
             ..viewer
         };
         let body = format!(
             "host running={} state={} port={} peer={} frames={} fps={:.1} quality={:?} target_fps={:?} control_active={} audio_frames={} audio_active={} notice={:?} error={:?}\n\
              viewer running={} state={} addr={} width={} height={} frames={} fps={:.1} rtt_ms={:.1} quality={:?} target_fps={:?} reconnects={} host_fp={:?} audio_frames={} audio_buf_ms={} audio_active={} notice={:?} error={:?} fullscreen={}\n\
              host-media video_codec={} hw_encode={} encoder_backend={:?} stage_z={:?} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={} arrival_fps={:.1} arrivals={} held={} queue_drops={} sent={} queue_depth_max={} encode_ms_p50={:.3} encode_ms_p95={:.3} encode_ms_p99={:.3}\n\
-             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} overlay_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} queue_ms_p50={:.1} queue_ms_p95={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n",
+             viewer-media video_codec={} stage_z={:?} native_video={} video_rect={} overlay_rect={} decoder_backend={:?} renderer_backend={:?} fallback_reason={:?} decoded_frames={} presented_fps={:.1} e2e_ms_p50={:.1} e2e_ms_p95={:.1} e2e_ms_p99={:.1} queue_ms_p50={:.1} queue_ms_p95={:.1} dropped_frames={} decode_ms={:.3} present_ms={:.3} gpu_to_cpu_bytes={} cpu_to_gpu_bytes={} gpu_to_gpu_bytes={} cpu_copy_bytes={}\n\
+             host-gamepad enabled={} state={:?} driver={:?} backend={:?} paused={} preferred_slot={:?} pending={:?} controller={:?} reason={:?} requests={} rejected={} approvals={} denials={} updates={} accepted={} invalid={} stale={} rate_limited={} paused_updates={} not_neutral={} before_approval={} invalid_messages={} watchdog={} disconnects={} host_resets={} backend_errors={} last_error={:?}\n\
+             viewer-gamepad enabled={} capture_supported={} host_supported={} state={:?} host_driver={:?} paused={} preferred_slot={:?} controller={:?} attached={} sent_updates={} reason={:?} host_reason={:?} last_error={:?}\n",
             host.running,
             host.state,
             host.port,
@@ -703,6 +758,46 @@ fn spawn_status_writer(app: &tauri::AppHandle) {
             viewer.cpu_to_gpu_bytes,
             viewer.gpu_to_gpu_bytes,
             viewer.cpu_copy_bytes,
+            host.gamepad.enabled,
+            host.gamepad.state,
+            host.gamepad.driver,
+            host.gamepad.backend_name,
+            host.gamepad.paused,
+            host.gamepad.preferred_slot,
+            host.gamepad.pending_controller,
+            host.gamepad.controller_name,
+            host.gamepad.reason,
+            host.gamepad.counters.requests_received,
+            host.gamepad.counters.requests_rejected,
+            host.gamepad.counters.approvals,
+            host.gamepad.counters.denials,
+            host.gamepad.counters.updates_received,
+            host.gamepad.counters.updates_accepted,
+            host.gamepad.counters.updates_invalid,
+            host.gamepad.counters.updates_stale,
+            host.gamepad.counters.updates_rate_limited,
+            host.gamepad.counters.updates_while_paused,
+            host.gamepad.counters.updates_not_neutral,
+            host.gamepad.counters.updates_before_approval,
+            host.gamepad.counters.invalid_messages,
+            host.gamepad.counters.watchdog_resets,
+            host.gamepad.counters.disconnect_events,
+            host.gamepad.counters.host_resets,
+            host.gamepad.counters.backend_errors,
+            host.gamepad.counters.last_error,
+            viewer.gamepad.enabled,
+            viewer.gamepad.capture_supported,
+            viewer.gamepad.host_supported,
+            viewer.gamepad.state,
+            viewer.gamepad.host_driver,
+            viewer.gamepad.paused,
+            viewer.gamepad.preferred_slot,
+            viewer.gamepad.controller_name,
+            viewer.gamepad.controller_attached,
+            viewer.gamepad.sent_updates,
+            viewer.gamepad.local_reason,
+            viewer.gamepad.host_reason,
+            viewer.gamepad.last_error,
         );
         let _ = std::fs::write(&path, body);
         thread::sleep(std::time::Duration::from_millis(500));
@@ -951,6 +1046,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             host_stop,
             host_disconnect,
             host_block,
+            host_gamepad_set_enabled,
+            host_gamepad_approve,
+            host_gamepad_reject,
+            host_gamepad_pause,
+            host_gamepad_resume,
+            host_gamepad_reset,
+            host_gamepad_disconnect,
             host_status,
             settings_get,
             settings_apply,
@@ -964,6 +1066,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             viewer_video_rect,
             viewer_overlay_rect,
             viewer_set_fullscreen,
+            viewer_gamepad_set_enabled,
             viewer_ui_report,
             viewer_status
         ])

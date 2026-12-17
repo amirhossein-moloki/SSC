@@ -978,7 +978,141 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
 
 ---
 
-## Open decisions (summary, updated 2026-12-13)
+## ADR-033 — Remote Virtual Gamepad backend, driver and licensing policy (Proposed)
+
+- **Status:** **Proposed (2026-12-17)** — no driver, certificate, virtual-device backend,
+  helper or backend dependency is approved by this ADR. Acceptance requires the product owner's
+  explicit technology/license/driver decision, human-run driver installation with UAC where
+  applicable, and real Windows validation on the target machines. Driver-independent gamepad
+  work proceeded under the product owner's direction without accepting this ADR; see the
+  2026-12-17 addendum below.
+- **Context:** SSC needs a Windows-first Remote Virtual Gamepad: a physical controller attached
+  to the Viewer is transported over the authenticated TLS session, and a virtual controller is
+  created on the Host so Host-side Windows applications/games can use it. The product constraints
+  are binding: the game runs on the Host, the physical pad is on the Viewer, the virtual pad is
+  created only on the Host, Host mouse/keyboard stays independent, Remote Gamepad is an
+  independent controller, default OFF, explicit Host approval, one Remote Gamepad in v1,
+  release/reset at session end, no cloud/relay/side service, Linux frozen, audio out of scope,
+  and TLS/TOFU/pairing/auth/lockout unchanged. No general free user-mode Windows API registers a
+  system gamepad visible to arbitrary games; any real backend needs a driver, a broker/driver
+  package, or a partnership. Vendor technologies were reviewed from live upstream sources on
+  2026-12-16/17 (facts below must be re-verified before any installation or commitment).
+- **Decision (proposed, not final technology selection):**
+  1. **Keep the backend modular.** Define a Host-side `VirtualGamepadBackend` boundary behind
+     session/approval/validation logic, with a deterministic mock backend for tests. No Windows
+     driver/API type leaks into protocol, UI, settings, or session code.
+  2. **No driver or dependency is installed, bundled, or selected in Phase 0.** The following
+     candidates are recorded for the next phase and remain subject to human approval:
+     - **HIDMaestro (first candidate to evaluate for a free/redistributable Windows x64 path):**
+       MIT-licensed; active; x64 UMDF2 user-mode driver signed on the machine with a locally
+       trusted self-signed certificate (no kernel driver of its own on x64); XUSB companion gives
+       XInput plus HID/DirectInput/SDL3/WGI visibility; requires Administrator/UAC for driver
+       install; Windows on ARM64 and S mode cannot install the self-signed UMDF2 package and use
+       the bundled `usbip-win2` kernel-mode USB/IP backend instead; the SDK is `.NET 10`
+       (`HIDMaestro.Core.dll`), so Rust integration needs a reviewed native bridge or a helper
+       process that would become a product dependency; driver trust, Windows 10/11 compatibility,
+       installer/uninstaller behavior, and the .NET helper's lifecycle/security still require
+       validation.
+     - **ViGEmBus (known fallback if the product owner accepts its risks):** BSD-3-Clause,
+       Xbox 360 (XInput) and DualShock 4 emulation; official `v1.22.0` (2023-11-02) is the final
+       release, the repository is archived/retired, and the driver is kernel-mode with
+       Administrator/UAC installation. It is widely used, but unmaintained for current/future
+       Windows releases and is a kernel attack surface; it is not bundled or silently installed.
+       The client side would need a reviewed client implementation/FFI boundary under ADR-021.
+     - **VIIPER:** active cross-platform virtual USB input framework; main project GPL-3.0
+       (client libraries reported MIT); uses a signed kernel-mode `usbip-win2` driver and a Go
+       userspace server/TCP API (or embeddable `libVIIPER`); supports Xbox 360/DS4/DualSense/
+       Switch 2 Pro. GPL/copyleft obligations, the extra driver/sidecar process, slot/reboot
+       behavior, and redistribution terms require legal/architecture review before use.
+     - **libvirtualhid (LizardByte):** cross-platform library is MIT, but the Windows UMDF driver,
+       broker and driver package artifacts are under the LizardByte Source-Available License 1.0;
+       virtual gamepad creation with the Windows driver requires a paid license (yearly/lifetime);
+       package is AMD64-only and Xbox 360 uses an undocumented XUSB wire contract with
+       per-Windows-release regression risk. Blocked on license purchase/approval.
+     - **Nefarius VirtualPad:** commercial partner-only framework; no public download/pricing.
+       Blocked on a commercial agreement.
+     - **Windows Virtual HID Framework (VHF) / WinUHid (MIT):** VHF supports kernel-mode HID
+       source drivers and requires Microsoft signing/attestation (EV certificate + WHQL/attestation
+       as applicable) and a custom driver; WinUHid is a UMDF virtual-HID framework, not an
+       off-the-shelf gamepad/XInput backend, and any custom driver still needs signing, admin
+       installation and substantial driver work. Rejected for now.
+     - **Out of scope / rejected for Windows:** `inputtino` (Linux `uinput`/`evdev`/`uhid` only,
+       MIT), vJoy (old DirectInput-only signed kernel driver, not XInput), x360ce (a client of
+       ViGEmBus, not a driver), Steam Input (proprietary game API hooking, not a system
+       controller), reWASD (commercial proprietary drivers), and
+       `Windows.Gaming.Input.Custom` (UWP/custom-provider scope, not a general system gamepad).
+  3. **Driver/license/security gates:** no candidate becomes Accepted, and no installer carries a
+     driver payload or auto-installs one, until (a) license/redistribution review is recorded in
+     an Accepted ADR, (b) the product owner explicitly approves driver installation via UAC,
+     (c) uninstall/rollback is defined to remove only SSC-created artifacts without removing
+     other software's drivers/devices or any physical controller, and (d) a real Windows session
+     validates create → visible controller → input → release/disconnect cleanup.
+- **Protocol constraints (driver-independent core implemented 2026-12-17; see addendum):** protocol
+  ids 19–23 (`GamepadRequest`, `GamepadApproval`, `GamepadState`, `GamepadDisconnect`,
+  `GamepadStatus`) are sent only after `AuthResult::Ok` and only when both peers negotiate
+  `FEATURE_GAMEPAD`; a dedicated `GAMEPAD_PROTOCOL_VERSION = 1` leaves `PROTOCOL_VERSION` at 1;
+  old post-auth peers without the feature bit are not sent gamepad messages and ignore unknown
+  ids. Inputs are validated (finite/range-clamped, digital/analog bounded), coalesced/
+  rate-limited, sequence-checked for stale/duplicate/reordered state, and never replayed after
+  disconnect. This section records the constraint frame; the addendum records what was actually
+  implemented without accepting this ADR.
+- **Compatibility / XInput / DirectInput / enumeration:** target is an Xbox 360-compatible
+  controller so XInput titles and DirectInput/HID titles can see one virtual device where the
+  chosen backend supports it. XInput slots are allocated by Windows; a virtual controller may
+  share the system with physical controllers. Player 1/Player 2 is a **preference**, not a
+  guarantee: Windows, the driver and the game decide actual enumeration/slot assignment. SSC
+  will not disable, hide or reorder other physical controllers and will label unverified slots
+  as "Preferred Slot"; definitive Player 1/2 claims require real game evidence in `TESTING.md`.
+- **Security implications:** the feature exists only inside an authenticated session; Host
+  approval is explicit and default OFF; the virtual device is created only after approval;
+  pause/disconnect/network loss/session end releases all buttons/triggers/sticks and resets or
+  removes the virtual device; no hidden elevation, no driver install without explicit human
+  action, no telemetry/cloud/relay/plaintext, no logging of gamepad input streams beyond bounded
+  aggregate counters/error reasons. TLS 1.3, TOFU, fingerprint, OTP, pairing, authentication and
+  lockout are unchanged.
+- **Maintenance / risks:** kernel-mode drivers (ViGEmBus, usbip-win2, any custom driver) can
+  crash or be blocked by Windows updates/anti-cheat; archived ViGEmBus has no upstream fixes;
+  HIDMaestro's self-signed UMDF2 trust and .NET bridge add deployment risk; VIIPER's GPL and
+  sidecar/reboot behavior add legal/operational risk; libvirtualhid/VirtualPad add paid/commercial
+  gates. These are acceptance risks for ADR-033, not something an implementation may silently
+  accept.
+- **Migration / rollback:** because Phase 0 adds no code or dependency, rollback is doc-only.
+  If a backend is later accepted, disabling the feature setting or removing the backend must
+  leave existing v1/v1.1 sessions untouched; uninstalling SSC must remove only SSC-created
+  virtual devices and SSC-owned driver state, never shared drivers or other controllers.
+- **Open for human decision:** candidate selection and license path; approval of driver
+  installation/UAC and any helper runtime/sidecar; whether the Host guides to an official
+  vendor installer or ships a reviewed package; target Windows versions/architectures for the
+  first release; physical controller(s) and real game(s) available for validation.
+
+### ADR-033 addendum — 2026-12-17 (driver/signing finding; driver-independent progress)
+
+- **Status stays Proposed.** This addendum does not accept any candidate, driver, certificate
+  or helper, and does not change the gates above.
+- **Driver/signing finding:** the product owner did not approve installing HIDMaestro 2.4.2's
+  self-signed certificate into the Windows Trusted Root. Investigation found no documented
+  officially signed/Production/WHQL HIDMaestro package and no HIDMaestro build documented to work
+  without a local trust anchor; upstream documentation describes the x64 UMDF2 driver as signed
+  on-machine with a locally trusted self-signed certificate. The real Windows virtual-device
+  backend/driver is therefore **blocked by driver/signing limitations** until a valid,
+  human-approved solution exists. VIIPER and ViGEmBus were not substituted solely for this
+  reason. No driver, certificate or helper was installed; no backend was selected.
+- **Driver-independent implementation (product-owner-directed):** implemented `ssc-core::gamepad`
+  model/mapping/validation; protocol ids 19–23 with `GAMEPAD_PROTOCOL_VERSION = 1` and
+  `FEATURE_GAMEPAD` negotiation + golden fixtures (ARCHITECTURE §4 updated); `ssc-gamepad`
+  `VirtualGamepadBackend`, default `UnavailableBackend`, test-only `MockBackend`
+  (`SSC_GAMEPAD_MOCK=1`, simulated only), `HostGamepad` state machine/watchdog/teardown, and a
+  Windows `Windows.Gaming.Input` Viewer capture source + coalescer; `ssc-app` Host/Viewer
+  session wiring and Host/Viewer/Diagnostics UI. Dependency note: the existing `windows` 0.61
+  safe wrapper gains `Gaming_Input`/`Foundation_Collections` features in `ssc-gamepad`
+  (Windows-only), recorded in ARCHITECTURE §10; no driver/FFI/virtual-device API and no helper
+  dependency was added. Unit/protocol/mock tests and UI `tsc`/harness/layout checks pass; real
+  hardware/game rows remain BLOCKED, and GP-01..GP-10 settings fields are not implemented.
+  Existing TLS/TOFU/OTP/pairing/auth/lockout, input/M/K, video, Linux and audio are unchanged.
+
+---
+
+## Open decisions (summary, updated 2026-12-17)
 
 - **Accepted** and governing current code: ADR-004 (JPEG default), ADR-015 (WGC v1 capture),
   ADR-019 (Windows capture adapters, T1 measured), ADR-021 (FFI boundary, amended to cover
@@ -996,6 +1130,9 @@ fetched from the `rsproxy.cn` mirror (sparse index). This is machine configurati
   remains the macOS/Linux option; a Linux GPU-resident presentation path needs a new ADR),
   ADR-022 (H.264 licensing gate — **still binding** before any public installer carries H.264),
   ADR-023 (presentation clock), **ADR-028 (Linux portal+PipeWire capture, implemented; scap
-  removed)**.
+  removed)**, **ADR-033 (Remote Virtual Gamepad backend/driver/license policy — Proposed; no
+  backend/driver selected or installed; HIDMaestro, ViGEmBus, VIIPER, libvirtualhid/VirtualPad,
+  VHF/WinUHid candidates and gates recorded; 2026-12-17 addendum records HIDMaestro self-signed
+  non-approval, no signed/no-trust-anchor package found, and driver-independent implementation)**.
 - CPU-only and mixed-vendor sessions keep working exactly as before: JPEG on the wire, v1.0
   paths untouched, every accelerated absence demoting per NFR-13.
